@@ -45,12 +45,14 @@ tensors). Types: routed experts MXFP4 (40 layers x 3), every other matrix BF16 (
 shared experts, indexer, Engram projection; the engine takes them as Q8_0 at load), the router `ffn_gate_inp` F32,
 norms / mixes / biases F32, the Engram table `per_layer_token_embd` MXFP8 (202.8 GB). MXFP8 is type 43 of Unsloth's
 llama.cpp fork (one E8M0 scale and 32 E4M3 codes, 33 bytes; upstream ggml's 43 is plain F8_E4M3), "gather-only"
-there as here (the engine reads Engram rows on the CPU). The file has `exp_probs_b_vl.bias` too (not read: the
-vision path) and DSpark keys. Since 2026-11-14 the engine decodes both formats; checked on the tiny model with these
+there as here (the engine reads Engram rows on the CPU). The file has `exp_probs_b_vl.bias` too (an image's rows route
+with it since 2026-12-08: `DsLayer::ebias_vl`, see "Images") and DSpark keys. Since 2026-11-14 the engine decodes both
+formats; checked on the tiny model with these
 types (`make_tiny_deepseek41 --unsloth`: 16 of 16 experts KL 0.0052 / 0.0052 against tools/ref_forward).
 
 What the server does with it: prompts and generation, the prompt-cache snapshots and saved conversations (format 3;
-`runz --snap-test` bit-identical). Not yet: slots, drafters (the DSpark MTP GGUF, section 3.9), images. Multi-GPU (`--gpus N`) since 2026-11-14: the
+`runz --snap-test` bit-identical). Not yet: slots, drafters (the DSpark MTP GGUF, section 3.9). Images since
+2026-12-08 (below, "Images"). Multi-GPU (`--gpus N`) since 2026-11-14: the
 routed experts split over the GPUs, everything else whole on each (docs/multi-gpu.md, "DeepSeek-V4.1"); KL on the tiny
 model 0.0052-0.0053 over 1-4 shards (`ARC_TP_SIM`), the speed not measured yet.
 
@@ -77,6 +79,41 @@ single character (for example the sign or an eps).
 **Important correction to the "already known" list:** V4.1-Flash has **no compress ratio 4**. The ratios are 0, 2 and 1
 only [S1][S2]; llama.cpp throws on a ratio above 2 for this architecture [S7]. (Ratios 4 / 128, the compressor `ape`
 tensor, the hash-routed first layers and the per-head q RMS norm belong to DeepSeek-V4, not V4.1 [S8][S10].)
+
+---
+
+## Images (`deepseek41v`, since 2026-12-08)
+
+`zero/vision_deepseek41v.h` runs the projector's own network on the GPU, in f16, on the engine's OpenCL context like
+`zero/vision_qwen3vl.h`: the patch embedding (a `14 x 14 x 3` conv, which is a linear over the flattened patch), 32
+pre-LN blocks (RMSNorm, full attention with a 2-D rotary at `theta = 10000` and a 1/8 scale, SwiGLU FFN with no
+clamps), a final RMSNorm and the aligner (`mm.1`: 9,216 -> 5,120, GELU, `mm.2`: 5,120 -> 5,120). The image is resized
+bicubic to the block's box and centered on a gray-127 pad; the normalized pixels are rounded to bf16 first, because
+the reference does. Nothing new was needed for the ViT itself except two kernels (`vit_rms`, `vit_swiglu` in
+`zero/kernels/ops_vit.cl`): `vit_qkv_rope -DQD=64` already rotates exactly the pairs this model's heads use, and
+`vit_attn_rows -DHD=64` its full attention.
+
+The block the model reads is the reference's: `<img_start>`, then for every row of cells its `n_llm_w` cells and the
+`image_newline` row, then `<img_end>`, so `n_llm_h * (n_llm_w + 1) + 2` rows, at most 1,024 (the mmproj's own cap,
+`--image-max-tokens` lowers it; the smallest image is `clip.vision.image_min_pixels` scaled up). Every padded cell
+still becomes a row: the aligner runs on its zero pads. The server writes one `<｜deepseek_image｜>` (U+FF5C bars)
+per image part of a message, and that token becomes the block.
+
+Inside the model the rows are a chunk of their own (`Engine::forward_embd`, `media_inline_ok()` false for this
+architecture), because what an image row does differently is of the whole chunk in llama.cpp, not of a row:
+
+| | an image's rows | where |
+|---|---|---|
+| positions | plain, one per row (no M-RoPE) | `forward_embd` takes no `rpos` here |
+| embedding | the encoder's row in all four hyper-connection streams | as Flash Next's image rows |
+| Engram | none at all (`engram_keep = 0`), and the text after the image hashes it as a dead token | `ds_img_` skips `ds_engram`; `ds_prepare` gets `-1` ids |
+| experts | `exp_probs_b_vl.bias` in the layers that have one (this file: layers 0-4; the other layers route an image's rows with the text bias, as llama.cpp's do) | `DsLayer::ebias_vl`, `ds_ebias()` |
+| router | the f32 router on the chunk's FFN input, as text | unchanged |
+
+Checked on the real model (no f32 reference knows image rows, and `tools/make_tiny_deepseek41.cpp` writes no
+projector): a 2,875 x 1,500 px matmul diagram gives 948 rows in 1.9 s, and the model names what the
+picture shows. A run without images takes exactly the old path: `ds_img_` 0, the Engram block runs, and `ds_ebias()`
+hands out the same `exp_probs_b.bias` buffer as before.
 
 ---
 

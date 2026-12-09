@@ -18,7 +18,7 @@ encoders. The queue entry is item 9 of [plan-2026-11-30.md](plan-2026-11-30.md).
 | Flash Next | yes | **no** | **partial** (precise mode: turns) | MTP, DFlash2, copy | **partial** (none in precise mode) | yes | images | yes |
 | Qwen3 dense | **no** | untested | yes | **none** | yes | n/a | **deepstack VL refused** | **partial**, not in the catalog |
 | Gemma 4 (dense, 26B MoE, E2B / E4B) | **no** | **no** | yes | own drafter, copy; DFlash2 refused | yes | **no** (26B) | images, audio | yes |
-| DeepSeek-V4.1 | yes | **no** | **refused** | **refused** | yes (own layout) | yes | **refused** | **no template**, not in the catalog |
+| DeepSeek-V4.1 | yes | **no** | **refused** | **refused** | yes (own layout) | yes | images (one GPU) | **no template**, not in the catalog |
 | Inkling 2 Mini | **refused** | **refused** | **one** | **MTP / DFlash2 refused**, DSpark; copy unreachable | **no disk sessions** | **no** | **refused** | yes |
 
 On any split model, Qwen included, the server turns off drafting, images, saved prompts and sessions
@@ -126,7 +126,7 @@ sessions run through the generic runners with the same logits, from less code.
 3. The split features for every model: drafting, images and sessions on `--gpus` / `--split layer`.
 4. Flash Next and DeepSeek on the layer split; DeepSeek's slots and drafting; Flash Next's batched precise mode.
 5. GSQ experts in the expert file and on both splits.
-6. Encoders: Qwen3-VL deepstack, Inkling's projector, DeepSeek's if its files have one.
+6. Encoders: Qwen3-VL deepstack, Inkling's projector (DeepSeek's arrived on 2026-12-08).
 
 Each model's step ends with its row of the table above all "yes", checked on the laptop (`ARC_TP_SIM=1` for splits)
 and then on contributors' cards: 1 / 2 / 3 / 4 GPUs, Windows and Linux.

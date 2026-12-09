@@ -14,6 +14,9 @@ struct ChatOptions {
   bool enable_thinking = true;
   std::string reasoning_effort;  // Qwen3.8 template: "xhigh" (default), "medium", "low"
   bool preserve_thinking = false;  // Qwen3.6 template option: earlier turns keep their reasoning (Qwen3.8: always)
+  // What an image part of a message becomes: empty is Qwen-VL's placeholder (the server replaces it with the
+  // image's embedding rows); DeepSeek-V4.1 has one token of its own and nothing around it
+  std::string image_marker;
 };
 
 namespace chat {
@@ -33,15 +36,16 @@ inline bool ends_with(const std::string& s, const std::string& p) {
 }
 
 // Text of a message content: a string, or an array of parts (text parts are concatenated; an image part becomes
-// Qwen-VL's placeholder, which the server replaces with the image's embedding rows, as the Qwen3.5 template does).
-inline std::string content_text(const Json& c) {
+// `img`, which the server replaces with the image's embedding rows, as the Qwen3.5 template does).
+inline std::string content_text(const Json& c, const std::string& img = "") {
+  const std::string marker = img.empty() ? "<|vision_start|><|image_pad|><|vision_end|>" : img;
   if (c.is_string()) return c.as_string();
   std::string out;
   if (c.is_array())
     for (const Json& part : c.items()) {
       if (part.is_string()) out += part.as_string();
       else if (part["type"].str() == "image_url" || part["type"].str() == "image")
-        out += "<|vision_start|><|image_pad|><|vision_end|>";
+        out += marker;
       else if (part["type"].str() == "text" || part.has("text")) out += part["text"].str();
     }
   return out;
@@ -82,10 +86,10 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
   std::string system;
   auto is_sys = [&](size_t i) { return role(i) == "system" || role(i) == "developer"; };
   if (is_sys(0)) {
-    system = trim(content_text(messages[0]["content"]));
+    system = trim(content_text(messages[0]["content"], opt.image_marker));
     num_sys = 1;
     if (!style_q38 && n > 1 && is_sys(1)) {
-      system += "\n" + trim(content_text(messages[1]["content"]));
+      system += "\n" + trim(content_text(messages[1]["content"], opt.image_marker));
       num_sys = 2;
     }
   }
@@ -114,7 +118,7 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
   size_t last_query = n - 1;
   for (size_t k = n; k-- > 0;) {
     if (role(k) != "user") continue;
-    const std::string c = trim(content_text(messages[k]["content"]));
+    const std::string c = trim(content_text(messages[k]["content"], opt.image_marker));
     if (!(starts_with(c, "<tool_response>") && ends_with(c, "</tool_response>"))) { last_query = k; break; }
   }
 
@@ -123,7 +127,7 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
     const std::string r = role(i);
     if (i < num_sys && (r == "system" || r == "developer")) continue;
     if (r == "system" || r == "developer") continue;  // later system messages are not supported by the template
-    std::string content = trim(content_text(m["content"]));
+    std::string content = trim(content_text(m["content"], opt.image_marker));
     if (r == "user") {
       out += "<|im_start|>user\n" + content + "<|im_end|>\n";
     } else if (r == "assistant") {
@@ -265,7 +269,7 @@ inline std::string render_qwen4(const Json& messages, const Json& tools, const C
     std::string r = m["role"].str();
     if (r == "developer") r = "system";
     if (r == "system" || r == "user") {
-      out += "<|im_start|>" + r + "\n" + content_text(m["content"]) + "<|im_end|>\n";
+      out += "<|im_start|>" + r + "\n" + content_text(m["content"], opt.image_marker) + "<|im_end|>\n";
     } else if (r == "assistant") {
       std::string reasoning;
       if (!opt.preserve_thinking && last_user != SIZE_MAX && k < last_user) reasoning.clear();
@@ -284,7 +288,7 @@ inline std::string render_qwen4(const Json& messages, const Json& tools, const C
         }
       out += "<|im_end|>\n";
     } else if (r == "tool") {
-      out += "<|im_start|>tool\n" + content_text(m["content"]) + "\n<|im_end|>\n";
+      out += "<|im_start|>tool\n" + content_text(m["content"], opt.image_marker) + "\n<|im_end|>\n";
     } else {
       throw std::runtime_error("Unexpected message role " + m["role"].str() +
                                ". Supported roles are system, developer, user, assistant and tool.");

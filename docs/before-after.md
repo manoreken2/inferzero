@@ -80,6 +80,25 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-08, DeepSeek-V4.1 reads images: a `deepseek41v` mmproj** (`zero/vision_deepseek41v.h`,
+  `zero/kernels/ops_vit.cl` `vit_rms` / `vit_swiglu`, `zero/engine.h` `forward_embd`, `zero/engine_ds41.h` `ds_img_`):
+  - Before: the server refused an image for `deepseek41` ("image / audio rows are not supported yet"); the encoder,
+    the rows and the model run did not exist. Now: a 32-layer ViT (1,024 wide, 16 heads of 64, full attention,
+    SwiGLU) and the 3x3 aligner on the GPU in f16, and one image as one chunk of the model's own rows.
+  - A development machine with 4 Pro B60s (one GPU used), the IQ2_XS GSQ model + the BF16 mmproj, ctx 8,192: a
+    2,875 x 1,500 picture becomes 42 x 22 cells of 42 pixels, 948 rows; the encoder 1.88 s warm (5.74 s the first
+    time, kernels built) - 1.01 s of it the ViT's attention, 0.78 s its GEMMs. The request that carries it: prompt
+    1,035 tokens 30.6 s (33.8 tok/s, weights decoded just in time and the experts cold), 16.5 s (62.8 tok/s) on the
+    next request; generation 8.2-8.3 tok/s, the same as text alone.
+  - Answers: the model reads the picture (it names the row-major / column-major grids of a matmul diagram and the
+    `ne00` / `ne11` labels in it). What the rows do inside the model follows llama.cpp: plain positions, no Engram
+    contribution, and, in the layers that have one, the vision router bias (this file: `blk.0..4.exp_probs_b_vl.bias`;
+    the other 35 layers route an image's rows with the text bias, as llama.cpp's do).
+  - Text without an image is untouched: `ds_img_` is 0, the Engram block runs, and `ds_ebias()` hands out the same
+    `exp_probs_b.bias` buffer as before, so no GEMM, kernel or route changed for a text-only run. No KL to measure
+    against `tools/ref_forward`: the reference knows no image rows (and the mmproj's aligner is its own program).
+  - Images still need one GPU: a split model (`--gpus N`) turns them off, as for every other model.
+
 - **2026-12-08, attn_fa (Qwen4 / Flash Next's precise mode) at 2 q heads a sub-group on the 140T and Alchemist, 1 on
   Xe-LP: their spill gone** (`zero/gemm/kind_defaults.h` `kAttnXeLPGPlus`, `kAttnDp4a`, `kAttnXeLP`, `kAttnXeLPG`):
   - Before: 2 only on Xe-LPG without DPAS (2026-12-02), else 4. tof06's 140T (#127, Linux) printed "kernel attn_fa

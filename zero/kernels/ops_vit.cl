@@ -55,6 +55,24 @@ __kernel void vit_ln(__global const float* x, int E, __global const float* w, __
   for (int i = get_local_id(0); i < E; i += get_local_size(0)) out[(size_t)m * E + i] = (xr[i] - mean) * r * w[i] + b[i];
 }
 
+// RMSNorm of row m with weight, no bias (DeepSeek-V4.1's vision encoder): out[m] = x * rsqrt(mean(x^2) + eps) * w.
+// grid (256, M_valid), local (256, 1).
+__kernel void vit_rms(__global const float* x, int E, __global const float* w, float eps, __global float* out) {
+  const int m = get_group_id(1);
+  __global const float* xr = x + (size_t)m * E;
+  float qv = 0.0f;
+  for (int i = get_local_id(0); i < E; i += get_local_size(0)) qv += xr[i] * xr[i];
+  const float r = rsqrt(work_group_reduce_add(qv) / E + eps);
+  for (int i = get_local_id(0); i < E; i += get_local_size(0)) out[(size_t)m * E + i] = xr[i] * r * w[i];
+}
+
+// SwiGLU of two rows (DeepSeek-V4.1's vision FFN): out[m][n] = silu(g[m][n]) * u[m][n]; out may be u. grid (F, n).
+__kernel void vit_swiglu(__global const float* g, __global const float* u, int F, __global float* out) {
+  const int n = get_global_id(0), m = get_global_id(1);
+  const float v = g[(size_t)m * F + n];
+  out[(size_t)m * F + n] = v / (1.0f + exp(-v)) * u[(size_t)m * F + n];
+}
+
 // Vision-encoder GEMM in floating point: C[m][c_off + n] (+)= sum_k A[m][k] * W[n][k], A f32 [M][lda], W the
 // mmproj's f16 weights [N][K], f32 accumulation. The ViT is far more sensitive to int8 activations than the
 // language model (Qwen3-VL, photos: 10-23 % relative error with int8 GEMM inputs, 0.6-1.8 % in f16). Lane = column

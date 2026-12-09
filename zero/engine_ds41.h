@@ -8,7 +8,8 @@
 // Engram, the window + compressed-row attention with sinks, the compressor, the indexer and its top-k.
 // First version: f32 caches and plain kernels, checked against tools/ref_forward; the server's snapshots (ds_save) and
 // saved conversations (ds_save_state); over several GPUs since 2026-11-14 (the routed experts split, the rest whole:
-// zero/mgpu/engine_tp_shard.h); not yet slots, drafters or images for this architecture.
+// zero/mgpu/engine_tp_shard.h); not yet slots or drafters for this architecture. Images since 2026-12-08
+// (zero/vision_deepseek41v.h feeds them through forward_embd; ds_img_ says what an image's rows do differently).
 
   struct DsHp {
     int QL = 0, G = 0, OL = 0, W = 0, IH = 0, ID = 0, TOPK = 0, HC = 4, MIX = 24, iters = 20;
@@ -25,7 +26,7 @@
     GpuWeight q_a, q_b, kv, out_b, comp_kv, comp_gate, ix_k, ix_qb, ix_proj, eng_kv;
     std::vector<GpuWeight> out_a;  // (one per output group: rows g*OL .. of attn_output_a)
     cl_mem q_a_norm = nullptr, kv_norm = nullptr, sinks = nullptr, hc_fn[2] = {}, hc_base[2] = {}, hc_scale[2] = {},
-           comp_norm = nullptr, ix_knorm = nullptr, eng_gate = nullptr, ebias = nullptr;
+           comp_norm = nullptr, ix_knorm = nullptr, eng_gate = nullptr, ebias = nullptr, ebias_vl = nullptr;
     cl_mem ring = nullptr;                         // window keys [W][D] (slot p % W)
     cl_mem cc = nullptr, ic = nullptr, pend = nullptr;  // KV source: compressed rows [cap][D], index keys [cap][ID],
     int cap = 0;                                   // the pending tokens' values / scores [rt - 1][2][D]
@@ -38,6 +39,10 @@
          ds_bsel_ = nullptr, ds_nbsel_ = nullptr, ds_cand_ = nullptr, ds_att_ = nullptr, ds_oa_ = nullptr,
          ds_f_ = nullptr, ds_ekv_ = nullptr, ds_eng_[2] = {}, ds_kvh_ = nullptr;
   int ds_sc_q_ = 1, ds_nbmax_ = 1;  // (indexer scores: queries per pass; blocks of the candidate map)
+  // 1 while a chunk of image rows runs (forward_embd): no Engram contribution and the vision router bias, both of
+  // the whole chunk, as in llama.cpp (engram_keep and ffn_exp_probs_b_vl there are of the batch, not of a row: an
+  // image always goes through a chunk of its own)
+  int ds_img_ = 0;
   std::vector<int> ds_hist_;        // (the token ids before the current position, newest first, for the Engram hash)
   std::vector<float> ds_eng_host_;
 
@@ -91,6 +96,11 @@
 
   // the clamped SwiGLU's define (empty for every other model)
   std::string ds_swi_defs() const { return hp.ds41 && ds_.clamp > 0 ? " -DSWI_CLAMP=" + flt_def(ds_.clamp) : std::string(); }
+  // the router's selection bias: a chunk of image rows takes the vision one, when the file has it
+  cl_mem ds_ebias(int il) const {
+    const DsLayer& S = dsl_.at(il);
+    return ds_img_ && S.ebias_vl ? S.ebias_vl : S.ebias;
+  }
   static std::string flt_def(float v) {
     char b[48];
     snprintf(b, sizeof b, "%.9gf", v);
@@ -256,6 +266,9 @@
         S.hc_scale[b] = load_vec(q + "_scale.weight", 3);
       }
       S.ebias = load_vec(p + "exp_probs_b.bias", hp.n_expert);
+      // (the vision router bias: a chunk of image rows routes with it (llama.cpp uses ffn_exp_probs_b_vl whenever
+      //  its batch has embeddings); a file without it routes them with the text one, as the reference does)
+      S.ebias_vl = f_.has(p + "exp_probs_b_vl.bias") ? load_vec(p + "exp_probs_b_vl.bias", hp.n_expert) : nullptr;
       if (S.kv_own) {
         S.comp_kv = load_w(p + "attn_compressor_kv.weight");
         expect(S.comp_kv, D, E, p + "attn_compressor_kv.weight");
@@ -677,8 +690,8 @@
     DsLayer& L = dsl_[L0.il];
     const DsHp& d = ds_;
     const int E = hp.n_embd, D = hp.head_dim, H = hp.n_head, il = L0.il, ty = L.rt ? 1 : 0;
-    // Engram before the block
-    if (L.eng >= 0) {
+    // Engram before the block (an image's rows have no token ids: like llama.cpp, they get no Engram at all)
+    if (L.eng >= 0 && !ds_img_) {
       quant_rows(ds_eng_[L.eng], d.ncol * d.PD, Mp, T, 1);
       linear("ds_engram_kv", L.eng_kv, Mp, ds_ekv_, (d.HC + 1) * E, 0, 0, true);
       cl_kernel k = kernel("ops", "", "ds_engram");

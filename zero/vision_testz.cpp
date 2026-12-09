@@ -10,6 +10,10 @@
 // Qwen4 (its system turn first, reasoning off) also writes, for tools/ref_forward (REF_EMB, REF_POS, REF_ALL):
 // <image>.q4v.bin (the image rows, REF_EMB's header), .q4v.ids (the prompt, the image rows as ple.image_token_id, then
 // the steps' tokens but the last) and .q4v.pos (every position's t, h, w), and prints REF_ALL_FROM.
+// A DeepSeek-V4.1 mmproj (deepseek41v): the encoder timed the same way (ARC_PROF prints the per-kernel split), the
+// rows' mean / sd / min / max, and ARC_DS41V_OUT=file writes them (header n_tok, n_out, gw * 65536 + gh; f32 rows) for
+// a comparison with another implementation. No model run here: the engine part is what the server runs (one image, one
+// chunk of its rows: zero/vision_deepseek41v.h, docs/deepseek41-spec.md "Images").
 // ARC_VIS_STATE=file (Qwen): the first run saves the prompt's state there, the next loads it in place of the prompt
 // (a saved image conversation continued in a fresh process, as the server's session cache does): the same .lm files.
 // ARC_VIS_TEXT=file (Qwen): that text after "Describe this image in detail", a longer prompt; ARC_VIS_CTX=n: the context.
@@ -27,6 +31,7 @@
 #include "audio_gemma4a.h"
 #include "vision_gemma4v.h"
 #include "vision_qwen3vl.h"
+#include "vision_deepseek41v.h"
 #include "../src/audio.h"
 #include "../src/tokenizer.h"
 #include <cmath>
@@ -291,19 +296,6 @@ int main(int argc, char** argv) {
     }
     Engine eng(argv[1], eo);
     if (audio) return audio_main(eng, argv[2], argv[3]);
-    if (VisionQwen3VL::usable(GgufFile(argv[2]))) {
-      std::vector<uint8_t> b;
-      FILE* f = fopen(argv[3], "rb");
-      if (!f) throw std::runtime_error("cannot open image");
-      fseek(f, 0, SEEK_END);
-      b.resize(ftell(f));
-      fseek(f, 0, SEEK_SET);
-      if (fread(b.data(), 1, b.size(), f) != b.size()) throw std::runtime_error("cannot read image");
-      fclose(f);
-      return qwen_main(eng, argv[2], img::decode(b), argv[3]);
-    }
-    VisionGemma4V vis(argv[2], eng);
-    if (argc > 4) vis.min_tokens = vis.max_tokens = atoi(argv[4]);
     std::vector<uint8_t> bytes;
     {
       FILE* f = fopen(argv[3], "rb");
@@ -314,6 +306,52 @@ int main(int argc, char** argv) {
       if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) throw std::runtime_error("cannot read image");
       fclose(f);
     }
+    if (VisionDeepSeek41V::usable(GgufFile(argv[2]))) {  // (DeepSeek-V4.1: the ViT + aligner, one image as one chunk)
+      VisionDeepSeek41V vis(argv[2], eng);
+      if (argc > 4) vis.max_tokens = atoi(argv[4]);
+      const ImageRGB im = img::decode(bytes);
+      int n_tok = 0, gw = 0, gh = 0;
+      vis.plan(im.w, im.h, gw, gh);
+      std::vector<float> e = vis.encode(im, n_tok, gw, gh);
+      eng.profile = getenv("ARC_PROF") != nullptr;
+      e = vis.encode(im, n_tok, gw, gh);  // (the second run: kernels built)
+      printf("image %dx%d -> %dx%d cells of %d pixels, %d rows, GPU encoder %.1f ms\n", im.w, im.h, gw, gh,
+             vis.patch * vis.merge, n_tok, vis.encode_ms);
+      double mn = e[0], mx = e[0], s = 0, s2 = 0;
+      for (float v : e) {
+        mn = std::min<double>(mn, v);
+        mx = std::max<double>(mx, v);
+        s += v;
+        s2 += (double)v * v;
+      }
+      const double n = (double)e.size(), mean = s / n;
+      printf("rows: mean %.4f, sd %.4f, min %.4f, max %.4f\n", mean, std::sqrt(s2 / n - mean * mean), mn, mx);
+      if (eng.profile) {
+        double total = 0;
+        std::vector<std::pair<double, std::string>> rows;
+        for (auto& [nm, ms] : eng.prof_ms) {
+          total += ms;
+          rows.push_back({ms, nm});
+        }
+        std::sort(rows.rbegin(), rows.rend());
+        for (auto& [ms, nm] : rows)
+          printf("  %-14s %9.1f ms  %5.1f%%  (%d launches)\n", nm.c_str(), ms, 100 * ms / total, eng.prof_n[nm]);
+      }
+      if (const char* of = getenv("ARC_DS41V_OUT")) {  // (the rows for a comparison: llama.cpp's llama-mtmd-debug)
+        FILE* fo = fopen(of, "wb");
+        const int hdr[3] = {n_tok, vis.n_out, gw * 65536 + gh};
+        fwrite(hdr, 4, 3, fo);
+        fwrite(e.data(), 4, e.size(), fo);
+        fclose(fo);
+        printf("%s: %d x %d\n", of, n_tok, vis.n_out);
+      }
+      return 0;
+    }
+    if (VisionQwen3VL::usable(GgufFile(argv[2]))) {
+      return qwen_main(eng, argv[2], img::decode(bytes), argv[3]);
+    }
+    VisionGemma4V vis(argv[2], eng);
+    if (argc > 4) vis.min_tokens = vis.max_tokens = atoi(argv[4]);
     const ImageRGB im = img::decode(bytes);
     int n_tok, W, H;
     vis.plan(im.w, im.h, W, H);

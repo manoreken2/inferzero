@@ -30,6 +30,7 @@
 #include "../zero/vision_gemma4v.h"
 #include "../zero/audio_gemma4a.h"
 #include "../zero/vision_qwen3vl.h"
+#include "../zero/vision_deepseek41v.h"
 #include "../src/http.h"
 #include "../src/full_speed.h"
 #include "api_compat.h"
@@ -318,7 +319,7 @@ class Server {
     slots_.resize(e.slot_count());
   }
 
-  bool has_vision() const { return vision_ != nullptr || qvision_ != nullptr; }
+  bool has_vision() const { return vision_ != nullptr || qvision_ != nullptr || dsvision_ != nullptr; }
   bool has_audio() const { return audio_ != nullptr && aud_tok_ >= 0; }  // (what a chat request with audio needs)
   uint64_t model_bytes_ = 0;  // the model file's size (/v1/models "models": "size"), set by load_model
   Json whisper_props_;        // /props "whisper" (the speech model next to this one), set by load_model
@@ -546,6 +547,15 @@ class Server {
     img_tok_ = tok_.token("<|image_pad|>");
     img_beg_ = img_end_ = -1;
   }
+  // DeepSeek-V4.1 (mmproj deepseek41v): its template writes one <｜deepseek_image｜> per image (the bars are
+  // U+FF5C, not ASCII pipes), and that one token becomes the encoder's whole block of embedding rows (causal, one
+  // plain position per row: no M-RoPE and nothing around it)
+  void set_dsvision(std::unique_ptr<VisionDeepSeek41V> v) {
+    dsvision_ = std::move(v);
+    img_marker_ = "<\uFF5Cdeepseek_image\uFF5C>";
+    img_tok_ = tok_.token(img_marker_);
+    img_beg_ = img_end_ = -1;
+  }
   void set_audio(std::unique_ptr<GemmaAudioEncoder> a) {
     audio_ = std::move(a);
     aud_tok_ = tok_.token("<|audio|>");
@@ -558,7 +568,9 @@ class Server {
   // vision (Gemma 4 mmproj): image token ids and an embedding cache keyed by the image bytes
   std::unique_ptr<GemmaImageEncoder> vision_;  // Gemma 4: 12B (gemma4uv, CPU) or E2B / E4B (gemma4v, GPU)
   std::unique_ptr<VisionQwen3VL> qvision_;
+  std::unique_ptr<VisionDeepSeek41V> dsvision_;
   int img_tok_ = -1, img_beg_ = -1, img_end_ = -1;
+  std::string img_marker_;  // (what an image part of a message becomes in the prompt text: empty is Qwen's)
   // audio (Gemma 4 mmproj with the unified audio projector): token ids; embeddings share the cache below
   std::unique_ptr<GemmaAudioEncoder> audio_;  // Gemma 4: 12B (gemma4ua, CPU) or E2B / E4B (gemma4a conformer, GPU)
   int aud_tok_ = -1, aud_beg_ = -1, aud_end_ = -1;
@@ -883,7 +895,9 @@ class Server {
   bool q4_ = false;                // Qwen4's template (src/chat.h render_qwen4): preserve_thinking on by default
   // the prompt text of the Qwen family's templates (not Gemma's or Inkling's)
   std::string render_qwen(const Json& messages, const Json& tools, const ChatOptions& co) const {
-    return q4_ ? chat::render_qwen4(messages, tools, co) : chat::render(messages, tools, co, q38_);
+    ChatOptions o = co;
+    if (dsvision_) o.image_marker = img_marker_;  // (DeepSeek-V4.1: one token of its own, no vision_start / _end)
+    return q4_ ? chat::render_qwen4(messages, tools, o) : chat::render(messages, tools, o, q38_);
   }
  private:
 
@@ -1496,11 +1510,13 @@ static int server_main(int argc, char** argv) {
             "                        with chat_template_kwargs.preserve_thinking; Qwen3.8 always keeps it)\n"
             "  --mmproj FILE         image projector (default: found next to the model); --no-mmproj: none\n"
             "  --image-min-tokens N  an image becomes at least N tokens (smaller images are scaled up; Qwen: 32x32 pixels\n"
-            "                        per token, default 256; Gemma 4 12B: 48x48 pixels, default 1120)\n"
+            "                        per token, default 256; Gemma 4 12B: 48x48 pixels, default 1120; DeepSeek-V4.1:\n"
+            "                        42x42 pixels per token, the projector file's own minimum)\n"
             "  --image-max-tokens N  at most N tokens per image (larger images are scaled down; Qwen default 2048, Gemma\n"
-            "                        4 12B 1120, the most it was trained with)\n"
+            "                        4 12B 1120, the most it was trained with; DeepSeek-V4.1 1,024, its model's own cap)\n"
             "                        A Qwen image goes through the layers with its prompt's text in one pass (models\n"
-            "                        without an MTP block or drafter, e.g. Flash Next; ARC_MEDIA_PASSES=1: a pass each)\n"
+            "                        without an MTP block or drafter, e.g. Flash Next; ARC_MEDIA_PASSES=1: a pass each); a\n"
+            "                        DeepSeek-V4.1 image is always a pass of its own\n"
             "  --budget GB           keep decoded weights resident when the model and its decoded copy fit in GB\n"
             "                        (default 9; --ctx auto without --budget: when that still leaves 128K tokens of\n"
             "                        context, or the trained context if smaller. Discrete cards, dense models on one\n"

@@ -198,6 +198,7 @@ struct FnPreciseHold {
 class Engine {
   friend class VisionQwen3VL;
   friend class VisionGemma4V;
+  friend class VisionDeepSeek41V;
   friend class AudioGemma4A;  // the vision encoders use the engine's OpenCL context, kernels and GEMM
   friend class AudioQwen3A;
 
@@ -1171,7 +1172,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // there is a placeholder; Flash Next: <|image_pad|> in its n-gram hash) and gives every row its rotary position
   // rpos[3 i .. 3 i + 2] (t, h, w; a text row's three are its cache position + rope_shift). Text and images then go
   // through the layers in one pass: a streamed MoE model reads its experts once, not once per piece of the prompt.
-  // Not with per-layer embeddings (Gemma E2B / E4B), an MTP block or a DFlash2 drafter (media_inline_ok).
+  // Not with per-layer embeddings (Gemma E2B / E4B), an MTP block or a DFlash2 drafter, or DeepSeek-V4.1 (its router
+  // bias and Engram gate of an image's rows are of the whole chunk, so an image goes through one chunk of its own).
   bool media_inline_ok() const { return !hp.n_ple && !mtp_block_ && !dfl_ && !hp.ds41; }
   void set_media(const int* base, size_t n, const std::vector<const float*>* rows, const std::vector<int>* rpos) {
     TP_MIRROR(set_media(base, n, rows, rpos), TpMirror::kNone, 0);
@@ -1191,7 +1193,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     deferred_ = false;
     TP_MIRROR(forward_embd(embd, n, non_causal, logits, rpos), logits ? TpMirror::kLogits : TpMirror::kNone, 0);
     if (n <= 0 || n > max_chunk) throw std::runtime_error("forward_embd: 1..max_chunk rows");
-    if (hp.ds41) throw std::runtime_error("DeepSeek-V4.1: image / audio rows are not supported yet");
+    if (hp.ds41 && rpos) throw std::runtime_error("DeepSeek-V4.1: image rows take plain positions, not M-RoPE ones");
     if (rpos) {
       if (!rpos_) rpos_ = buf((size_t)max_chunk * 3 * 4);
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, rpos_, CL_TRUE, 0, (size_t)n * 3 * 4, rpos, 0, nullptr, nullptr));
@@ -1201,10 +1203,11 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
     cur_T_ = n;
-    if (hp.hc) {
-      // Flash Next: each row as hc_n copies, its residual streams (as embed lays out a token's), and the PLE n-gram
-      // rows of <|image_pad|> (ple.image_token_id) for its id; a row of n_embd laid out as one stream put four image
-      // rows into one row's streams, and the PLE block read the last text chunk's rows
+    if (hp.hc || hp.ds41) {
+      // Flash Next, DeepSeek-V4.1: each row as hc_n copies, its residual streams (as embed lays out a token's);
+      // Flash Next also the PLE n-gram rows of <|image_pad|> (ple.image_token_id) for its id, DeepSeek-V4.1 its
+      // Engram rows from dead ids below; a row of n_embd laid out as one stream put four image rows into one row's
+      // streams, and the PLE block read the last text chunk's rows
       const int W = hp.hce(), E = hp.n_embd;
       attn_in_ready_ = ffn_in_ready_ = false;  // (as embed)
       std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
@@ -1235,6 +1238,17 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
                                     nullptr));
       ple_inputs(n, Mp);
     }
+    if (hp.ds41) {
+      // the Engram rows of the chunk's positions, from dead ids: an image's rows have no token ids, and the
+      // reference hashes them dead (their own n-gram rows are the pad's, and the text after them sees a dead token)
+      const std::vector<int> dead(n, -1);
+      ds_prepare(dead.data(), n);
+    }
+    struct DsImg {
+      Engine& e;
+      ~DsImg() { e.ds_img_ = 0; }
+    } ds_img{*this};
+    ds_img_ = hp.ds41 ? 1 : 0;  // (an image's rows: no Engram contribution, and the vision router bias)
     if (non_causal) { nc_lo_ = pos; nc_hi_ = pos + n - 1; }
     ring_guard(n);
     {

@@ -176,16 +176,21 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     zlog::eprintf("drafting: %s\n", eo.mtp_block ? "DFlash2 and the MTP block (where the file has one), picked per step"
                                                  : "DFlash2 only (no MTP block)");
   // Gemma 4 with an image projector: an image's tokens attend to each other both ways, so one image is one forward
-  // step; the steps must hold the largest image (resident E4B weights otherwise step through prompts in 512s)
+  // step; the steps must hold the largest image (resident E4B weights otherwise step through prompts in 512s).
+  // DeepSeek-V4.1: an image's rows have no token ids, so the chunk they run in decides their Engram rows and the
+  // router bias (zero/vision_deepseek41v.h) - one image, one step of at most its 1,024-row block
   if (so.mmproj != "-") {
     bool gemma = false, proj = false;
+    const bool ds = arch == "deepseek41";
     try {  // (E2B / E4B, with per-layer embeddings, process images causally in any steps)
       const GgufFile g(model);
-      gemma = g.get_str("general.architecture", "") == "gemma4" && g.get_int("gemma4.embedding_length_per_layer_input", 0) == 0;
+      gemma = arch == "gemma4" && g.get_int("gemma4.embedding_length_per_layer_input", 0) == 0;
     } catch (const std::exception&) {
     }
-    if (gemma && so.mmproj.empty()) proj = !model_mmprojs(model).empty();
+    if ((gemma || ds) && so.mmproj.empty()) proj = !model_mmprojs(model).empty();
     if (gemma && (proj || !so.mmproj.empty())) eo.min_chunk = std::max(so.img_max, 2048);
+    if (ds && (proj || !so.mmproj.empty()))
+      eo.min_chunk = std::max(eo.min_chunk, std::max(so.img_max, VisionDeepSeek41V::kBlockCap));
   }
   AutoCtx used_ctx;  // (--ctx auto's count, for the log's memory line)
   std::vector<double> pp_host_gb;  // (--split layer, --ctx auto: each stage's weights in host memory from its probe)
@@ -528,21 +533,34 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   srv.split_ = L->tp ? "tensor" : L->pp ? "layer" : "";
   std::string mmproj = so.mmproj;
   if (!eng.hp.gemma && mmproj != "-") {
-    // Qwen vision (dense and MoE): --mmproj, or the model's own mmproj-*.gguf next to it (model_mmprojs) with a
-    // Qwen3-VL projector inferzero runs
+    // Qwen vision (dense and MoE) and DeepSeek-V4.1: --mmproj, or the model's own mmproj-*.gguf next to it
+    // (model_mmprojs) with a projector inferzero runs
     if (mmproj.empty()) mmproj = own_mmproj(model);
     if (!mmproj.empty()) {
       try {
-        auto v = std::make_unique<VisionQwen3VL>(mmproj, eng);
-        if (v->n_out != eng.hp.n_embd)  // (a projector of another model size)
-          throw std::runtime_error("the projector outputs " + std::to_string(v->n_out) + " values per token, the model takes " +
-                                   std::to_string(eng.hp.n_embd));
-        if (so.img_min > 0) v->min_tokens = so.img_min;
-        if (so.img_max > 0) v->max_tokens = so.img_max;
-        v->min_tokens = std::min(v->min_tokens, v->max_tokens);
-        zlog::eprintf("vision: %s (Qwen3-VL, %d layers, %d..%d tokens per image, encoded on the GPU)\n", mmproj.c_str(),
-                v->n_layer, v->min_tokens, v->max_tokens);
-        srv.set_qvision(std::move(v));
+        if (eng.hp.ds41) {
+          auto v = std::make_unique<VisionDeepSeek41V>(mmproj, eng);
+          if (v->n_out != eng.hp.n_embd)  // (a projector of another model size)
+            throw std::runtime_error("the projector outputs " + std::to_string(v->n_out) + " values per token, the model takes " +
+                                     std::to_string(eng.hp.n_embd));
+          if (so.img_min > 0) v->min_tokens = so.img_min;
+          if (so.img_max > 0) v->max_tokens = so.img_max;
+          zlog::eprintf("vision: %s (DeepSeek-V4.1, %d-layer ViT, %dx%d-pixel cells, up to %d rows per image, encoded on the GPU)\n",
+                        mmproj.c_str(), v->n_layer, v->patch * v->merge, v->patch * v->merge,
+                        v->max_tokens > 0 ? v->max_tokens : VisionDeepSeek41V::kBlockCap);
+          srv.set_dsvision(std::move(v));
+        } else {
+          auto v = std::make_unique<VisionQwen3VL>(mmproj, eng);
+          if (v->n_out != eng.hp.n_embd)  // (a projector of another model size)
+            throw std::runtime_error("the projector outputs " + std::to_string(v->n_out) + " values per token, the model takes " +
+                                     std::to_string(eng.hp.n_embd));
+          if (so.img_min > 0) v->min_tokens = so.img_min;
+          if (so.img_max > 0) v->max_tokens = so.img_max;
+          v->min_tokens = std::min(v->min_tokens, v->max_tokens);
+          zlog::eprintf("vision: %s (Qwen3-VL, %d layers, %d..%d tokens per image, encoded on the GPU)\n", mmproj.c_str(),
+                        v->n_layer, v->min_tokens, v->max_tokens);
+          srv.set_qvision(std::move(v));
+        }
       } catch (const std::exception& e) {
         zlog::eprintf("vision disabled: %s\n", e.what());
       }

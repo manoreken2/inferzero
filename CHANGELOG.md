@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-08 (unreleased)
+
+- **DeepSeek-V4.1 reads images: the `deepseek41v` mmproj on the GPU** (`zero/vision_deepseek41v.h`,
+  `zero/engine.h`, `zero/engine_ds41.h`, `zero/engine_moe.h`, `zero/kernels/ops_vit.cl`, `tools/server*.cpp / .h`,
+  `src/chat.h`):
+  - `--mmproj`, or an `mmproj-*.gguf` next to the model with a `deepseek41v` projector: a 32-layer ViT (1,024 values
+    wide, 16 heads of 64, full attention with a 2-D rotary, SwiGLU FFN) and the aligner that merges each 3 x 3 block
+    of patches into one row of 5,120. Weights f16 on the GPU (0.92 GiB file); the image is resized with bicubic
+    contain and centered on a gray box, exactly like the reference.
+  - What the model sees is the block the reference builds: `<img_start>`, then for every row of cells the cells and
+    a newline row, then `<img_end>` - at most 1,024 rows (`--image-max-tokens`). The rows go through the layers as a
+    chunk of their own: they have no token ids, so the Engram adds nothing for them and the n-gram rows of the text
+    after them treat an image as a dead token, like llama.cpp's `engram_keep = 0`. In a layer that has a vision
+    router bias (`exp_probs_b_vl.bias`: this file has it in its first five layers), an image's chunk picks its
+    experts with it. Plain positions: no M-RoPE for this model.
+  - The server writes the model's own marker for an image part of a message, one `<｜deepseek_image｜>` (the
+    bars are U+FF5C), with nothing around it, and replaces that token with the encoder's rows.
+  - Measured on a development machine with 4 Pro B60s (one GPU), IQ2_XS GSQ + BF16 mmproj: 2,875 x 1,500 -> 948
+    rows, the encoder 1.9 s warm; the whole request 16.5 s of prefill once warm (62.8 tok/s), 8.2 tok/s generation,
+    and the model describes the picture correctly. Numbers in docs/before-after.md.
+  - A run without images is unchanged: the new chunk flag is off, and the Engram block and the router's bias buffer
+    are the ones of before.
+  - Images need one GPU (`--gpus 1`): as for every model, a split model runs text only.
+
 ## 2026-12-07 (unreleased)
 
 - **MoE prompts faster on the A770 / A-series and on Core Ultra iGPUs without XMX (Meteor Lake, Arrow Lake-S / U):

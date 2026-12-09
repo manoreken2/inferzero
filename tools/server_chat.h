@@ -289,7 +289,10 @@
               std::shared_ptr<std::vector<float>> e;
               if (is_img) {
                 const ImageRGB im = img::decode(bytes);
-                e = std::make_shared<std::vector<float>>(qvision_ ? qvision_->encode(im, n, gw, gh) : vision_->encode(im, n));
+                e = std::make_shared<std::vector<float>>(qvision_    ? qvision_->encode(im, n, gw, gh)
+                                                : dsvision_ ? dsvision_->encode(im, n, gw, gh)
+                                                            : vision_->encode(im, n));
+                if (dsvision_) gw = gh = 0;  // (DeepSeek-V4.1: a plain position per row, no M-RoPE grid)
                 zlog::eprintf("image %dx%d -> %d tokens, encoded in %.0f ms\n", im.w, im.h, n, ms_since(t0));
               } else {
                 const std::vector<float> s16 = audio::decode_16k(bytes);
@@ -303,13 +306,14 @@
               img_cache_bytes_ += e->size() * 4;
               it = img_cache_.emplace(h, MediaEmb{e, gw, gh}).first;
             }
-            const int width = is_img ? (qvision_ ? qvision_->n_out : vision_->out_dim()) : audio_->out_dim();
+            const int width =
+                is_img ? (qvision_ ? qvision_->n_out : dsvision_ ? dsvision_->n_out : vision_->out_dim()) : audio_->out_dim();
             const int n = (int)(it->second.e->size() / width);
             const int beg = is_img ? img_beg_ : aud_beg_, end = is_img ? img_end_ : aud_end_;
             if (beg >= 0) P2.push_back(beg);
-            // causal: audio, Qwen images, and every token of E2B / E4B (llama.cpp: "always causal"); the 12B's images
-            // attend to themselves both ways
-            const bool causal = !is_img || qvision_ != nullptr || eng_.hp.n_ple != 0;
+            // causal: audio, Qwen and DeepSeek-V4.1 images, and every token of E2B / E4B (llama.cpp: "always causal");
+            // the 12B's images attend to themselves both ways
+            const bool causal = !is_img || qvision_ != nullptr || dsvision_ != nullptr || eng_.hp.n_ple != 0;
             spans.push_back({P2.size(), n, it->second.e, causal, it->second.gw, it->second.gh});
             // placeholder id: identical media (encoded to the same token count) match in the prefix cache
             const int ph = -1 - (int)((h ^ ((uint64_t)n * 0x9e3779b97f4a7c15ull)) & 0x3fffffff);
