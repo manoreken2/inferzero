@@ -383,6 +383,133 @@ template <bool G> float dot_q5_1(int n, const void* vx, const int8_t* aq, const 
   }
   return hsum8(acc);
 }
+
+// ---- the K-quants (Q2_K / Q3_K / Q4_K / Q5_K / Q6_K, 2026-12-09, #146: before, ARC_XCPU took no layer of a Q3_K_M /
+// Q4_K_M MoE file). Their GPU raw form is the GGUF superblock padded to 8 bytes (gpu_raw_sb: Q2_K 84 -> 88, Q3_K
+// 110 -> 112, Q6_K 210 -> 216; Q4_K / Q5_K already are), so both layouts share the fields and differ only in the
+// stride. ggml's dots take q8_K activations (one scale per 256, with per-16 sums); these take the GPU's (int8, one
+// scale per 32), so each superblock is unpacked to its 256 signed codes with a scale and a min per 16 values, and one
+// core sums them: per 32 activations, as[b] x (scale x sum(q x a) - min x sum(a)) per 16-value half. Exact in
+// integers up to the f32 sums, as the other kernels.
+struct KqSB {
+  alignas(32) int8_t q[256];
+  float s[16], m[16];  // (per 16 values: the scale and the min term's factor; m all 0 for types without mins)
+};
+inline __m256 kq_core(const KqSB& u, const int8_t* a, const float* as, bool mins, __m256 acc) {
+  const __m256i ones16 = _mm256_set1_epi16(1), ones8 = _mm256_set1_epi8(1);
+  for (int b = 0; b < 8; ++b) {
+    const __m256i qv = _mm256_load_si256((const __m256i*)(u.q + 32 * b));
+    const __m256i av = _mm256_loadu_si256((const __m256i*)(a + 32 * b));
+    // (int32 lanes 0-3: values 0-15 of the 32, lanes 4-7: values 16-31)
+    const __m256i p = _mm256_madd_epi16(mul_add_epi8(qv, av), ones16);
+    const __m256 sc = _mm256_mul_ps(_mm256_set1_ps(as[b]), _mm256_set_m128(_mm_set1_ps(u.s[2 * b + 1]), _mm_set1_ps(u.s[2 * b])));
+    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), sc, acc);
+    if (mins) {
+      const __m256i sa = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, av), ones16);
+      const __m256 mc = _mm256_mul_ps(_mm256_set1_ps(as[b]), _mm256_set_m128(_mm_set1_ps(u.m[2 * b + 1]), _mm_set1_ps(u.m[2 * b])));
+      acc = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(sa), mc, acc);
+    }
+  }
+  return acc;
+}
+// (ggml's get_scale_min_k4: Q4_K / Q5_K's 6-bit scale and min of sub-block j)
+inline void kq_scale_min(int j, const uint8_t* q, int& d, int& m) {
+  if (j < 4) d = q[j] & 63, m = q[j + 4] & 63;
+  else d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+}
+inline void kq_unpack_q4_5(const uint8_t* x, bool q5, KqSB& u) {
+  const float d = d16(x), dmin = d16(x + 2);
+  const uint8_t* sc = x + 4;
+  const uint8_t* qh = x + 16;
+  const uint8_t* qs = x + (q5 ? 48 : 16);
+  const __m256i m4 = _mm256_set1_epi8(0xF), b16 = _mm256_set1_epi8(16);
+  const __m256i hv = q5 ? _mm256_loadu_si256((const __m256i*)qh) : _mm256_setzero_si256();
+  for (int p = 0; p < 4; ++p) {
+    const __m256i v = _mm256_loadu_si256((const __m256i*)(qs + 32 * p));
+    __m256i lo = _mm256_and_si256(v, m4), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+    if (q5) {  // (sub-block j's fifth bit: bit j of qh[l])
+      const __m256i bl = _mm256_set1_epi8((char)(1 << (2 * p))), bh = _mm256_set1_epi8((char)(1 << (2 * p + 1)));
+      lo = _mm256_add_epi8(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hv, bl), bl), b16));
+      hi = _mm256_add_epi8(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hv, bh), bh), b16));
+    }
+    _mm256_store_si256((__m256i*)(u.q + 64 * p), lo);
+    _mm256_store_si256((__m256i*)(u.q + 64 * p + 32), hi);
+  }
+  for (int j = 0; j < 8; ++j) {
+    int s, m;
+    kq_scale_min(j, sc, s, m);
+    u.s[2 * j] = u.s[2 * j + 1] = d * (float)s;
+    u.m[2 * j] = u.m[2 * j + 1] = dmin * (float)m;
+  }
+}
+inline void kq_unpack_q6(const uint8_t* x, KqSB& u) {
+  const uint8_t* ql = x;
+  const uint8_t* qh = x + 128;
+  const int8_t* sc = (const int8_t*)(x + 192);
+  const float d = d16(x + 208);
+  const __m256i m4 = _mm256_set1_epi8(0xF), m2 = _mm256_set1_epi8(3), o32 = _mm256_set1_epi8(32);
+  for (int n = 0; n < 2; ++n) {
+    const __m256i l0 = _mm256_loadu_si256((const __m256i*)(ql + 64 * n)), l1 = _mm256_loadu_si256((const __m256i*)(ql + 64 * n + 32));
+    const __m256i h = _mm256_loadu_si256((const __m256i*)(qh + 32 * n));
+    auto hb = [&](int sh) { return _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, sh), m2), 4); };
+    const __m256i v0 = _mm256_or_si256(_mm256_and_si256(l0, m4), hb(0));
+    const __m256i v1 = _mm256_or_si256(_mm256_and_si256(l1, m4), hb(2));
+    const __m256i v2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4), hb(4));
+    const __m256i v3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4), hb(6));
+    _mm256_store_si256((__m256i*)(u.q + 128 * n), _mm256_sub_epi8(v0, o32));
+    _mm256_store_si256((__m256i*)(u.q + 128 * n + 32), _mm256_sub_epi8(v1, o32));
+    _mm256_store_si256((__m256i*)(u.q + 128 * n + 64), _mm256_sub_epi8(v2, o32));
+    _mm256_store_si256((__m256i*)(u.q + 128 * n + 96), _mm256_sub_epi8(v3, o32));
+  }
+  for (int g = 0; g < 16; ++g) u.s[g] = d * (float)sc[g], u.m[g] = 0.0f;
+}
+// (Q2_K / Q3_K: 2-bit codes, 4 per byte, the half n's 32 bytes shifted by 2j for values 128n + 32j ...; per 16 values
+//  a scale byte (Q2_K: 4 bits of scale, 4 of min) or a 6-bit scale (Q3_K, biased by 32) with the high bit from hmask)
+inline void kq_unpack_q2_3(const uint8_t* x, bool q3, KqSB& u) {
+  const uint8_t* qs = q3 ? x + 32 : x + 16;
+  const __m256i m2 = _mm256_set1_epi8(3), f4 = _mm256_set1_epi8(4);
+  const __m256i hm = q3 ? _mm256_loadu_si256((const __m256i*)x) : _mm256_setzero_si256();
+  for (int n = 0; n < 2; ++n) {
+    const __m256i v = _mm256_loadu_si256((const __m256i*)(qs + 32 * n));
+    for (int j = 0; j < 4; ++j) {
+      __m256i c = _mm256_and_si256(_mm256_srli_epi16(v, 2 * j), m2);
+      if (q3) {  // (a clear hmask bit: the code less 4)
+        const __m256i bit = _mm256_set1_epi8((char)(1 << (4 * n + j)));
+        c = _mm256_sub_epi8(c, _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm, bit), bit), f4));
+      }
+      _mm256_store_si256((__m256i*)(u.q + 128 * n + 32 * j), c);
+    }
+  }
+  if (q3) {
+    const float d = d16(x + 108);
+    uint32_t aux[4];
+    memcpy(aux, x + 96, 12);
+    const uint32_t k1 = 0x03030303, k2 = 0x0f0f0f0f, tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & k2) | (((tmp >> 4) & k1) << 4);
+    aux[3] = ((aux[1] >> 4) & k2) | (((tmp >> 6) & k1) << 4);
+    aux[0] = (aux[0] & k2) | (((tmp >> 0) & k1) << 4);
+    aux[1] = (aux[1] & k2) | (((tmp >> 2) & k1) << 4);
+    const int8_t* s6 = (const int8_t*)aux;
+    for (int g = 0; g < 16; ++g) u.s[g] = d * (float)(s6[g] - 32), u.m[g] = 0.0f;
+  } else {
+    const float d = d16(x + 80), dmin = d16(x + 82);
+    for (int g = 0; g < 16; ++g) u.s[g] = d * (float)(x[g] & 0xF), u.m[g] = dmin * (float)(x[g] >> 4);
+  }
+}
+// T: the GGUF type; SB: the superblock's bytes in the layout read
+template <uint32_t T, size_t SB> float dot_kq(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  constexpr bool mins = T == GGML_Q2_K || T == GGML_Q4_K || T == GGML_Q5_K;
+  KqSB u;
+  __m256 acc = _mm256_setzero_ps();
+  for (int i = 0; i < n / QK; ++i, x += SB) {
+    if (T == GGML_Q4_K || T == GGML_Q5_K) kq_unpack_q4_5(x, T == GGML_Q5_K, u);
+    else if (T == GGML_Q6_K) kq_unpack_q6(x, u);
+    else kq_unpack_q2_3(x, T == GGML_Q3_K, u);
+    acc = kq_core(u, aq + QK * i, as + 8 * i, mins, acc);
+  }
+  return hsum8(acc);
+}
 #endif  // __AVX2__
 
 // a row kernel for a GGUF type and a layout (gpu: the expert file's GPU raw form): its dot, the values a block holds,
@@ -404,6 +531,12 @@ inline Kern kern(uint32_t t, bool gpu) {
     case GGML_MXFP4: return {gpu ? dot_mxfp4<true> : dot_mxfp4<false>, 32, 136};
     case GGML_Q8_0: return {gpu ? dot_q8_0<true> : dot_q8_0<false>, 32, 272};
     case GGML_Q5_1: return {dot_q5_1<false>, 32, 192};
+    // (the K-quants: the GGUF superblock, padded to 8 bytes in the GPU raw form)
+    case GGML_Q2_K: return {gpu ? dot_kq<GGML_Q2_K, 88> : dot_kq<GGML_Q2_K, 84>, 256, gpu ? 88u : 84u};
+    case GGML_Q3_K: return {gpu ? dot_kq<GGML_Q3_K, 112> : dot_kq<GGML_Q3_K, 110>, 256, gpu ? 112u : 110u};
+    case GGML_Q4_K: return {dot_kq<GGML_Q4_K, 144>, 256, 144};
+    case GGML_Q5_K: return {dot_kq<GGML_Q5_K, 176>, 256, 176};
+    case GGML_Q6_K: return {gpu ? dot_kq<GGML_Q6_K, 216> : dot_kq<GGML_Q6_K, 210>, 256, gpu ? 216u : 210u};
   }
 #else
   (void)t, (void)gpu;

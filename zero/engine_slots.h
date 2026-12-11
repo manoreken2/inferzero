@@ -12,10 +12,12 @@
     c = (c + 15) / 16 * 16;
     if (hp.ds41) return ds_ctx_buf_bytes(c);  // (DeepSeek-V4.1: its own caches and buffers, zero/engine_ds41.h)
     size_t n = 4 * (size_t)std::max(c / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4;  // apart_
-    if (hp.n_qsa) n += (size_t)256 * qsa_blocks(c) * 4 + (size_t)max_chunk * qsa_mask_words(c) * 4;  // QSA scores, masks
+    if (stage_qsa_count() > 0)
+      n += (size_t)256 * qsa_blocks(c) * 4 + (size_t)max_chunk * qsa_mask_words(c) * 4 +  // QSA scores, masks
+           (attn_plan().qsl ? (size_t)8 * qsa_tls(c) * 4 : 0);  // and the seen tiles' lists
     if (lm_stream_alloc()) {  // (as alloc_buffers makes it; DeepSeek-V4.1 returned above)
       const int seg = lm_seg_for(c);
-      n += (size_t)(seg + max_chunk) * (hp.hce() + (hp.ple_layer >= 0 ? hp.n_embd : 0)) * 4;  // x_all_ (+ PLE rows)
+      n += (size_t)(seg + max_chunk) * (hp.hce() + (has_ple() ? hp.n_embd : 0)) * 4;  // x_all_ (+ PLE rows)
     }
     return n;
   }
@@ -24,6 +26,7 @@
   size_t kv_pos_bytes() const {
     if (!opt.attn_int8) return 4 * (size_t)hp.head_dim;  // (--attn-f32: f16 K and V rows, load_attn's kc / vc)
     if (hp.qwen3) return (size_t)(kc_bytes() + 2) * hp.head_dim;  // (Qwen3 dense: f16 (or f32) K and f16 V rows only)
+    if (kv_v4r()) return (size_t)hp.head_dim + hp.head_dim / 2 + 8;  // (ARC_KV_V4R: V in 4 bits, load_attn)
     return 2 * (size_t)hp.head_dim + 8;
   }
   size_t mtp_kv_bytes(int c) const {
@@ -76,17 +79,19 @@
     } else {
       int nl = mtp_block_ ? 1 : 0;
       for (const Layer& L : layers_) nl += !hp.recurrent(L.il);
-      n += (size_t)nl * hp.n_head_kv * c * kv_pos_bytes();
-      n += (size_t)hp.n_qsa * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
+      n += (size_t)nl * ((size_t)hp.n_head_kv * c * kv_pos_bytes() + v4w_bytes());  // (+ ARC_KV_V4R_WIN's window)
+      n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     }
     return n;
   }
+  size_t qsa_tail_bytes() const { return qsa_host() < 0 ? (size_t)stage_qsa_count() * 4096 : 0; }
   // GPU bytes of the server's two recurrent-state snapshots
   size_t snapshot_bytes() const {
     if (hp.inkling) return 2 * (ink_conv_bytes() + (size_t)hp.n_embd * 4);  // (the conv arena, the drafter's row)
     size_t n = 0;
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) n += state_bytes() + conv_bytes();
+    n += qsa_tail_bytes();
     return 2 * (n + (has_mtp ? (size_t)hp.n_embd * 4 : 0));
   }
   uint64_t device_mem() const {
@@ -97,6 +102,17 @@
     static const double cap = getenv("ARC_GPU_MEM_GB") ? atof(getenv("ARC_GPU_MEM_GB")) : 0;
     if (cap > 0) v = std::min<cl_ulong>(v, (cl_ulong)(cap * 1073741824.0));
     if (zrt::integrated()) return igpu_share(v, cap > 0);
+    // (a layer split's stage: its GPU's cross-process free VRAM through Sysman, read once a load (the auto VRAM
+    //  shares' own figure, issue #163), not the card's whole memory, which counts what another server holds there.
+    //  Not under ARC_TP_SIM (every stage on GPU 0); where Sysman says nothing the card's memory stands)
+    if (opt.pp_size > 1 && !(getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0)) {
+      if (!sysman_read_) {
+        sysman_read_ = true;
+        uint64_t fb = 0, tb = 0;
+        if (ze_sysman_mem(plan_dev_ ? plan_dev_->dev : zrt::D().dev, fb, tb)) sysman_cap_ = fb;
+      }
+      return std::min<uint64_t>(v, sysman_cap_);
+    }
     // (a discrete card on Windows: at most what WDDM lets this process keep on it, read once a load; see wddm_room)
     if (wddm_cap_ == 0) {
       uint64_t b = 0, u = 0;
@@ -124,6 +140,10 @@
   //  one for each model, server_load.h); 0 not read yet, UINT64_MAX none. wddm_name_: the adapter it was read from)
   mutable uint64_t wddm_cap_ = 0;
   mutable std::string wddm_name_;
+  // (device_mem's Sysman cap, a layer split's stage: its GPU's free VRAM, read once at its first call, as the WDDM
+  //  budget's; UINT64_MAX when Sysman says nothing)
+  mutable uint64_t sysman_cap_ = UINT64_MAX;
+  mutable bool sysman_read_ = false;
   // An integrated GPU's share is system RAM, and on Linux the driver reports nearly all of it: every plan that fills
   // the share left the system almost nothing. tof06's Arc 140T (31 GB of RAM, a 28.51-GiB share) got Inkling at
   // 487,424 tokens with 0.00 GiB left and lost the GPU at its first prompt (ENOMEM, #127). So an iGPU's share counts
@@ -234,6 +254,7 @@
         hsnap_.S.push_back(read_buf(L.S, state_bytes()));
         hsnap_.S.push_back(read_buf(L.conv_state, conv_bytes()));
       }
+    if (qsa_tail_buf_) hsnap_.qtail = read_buf(qsa_tail_buf_, qsa_tail_buf_->size);
     if (has_mtp) {
       flush_mtp_pending();
       hsnap_.h = read_buf(hlast_, mtp_hw() * 4);
@@ -260,6 +281,7 @@
         write_buf(L.S, hsnap_.S[k++]);
         write_buf(L.conv_state, hsnap_.S[k++]);
       }
+    if (qsa_tail_buf_ && !hsnap_.qtail.empty()) write_buf(qsa_tail_buf_, hsnap_.qtail);
     if (has_mtp) {
       write_buf(hlast_, hsnap_.h);
       pend_toks_.clear();
@@ -267,8 +289,88 @@
     pos = hsnap_.pos;
     // verify() embeds directly, without forward()'s PLE predecessor refresh.
     // The restored convolution state owns the history for this checkpoint.
-    if (hp.ple_layer >= 0) ple_sync();
+    if (has_ple()) ple_sync();
     return true;
+  }
+
+  // Prompt checkpoints (#147, 2026-12-09): host snapshots taken inside a long prompt, at its chunk boundaries, so a
+  // later request of a DeltaNet hybrid that shares the prompt's start resumes at the last one before it diverges,
+  // not at the system prompt's end. Each is a host snapshot (the recurrent states, the MTP row: snapshot_host), kept
+  // by the bound slot in position order; the server chooses where and how many (tools/server_chat.h). The KV cache
+  // rows before a checkpoint stay where they are: it is valid while the tokens before it are the cache's.
+  // Their RAM comes from the load's plan (unplanned, they grew by up to 1 GiB beside a RAM tier sized from the same
+  // free RAM, enough to page a 16-32 GB machine):
+  //  - ckpt_reserve(): this GPU's part of opt.ckpt_gb (a split model: / N), for a model with DeltaNet layers only;
+  //    the automatic RAM tier leaves it free and a hand-set one is capped below it (open_experts);
+  //  - ckpt_cap(): that, capped at the end of the load to the RAM free then, less the tier's part not filled yet and
+  //    2 GiB for the system (as a hand-set tier's cap), with a line; the server keeps a slot's checkpoints under it /
+  //    the slots.
+  uint64_t ckpt_reserve() const {
+    if (opt.ckpt_gb <= 0 || hp.ssm_d_state <= 0) return 0;
+    const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
+    return (uint64_t)(opt.ckpt_gb * 1073741824.0 / N);
+  }
+  uint64_t ckpt_cap() const { return ckpt_cap_; }
+  void plan_ckpt_cap() {
+    ckpt_cap_ = 0;
+    const uint64_t r = ckpt_reserve();
+    if (r == 0) return;
+    const uint64_t N = tp_on() ? (uint64_t)std::max(1, opt.tp_size) : 1;
+    const uint64_t cap = xc_ ? xc_->st.ram_cap() : 0, used = xc_ ? xc_->st.ram_bytes() : 0;
+    const uint64_t tier_left = (cap > used ? cap - used : 0) * N, avail = plat::ram_available();
+    const uint64_t keep = (2ull << 30) + tier_left;
+    ckpt_cap_ = std::min(r, avail > keep ? (avail - keep) / N : 0);
+    if (!tp_on() || opt.tp_rank == 0) {
+      char t[96] = "";
+      if (tier_left) snprintf(t, sizeof t, " and %.1f for the RAM tier's part not filled yet", tier_left / 1073741824.0);
+      zlog::eprintf("inferzero: prompt checkpoints: up to %.2f GiB of host RAM (ARC_PROMPT_CKPT_GB %.2f; the RAM free "
+                    "now, %.1f GiB, less 2 for the system%s)\n",
+                    ckpt_cap_ * N / 1073741824.0, opt.ckpt_gb, avail / 1073741824.0, t);
+    }
+  }
+  // (the mirrored call runs on every shard; snapshot_host inside it is nested, so each shard fills its own)
+  void ckpt_take() {
+    TP_MIRROR(ckpt_take(), TpMirror::kNone, 0);
+    HostSnap keep = std::move(hsnap_);
+    snapshot_host();
+    const int p = hsnap_.pos;
+    if (p >= 0) {
+      while (!ckpts_.empty() && ckpts_.back().pos >= p) ckpts_.pop_back();
+      ckpts_.push_back(std::move(hsnap_));
+    }
+    hsnap_ = std::move(keep);
+  }
+  int ckpt_count() const { return (int)ckpts_.size(); }
+  int ckpt_pos(int i) const { return ckpts_[i].pos; }
+  template <class HS>  // (HostSnap: declared further down, zero/engine_sessions.h)
+  static size_t host_snap_bytes(const HS& s) {
+    size_t n = s.h.size() + s.qtail.size();
+    for (const auto& v : s.S) n += v.size();
+    for (const auto& v : s.ds) n += v.size();
+    for (const auto& v : s.ring) n += v.size();
+    return n;
+  }
+  size_t ckpt_bytes() const {
+    size_t n = 0;
+    for (const auto& c : ckpts_) n += host_snap_bytes(c);
+    return n;
+  }
+  void ckpt_drop(int i) {
+    TP_MIRROR(ckpt_drop(i), TpMirror::kNone, 0);
+    if (i >= 0 && i < (int)ckpts_.size()) ckpts_.erase(ckpts_.begin() + i);
+  }
+  // every checkpoint past position p
+  void ckpt_drop_after(int p) {
+    TP_MIRROR(ckpt_drop_after(p), TpMirror::kNone, 0);
+    while (!ckpts_.empty() && ckpts_.back().pos > p) ckpts_.pop_back();
+  }
+  bool ckpt_restore(int i) {
+    TP_MIRROR(ckpt_restore(i), TpMirror::kNone, 0);
+    if (i < 0 || i >= (int)ckpts_.size()) return false;
+    std::swap(hsnap_, ckpts_[i]);
+    const bool ok = restore_host();
+    std::swap(hsnap_, ckpts_[i]);
+    return ok;
   }
 
   // ---------------------------------------------------------------- conversation slots (server --slots)
@@ -333,7 +435,7 @@
     // (with the verification pass's state, so that a slot's drafts can wait for verify_done while other slots run:
     //  S_next and the inputs verify_done replays, the pass's hidden states, its DFlash2 rows)
     auto add_layer = [&](Layer& L) {
-      for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre, &L.ixsv,
+      for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.vwin, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre, &L.ixsv,
                         &L.xin, &L.qkvin, &L.abin})
         add(*f);
       if (!opt.attn_int8 || frows_) { add(L.kc); add(L.vc); }
@@ -343,6 +445,7 @@
     add(hlast_);
     add(hpend_);
     add(hver_);
+    add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
     for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
     if (dfl_) {
@@ -404,7 +507,14 @@
   // (Flash Next without a drafter: its PLE token ids, conv and history and its QSA blocks per sequence too); every
   // slot's drafts settled; up to 1 + max(drafts, slots - 1) rows.
   // The bound slot stays bound.
-  bool batch_ok() const { return (!hp.hc || !has_mtp) && opt.attn_int8 && slot_ptrs_.size() > 1; }
+  // (float attention: Qwen4 / Flash Next's precise mode, hp.hc with attn_int8 off, engine.h. The batched pass runs it
+  //  per sequence (qsa_float_attention, layer_attn's batch_ branch, since the precise repair of 2026-11-13), but this
+  //  gate kept int8 only, so Qwen4's slots, precise by default, ran one at a time: zchef2k's 2 x A770, serverz --split
+  //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
+  //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
+  bool batch_ok() const {
+    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+  }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
@@ -433,7 +543,10 @@
     }
     const int Mp = 16;
     if (pp_first()) embed(toks.data(), B, Mp);
-    else pp_load(0, B, Mp, x_);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
+    else {
+      pp_load(0, B, Mp, x_);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
+      if (has_ple()) ple_embed(toks.data(), B);
+    }
     // (DFlash2: every row's features go to the first accumulator; each slot's ring takes its row below)
     pos = 0;
     dfl_cap_lo_ = dfl_cap_base_ = 0;
@@ -629,6 +742,7 @@
     h.ple_prev[1] = ple_prev_[1];
     h.snaps = std::move(snaps_);
     h.hsnap = std::move(hsnap_);
+    h.ckpts = std::move(ckpts_);
     h.dfl_ema = dfl_ema_;
     h.dfl_wait = dfl_wait_;
     h.dfl_gap = dfl_gap_;
@@ -652,6 +766,7 @@
     ple_prev_[1] = g.ple_prev[1];
     snaps_ = std::move(g.snaps);
     hsnap_ = std::move(g.hsnap);
+    ckpts_ = std::move(g.ckpts);
     dfl_ema_ = g.dfl_ema;
     dfl_wait_ = g.dfl_wait;
     dfl_gap_ = g.dfl_gap;
@@ -703,7 +818,7 @@
   //  drafts also S_next, conv_pre, xin, qkvin, abin; hlast_ / hpend_ / hver_; DFlash2's rings and rows)
   size_t slot_bytes(int c) const {
     size_t n = ctx_bytes(c) - ctx_buf_bytes(c);
-    const bool spec = opt.mtp && !hp.gemma;
+    const bool spec = (opt.mtp || copy_on()) && !hp.gemma;
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {
         n += state_bytes() + conv_bytes();
@@ -711,6 +826,7 @@
           n += state_bytes() + conv_bytes() + 2 * (size_t)(1 + kMaxDrafts) * hp.conv_dim() * 4 +
                (size_t)(1 + kMaxDrafts) * 2 * hp.ssm_nv * 4;
       }
+    n += qsa_tail_bytes();
     if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
     n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;

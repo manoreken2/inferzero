@@ -91,7 +91,7 @@ src/        shared code: quants.h + iq_tables.h (GGUF decoding / repacking), tok
             gguf.h, log.h (the log: docs/logging.md), load_progress.h (the `progress:` lines), platform.h /
             platform_net.h / platform_proc.h (files, sockets, child processes on Windows and Linux), app_dir.h (the
             data folder), kcache.h (the compiled-kernel cache), crash_log.h, cpu_check.h, full_speed.h, curl_min.h
-            (libcurl on Linux), pbkdf2.h, autoround_revision.h, clrt.h / cl_min.h (OpenCL loader for clinfo, the
+            (libcurl on Linux), pbkdf2.h, clrt.h / cl_min.h (OpenCL loader for clinfo, the
             benchmarks and tests)
 zero/       the engine: engine.h (the forward passes, dispatch) with its parts, included inside class Engine:
             engine_setup.h, engine_load.h, engine_load_gemma.h, engine_alloc.h, engine_stream.h (setup, weights,
@@ -130,16 +130,15 @@ tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cac
             pdf_images.h (reading documents: outline, BM25 search), server_terminal.h (the terminal tool),
             ref_forward.cpp (f32 CPU reference: Qwen3.5, Qwen3.5-MoE, Gemma 4, Flash Next, DeepSeek-V4.1),
             gemma4v_ref.cpp / gemma4a_ref.cpp / ref_qwen3a.cpp / ref_whisper.cpp (f32 encoder references),
-            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), import_autoround_experts.cpp / import_autoround_pack.cpp
-            (AutoRound INT4 experts), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
+            convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
 bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, gpu_bench, membw_probe, xw_peak, ...),
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
             prompt_bench.ps1, review_data.ps1 (review data); gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
             f33_sweep.ps1 / gemv_probe.ps1 / replay_probe.cpp (settings and launch costs to
             measure on a discrete card)
 scripts/    zero-server.ps1 (server in the background), zero-launcher.ps1 (launcher window, zero-launcher.cmd) with
-            launcher-*.ps1, get-models.ps1 + model-catalog.ps1 + hf-get.ps1 (downloads), autoround.ps1 /
-            get-autoround.ps1, remote-tunnel.ps1, zero-pi.ps1 (Pi launcher), install-pi.ps1 (commands and Pi's model
+            launcher-*.ps1, get-models.ps1 + model-catalog.ps1 + hf-get.ps1 (downloads),
+            remote-tunnel.ps1, zero-pi.ps1 (Pi launcher), install-pi.ps1 (commands and Pi's model
             list), pi-models.ps1 (writes that list), make-package.ps1 / make-package-linux.sh (release packages)
 docker/     Dockerfile (Ubuntu 24.04, Intel's GPU runtime, a release's Linux package), compose.yaml, kubernetes.yaml
             (Intel's GPU device plugin), entrypoint.sh (not tested yet: docs/install.md)

@@ -58,9 +58,672 @@
     and the model describes the picture correctly. Numbers in docs/before-after.md.
   - A run without images is unchanged: the new chunk flag is off, and the Engram block and the router's bias buffer
     are the ones of before.
-  - Images need one GPU (`--gpus 1`): as for every model, a split model runs text only.
+  - Images need one GPU (`--gpus 1`): as for every model, a split model runs text only (until the 2026-12-11
+    entry above: DeepSeek-V4.1 reads images on the tensor split too).
 
-## 2026-12-07 (unreleased)
+## 2026-12-11: released as 2026.12.11.02
+
+- **Arc A770 / A750: Qwen4 and Flash Next generate ~2.5 % faster in the precise mode.** The attention for one token
+  runs one sub-group a work-group instead of 16, as on the Core Ultra 100H: on hansong80's A770, Qwen4 35B-A3B 37.7 ->
+  38.6 tok/s after a 512-token prompt and 35.6 -> 36.6 after 4K (measured with `ARC_ATTN_PLAN=fz=1` on the version
+  before). The same output bit for bit. `ARC_ATTN_PLAN=fz=16` gives the old form.
+
+- **Split models: `ARC_TP_SIM=0` is off in the memory plan too.** The switch that runs a split's shards on one GPU (a
+  test) counted as on in a few places when set to 0: each GPU's memory was divided by the number of GPUs when the
+  automatic context was worked out. Unset or 1: unchanged.
+
+- **`runz --gpus N --mtp`: the model's own number of drafts a step, not 1.** Without `--mtp-drafts`, a split model
+  drafted one token a step; it now drafts as many as on one GPU (Qwen3.5 4B 3, Qwen3.6 35B-A3B 5 on the laptop).
+  `--mtp-drafts N` and the server: unchanged.
+- **Arc A770 / A750 and the Arc 140T: long prompts a little faster, more of a prompt's kernels with more registers.**
+  The step that unpacks the weights before each prompt product now uses 256 registers a thread on these GPUs, and on the
+  A-series three small prompt kernels too. Measured by their owners forcing such settings on earlier versions, not yet
+  with this one: an A770's 27B 4K prompt +2.2 % with the unpacking alone (1,828 -> 1,869 tok/s), +6.0 % with a longer
+  list that also slowed generation by 6.6 % (hansong80); a 140T's unpacking 161 -> 92 ms (tof06). Generation's kernels
+  and the output are unchanged. `ARC_PROMPT_GRF=128` gives the old form, `=256` tries it on other GPUs.
+
+- **Linux: what to do when the server hangs at startup on a card without a monitor (#148).** On an Arc Pro B50 in a
+  Proxmox VM, the `xe` driver's search for a monitor blocked the server. The Linux part of
+  [docs/install.md](docs/install.md) has the signs and the two kernel settings that fixed it there (reported by
+  sheetsg77).
+
+- **MoE models, long prompts run layer by layer: far fewer experts read from the SSD.** When a prompt went through the
+  layers once per 8,192 tokens instead of once per chunk, the expert cache threw out experts the next layers still
+  needed. On the laptop, Qwen4 35B-A3B now reads 4,889 experts instead of 18,173 for a 16K prompt, with the same output
+  bit for bit; the speed is about the same there. This is for `runz` prompts fed in one call and for DeepSeek-V4.1 with
+  `ARC_DS_LM=1`. The server feeds Qwen4 chunk by chunk as before.
+
+- **Server and web UI: a long prompt's progress shows at once and moves steadily.** The count came only after each
+  whole piece of the prompt, 4,096 tokens, ~22 s on a Core Ultra 5 125H: "processing prompt…" stood still until then.
+  The total and the cached part now show as soon as the prompt starts, and the count moves as the GPU finishes each
+  layer (every 8 layers on Arc A-series cards). A model split over several GPUs: at once, then after each piece as before.
+
+- **Server: a model switch shows what it is doing, and the server answers while it does.** The first load of a model
+  after an update compiles its GPU kernels, which can take minutes (4.5 on a Core Ultra 5 125H for Qwen4 with its MTP
+  head). The progress line said "up to a minute" and did not move. Compiling is now a phase of its own, "Compiling
+  kernels: 40 so far", in the log, the launcher, zero-server's progress bar and the web UI, where the waiting answer
+  said "loading the model…"; with every kernel cached it does not show. `/health`, `/v1/models`, `/props` and the web
+  UI's page got no reply until the switch ended; they now answer at once, `/health` with 503 and `"status": "loading"`
+  or `"compiling"`, as llama-server does while it loads (docs/server.md).
+
+- **Core Ultra 100H iGPUs (Meteor Lake, Xe-LPG): Qwen4 generates ~1 % faster in the precise mode.** One
+  launch fewer a MoE layer (`qin` below, now on by default there): on the laptop's 125H, Qwen4 35B-A3B 1.4 % faster
+  after a 4K prompt and 0.9 % after 512, the MoE kernels 4 % shorter; the fast mode about the same speed. The same
+  output bit for bit. `ARC_MOE_PLAN=qin=0` gives the old form. The Arc 140T and other GPUs: unchanged.
+
+- **Contributors: one launch fewer a MoE layer when generating, opt-in, and `gpu_sweep -MoeDec` to measure it.**
+  `ARC_MOE_PLAN=qin=1` (`ARC_MOE_DN_QIN=1` still works) lets the MoE down kernel quantize its own input, so the
+  separate `moe_quant` launch goes: 40 fewer launches a token on Qwen4 35B-A3B. It now works in Qwen4 / Flash Next's
+  precise mode and on every expert type (Q4_K / Q5_K down included), with the same output bit for bit. On the laptop
+  the precise mode generates ~1 % faster after 512 and 4K tokens (the MoE kernels 4 % shorter). Every default is
+  unchanged. `bench\gpu_sweep.ps1 -MoeModel <MoE model> -Phases A -MoeDec` (`--moe-dec` in `gpu_sweep.sh`) times it
+  against the defaults in both modes, for discrete cards where a launch costs more.
+
+- **Core Ultra 100H iGPUs (Meteor Lake, Xe-LPG): Qwen4 generates up to ~3 % faster after long prompts.**
+  The precise mode's attention for one token runs one sub-group a work-group (`fz=1` above) instead of 16: on the
+  laptop's 125H, Qwen4 35B-A3B 14.94 -> 15.33 tok/s after a 32K prompt (the attention 28 % shorter), ~2 % after 4K,
+  no change after 512. The same output bit for bit. `ARC_ATTN_PLAN=fz=16` gives the old form. The Arc 140T:
+  unchanged.
+
+- **Contributors: three opt-in settings for Qwen4 / Flash Next generation's attention, and `gpu_sweep -AttnDec` to
+  measure them.** `ARC_ATTN_PLAN=fz=N` (1 / 2 / 4 / 8 / 16) sets how many sub-groups share a work-group,
+  `fcomb=1` combines the attention's split parts inside the attention kernel (one launch less a layer), and `fgate=1`
+  also gates and quantizes its output there (one more launch less). The output is the same bit for bit; every
+  default is unchanged. On the laptop `fz=1` is the one that pays: generation 2.7 % faster after a 32K prompt (the
+  attention 28 % shorter), about 2 % after 4K, nothing after 512; `fcomb` costs more than the launch it saves there. `bench\gpu_sweep.ps1 -MoeModel <Qwen4> -Phases A
+  -AttnDec` (`--attn-dec` in `gpu_sweep.sh`) times each against the defaults after 512, 4K and 32K tokens, for
+  discrete cards where a launch costs more.
+
+## 2026-12-10 to 2026-12-11: released up to 2026.12.11.01
+
+- **B-series cards: the CPU no longer computes missing MoE experts by default, except for Flash Next (#123).** With
+  experts streamed from RAM, `ARC_XCPU` had the CPU compute the experts the card's cache missed. On Qwen4 35B-A3B the
+  GPU sat idle while it waited for them: Andr010's B580 generated 41.3 tok/s with it and 56.9 without, their B60 with
+  an 8 GB expert cache 44.45 and 54.68. Flash Next, where a B60 on PCIe 3.0 x8 measured it 17 % faster, keeps it.
+  `--opt xcpu` (`ARC_XCPU=1`) turns it on for any model, `ARC_XCPU=0` off. iGPUs and Alchemist cards: no change.
+
+- **`ARC_XCPU` works with `ARC_XSPLIT=0` (#123, #165).** The CPU's share of a token's missing MoE experts used to
+  run only inside the expert cache's split (cached experts first, the rest after their reads), so turning the split
+  off also turned the CPU's experts off. Now they are separate: with the split off, the card runs all of its own
+  experts in one launch while the CPU computes the others. The same output bit for bit. No default changes yet; this
+  lets each GPU kind choose the split and the CPU's experts on their own measurements.
+
+- **Streamed MoE models with `ARC_XCPU` (the B-series default): a layer's cached experts start sooner when the CPU
+  computes all of its missing ones (#123).** They waited for bookkeeping that only the GPU's own misses need. The
+  same output bit for bit; on the laptop no change in speed (its wait there was already short), on B-series cards
+  to be measured.
+- **Discrete cards: MoE generation with experts streamed from RAM copies them on the copy engine (#165 by
+  lact-lab).** On a one-token step, the expert cache now moves its misses and evictions on the GPU's copy engine,
+  starting the copies from RAM before it waits on the SSD, while the GPU computes. On an Arc A770 with the split off
+  (Alchemist's new default): Tiel-Coder 35B-A3B at a 67 % hit rate 19.25 -> 21.10 tok/s (+9.6 %); Qwen4 35B-A3B at
+  87 % unchanged (28.06 / 27.90). The same text, bit for bit. `ARC_XCOPY=0` turns it off; iGPUs and cards without a
+  copy engine keep the old path.
+
+- **Alchemist cards (A770 / A750 / A580): MoE generation 12-13 % faster with streamed experts (#165).** When a
+  token's MoE layer had experts both in the card's cache and not, the cached ones ran first while the others were
+  read, then the others (`ARC_XSPLIT`). On an A770 that cost more than it saved: lact-lab measured Qwen4 35B
+  (precise, 87 % of the experts in the cache) 24.97 -> 28.21 tok/s and Tiel-Coder 35B-A3B (67 %) 17.20 -> 19.30 with
+  it off. Off by default there now; the text is the same bit for bit. `ARC_XSPLIT=1` turns it back on; with
+  `ARC_XCPU=1` it stays on. B-series cards and iGPUs: unchanged.
+
+- **New: MTP drafting on a split model (`--gpus N --mtp`, #160 by catduckgnaf).** GPU 0 holds and runs the MTP
+  layer; every shard applies its part of the output head to the draft and verifies the same tokens. On three Pro
+  B50s the 27B generates 40-44 % faster with 3 drafts, the same text as without drafting. MoE models gain less, or
+  lose at 3 drafts (Ornith 35B-A3B: -12 to -15 %; +18 % at `--mtp-drafts 1` on a code edit). Without `--mtp` the
+  logits are unchanged bit for bit. Checked on the laptop with `ARC_TP_SIM=1` over 2, 3 and 4 shards: the plain
+  dumps equal main's, and the greedy text with `--mtp` equals the text without it, drafting on every split.
+
+- **runz: `ARC_LAUNCH_STATS=1` also for plain generation.** The launches, host waits and their causes per token
+  were printed only after `--bench-pp`'s tg run; `runz <model> "<prompt>" --n N` printed none of them. Now it prints
+  the same lines after its "generation:" line. (The line on the GPU's idle time after waits goes to stderr at exit,
+  as before.)
+
+
+- **The server: sampled JSON output faster again (#151).** Since `json_object` / `json_schema`
+  output began with the model's own draw, every sampled token read the whole logits row (248,320 values) and ran the
+  full sampler over it, even where the GPU had already compacted the row. zchef2k's two A770s went 54.3 -> 52.9 tok/s.
+  Now the draw uses the compacted row when there is one, and otherwise compacts the full row on the CPU first (about
+  0.5 ms a token instead of 2 ms on the laptop). The tokens and the random draws are the same as before, checked
+  against the old sampler over 9,600 test steps. On the laptop's 4B with sampled `json_object`: 20.41 -> 21.10 tok/s
+  with one slot (the compacted row; 20.88 before 2026.12.10.05). With several slots (the full row, zchef2k's case)
+  20.40 -> ~20.5, still ~2 % below 2026.12.10.03's 20.85: the first draw is checked before the allowed tokens' draw,
+  as llama.cpp's sampler does (#145), which costs a second pass when the model's own token is refused.
+
+- **The server: `--mtp-min-p P`, as runz has had (#160).** With `--mtp`, a further token is drafted only while the
+  MTP block gives the last one at least this probability (default 0.5, as before). Lower drafts more, higher fewer;
+  the output is the same at any value. A value outside 0 to 1 is refused at start.
+
+- **New, opt-in: the 4-bit V cache as accurate as the 8-bit one (`ARC_KV_V4R_WIN=256` with `ARC_KV_V4R=1`).** The
+  last N keys' values are also kept in 8 bits, and generation reads those from the 8-bit copy, older ones in 4 bits.
+  On the laptop the 4-bit cache's KL against an f32 reference went back to the 8-bit cache's level: the 4B 0.0052 ->
+  0.0010 (8-bit: 0.0010), the 27B 0.0031 -> 0.0009 (0.0007), Qwen3.6 35B-A3B 0.0092 -> 0.0045 (0.0048), with the same
+  generation speed at 8K and 32K on the 27B. It costs ~66 KB a layer and kv head at 256 keys (the 27B: 4 MB). Saved
+  sessions keep the 4-bit layout only; their loaded keys are read in 4 bits.
+
+- **Qwen4 with the 4-bit V cache (`ARC_KV_V4R=1`): generation's attention no longer spills.** Its sparse-attention
+  kernel for one token spilled 384 bytes a thread with the laptop's driver; it now takes one q head a sub-group instead
+  of two and builds without a spill. The output is bit for bit the same; on the laptop, Qwen4 35B-A3B fast mode after
+  an 8K prompt, generation 18.0 -> 18.2 tok/s. Without `ARC_KV_V4R` nothing changes.
+
+- **B-series cards: MoE generation with experts streamed from the SSD / RAM is no longer held back by the split
+  launches (#123).** When a token's layer has some experts in the GPU's cache and some not, it runs them in two
+  launches. Those launches used the rows tuned for a whole layer's experts, which on a B580 left most of the GPU idle
+  for a handful of experts: Qwen4's precise mode ran at 37.1 tok/s with the split and 57.2 without it. The two
+  launches now take the plain rows, and the warm-up builds them. The output is bit for bit the same; other GPUs are
+  unchanged (they have no separate whole-layer rows).
+
+- **B-series on Linux with older drivers: Qwen4's prompt attention no longer spills (#123).** On the B-series under
+  Linux the prompt attention handles 8 query heads at a time. Newer compilers build that without a spill, but a B580
+  with compute runtime 26.05 spilled it 3-4 KB a thread. Where a driver's build still spills, the kernel is now built
+  to handle the 8 heads in two halves, which needs fewer registers; other drivers keep the usual build. The output is
+  bit for bit the same.
+
+- **Multi-GPU by layers (`--split layer`): automatic layer split by cross-process free VRAM (#163).** When
+  `--tensor-split` is omitted, `PpEngine` now queries each GPU's cross-process free local VRAM via Level Zero Sysman
+  (`zesMemoryGetState`) and divides layers in proportion to free VRAM, logging `(auto VRAM x/y GiB)`. Where Sysman
+  is unavailable on any GPU (or under `ARC_TP_SIM=1`), the split falls back to equal shares. On 2× Arc A770 with a
+  second server occupying ~9.3 GiB on one card (`auto VRAM 15.9/6.6 GiB`), equal 20/20 splitting overcommitted the
+  occupied card (`10.00 GiB`) and triggered a GPU TDR (`0x70000001`), whereas Sysman auto VRAM split `12/28` layers
+  (`6.32 / 14.29 GiB`) and ran cleanly at up to 62.8 tok/s (`--n 64`, bit-identical logits). Review fixes:
+  `ZES_ENABLE_SYSMAN=1` is set before the process's first `zeInit` (a user's own setting untouched) only for that
+  auto split, the stages' memory plans count their GPU's free VRAM instead of the card's whole memory, and
+  `--ctx auto` keeps no `ctx-auto.txt` row for it, as the figure moves with other processes. Before any stage
+  loads, a dry probe of each on its own GPU refuses a stage that cannot hold its layers -- under the auto shares
+  always, with a hand-given `--tensor-split` only where no context fits at all -- saying what it needs, what the
+  GPU has less the driver's part, and the ways out (`--ctx <fit>`, `--tensor-split`, fewer GPUs). After a load,
+  each stage that would page says so, as the tensor split's shards do (`runz --must-fit`: exit code 6).
+
+## 2026-12-07 to 2026-12-10: released up to 2026.12.10.05
+
+- **The server: `--mtp` drafts only while drafting is faster (#127).** On some cards and texts MTP drafting is slower
+  than plain decoding: on an Arc 140T, Flash Next `--fast` on Chinese prompts with thinking ran 15.2-16.8 tok/s with
+  `--mtp` against 17.3-17.7 without. The server now times, per slot, its drafted steps against a few plain ones and
+  decodes without drafts while drafting costs more than plain decoding plus 5 %, trying again after 256 steps (each
+  try that loses again waits twice as long, up to 4,096). Where drafting wins, nothing changes. Answers are the same
+  either way: drafts are verified as before. On the laptop, Qwen3.6 35B-A3B at temperature 1.3 (most drafts refused):
+  10.0-11.6 tok/s drafting at every step, 14.8-15.0 plain, 13.5-14.2 now; greedy, where drafting wins, within 1 % of
+  before on the 35B-A3B (25.8 / 32.9 tok/s) and the 27B (9.3 / 13.7). `ARC_MTP_AUTO=0`: drafting at every step, as
+  before.
+
+- **B-series cards: Qwen4 and Flash Next generate a little faster (#121).** One token's experts now group their
+  rows as three B60 owners measured fastest: in the precise mode 4 gate / up rows a sub-group and the down rows in
+  groups of 4; in the fast mode gate / up and down rows in groups of 4. On a B60, Qwen4 UD-IQ4_XS precise, generation
+  +1.6 % (A B B A). The output is bit for bit the same. The other B-series cards (B580, B570, Pro B50, B65, B70) get
+  the same forms, not measured there yet; other models and GPUs are unchanged. `ARC_MOE_GR_GU`, `ARC_MOE_RL_GU` and
+  `ARC_MOE_RL_DN` still set them.
+
+- **Removed: AutoRound support (`setup -Models flash-ar4`).** Flash Next with Intel's AutoRound INT4 experts, imported
+  into a package, is gone: less code to keep (the importers, the AR4_128 expert type and its kernels, the setup and
+  launcher entries). Use a GGUF of Flash Next instead (`setup -Models flash`). A package imported before is listed as
+  unsupported and refused when loaded, with one message that says so and that its folder
+  (`%USERPROFILE%\.inferzero\zero\models\Qwen3.8-Flash-Next-AutoRound-INT4`) can be deleted; `setup -Models flash-ar4`
+  says the same. Every other model runs as before.
+
+- **A split model whose first part was renamed no longer loads without its other parts (#121).** Renamed so it no
+  longer ended in `-00001-of-0000N`, the first file of a split GGUF loaded alone: Qwen4's GSQ file lost its n-gram table
+  in part 2, and nothing said so. Loading now stops with a message that names the parts and asks to keep their names
+  as downloaded, in one folder; a missing or unreadable later part is named the same way. The server's model list
+  shows such a file as unsupported with that note. A later part opened on its own and packages load as before.
+
+- **`bench/gpu_sweep`: a hung kernel stops its run (#125).** The sweep ran runz with no limit on a GPU wait, so on an
+  A770 a kernel that hung at `ARC_GRF=all=128` waited 34 minutes until the GPU was lost. Every runz run of the sweep
+  now ends as a hang when one wait lasts longer than 600 s plus its prompt at 20 tok/s (805 s for the short runs,
+  where most hangs show; a whole prompt is one wait, 125 s for 16K tokens on the laptop), with the hang marker naming
+  the last kernel queued (`-WaitS S` / `--wait-s S` to change the 600, 0 for no limit; an `ARC_GPU_WAIT_S` set before
+  is kept). docs/gpu-failsafe.md now says
+  that the named kernel is the last one queued, which may not be the one that hung, and that `ARC_ZE_SYNC_EACH=1`
+  names the exact one.
+
+- **The server: `--copy-draft` works without `--mtp` (#127).** Started with `--copy-draft` alone, the server crashed
+  at the first chat request (the copy found nothing to reuse and the step fell through to an MTP drafter that was never
+  loaded). Copy drafting now stands on its own: where the last tokens appeared earlier in the conversation it drafts
+  what followed them there; elsewhere the token decodes alone, as without drafting. This is useful on cards where MTP
+  drafting is slower than plain decoding. With `--mtp` nothing changes. The launcher offers Copy drafting with
+  Drafting off too, and the start-up warm-up builds its verification kernels, so the first answer doesn't pay for
+  them (the laptop's Qwen3.5 4B, no kernel cache: 4.5 tok/s before, 18.5 after). On the laptop, a code edit with copy
+  drafting alone: the 4B 19.1 tok/s; Qwen4 35B-A3B 17.7 precise, 21.0 fast.
+
+- **The web UI: files keep names in any script (#158).** A document the model wrote with a Chinese title downloaded as
+  `AI____...-v1.0.docx`: each byte outside ASCII became `_` when the file was saved. Saved files (documents the model
+  writes, uploads, screenshots) now keep their names' characters in any script on disk, and a download sends the name
+  as UTF-8 (`filename*`) with an ASCII fallback for older clients. Characters that are unsafe in a file name (Windows'
+  reserved ones, control characters, invisible and right-to-left marks) and broken UTF-8 still become `_`; a name
+  stays within 80 bytes, cut between characters.
+
+- **The server: the first long prompt and the first requests at once no longer build kernels (#151).** The start-up
+  warm-up now also runs a batched step over 2 or more slots (with `--slots` above 1) and a mid-size prompt chunk. After an
+  update, models with trained sparse attention (Qwen4, Flash Next) also warm their steps past 2,048 tokens of context.
+  On a 2 x A770 the first 2-stream step ran at 43.4 tok/s against ~70 once its kernel was built. On the laptop, Qwen4
+  35B now builds no kernel after the server is ready (before: 11 in a first long prompt, 3 in the first two requests
+  at once). The first start after an update takes about 4 s longer there; the answers stay the same.
+
+- **Alchemist (Arc A770): Qwen4's precise prompts ~19 % faster, generation ~3 % faster.** Two settings other Intel
+  GPUs already use by default now apply to Alchemist too: the HC mixers run as int8 products (`ARC_HC_W8`) and precise
+  mode's long chunks' gate / up go through decode + GEMM (`ARC_MOE_Q2_GEMM`). An owner's A770 with Qwen4 35B-A3B
+  UD-IQ4_XS: a 4K prompt 809.8 -> 959.1 tok/s (+18.7 %). The one-token expert tile also takes 128 registers where it
+  fits (`ARC_MOE_Q2F_GRF=fit`): generation 34.6 -> 36.7 tok/s. The answers are checked as on the other kinds (the
+  register change bit for bit, the int8 mixers KL-checked against f32). `ARC_HC_W8=0`, `ARC_MOE_Q2_GEMM=0` and
+  `ARC_MOE_Q2F_GRF=256` turn them back.
+- **MoE models: `ARC_MOE_DN_QIN=1` drops one launch per MoE layer when generating (opt-in, same results).** The
+  experts' down kernel quantizes its own input, so the separate `moe_quant` launch goes (Qwen3.6 35B: 632 -> 592
+  launches a token). On the laptop the kernels end up slightly slower (+2 %) for 40 fewer launches, so it stays off
+  until a discrete card measures it. It applies to down rows with a vector decoder (IQ4_XS, Q4_0, Q6_K, the IQ
+  codebook types and others), not to K-quant down rows (Qwen4's UD files), padded experts (Flash Next, Inkling) or
+  two-pass modes (Gemma 4, Flash Next precise).
+- **The server: JSON output with `top_k` 0 is fast again, also when strings have length bounds (#145).** On a B580, a
+  `json_schema` whose free-text string carried `minLength` / `maxLength` generated 1.37 tok/s at `top_k` 0 after .14's
+  bounds fix (1.98 before it; 46-49 at `top_k` 40). Two changes:
+  - the sampler now works as llama.cpp's does: it draws from the whole chain (penalties, top-k, top-p, min-p,
+    temperature) and checks only the drawn token against the schema; only when that token is refused does it draw
+    again from the tokens the schema allows. Greedy output is unchanged. With a fixed seed, sampled tokens can differ
+    from earlier releases, as they would in llama.cpp. Tool calls are sampled the same way, and their count of
+    corrected tokens (`constraint_fixed`) now counts drawn tokens the call refused. `ARC_JSON_FIRST=0` brings back the
+    old order for both;
+  - inside a string limited only by `minLength` / `maxLength`, a token of plain characters that fits the length still
+    allowed is accepted without parsing the answer again (each token's length is counted once). Strings with a
+    `pattern` or `format` are checked as before. The bounds are still enforced (`ARC_JSON_FREE=0` turns this part off).
+
+  On the laptop (Qwen4 35B-A3B), `top_k` 0 with a bounded string went from 1.8 to 15.5 tok/s, and without bounds from 8.6 to 15.5; `top_k` 40 is unchanged. The B580 is still to measure.
+- **Alchemist on older drivers: the prompt's expert kernel `moe_rg` no longer spills where the driver's compiler
+  spilled it (#125).** zchef2k's A770 on Linux (compute runtime 26.05) printed `moe_rg` spilling at 256 registers,
+  896 bytes a thread for Q4_K experts and 288 for Q5_K. When a driver says so, the engine now builds that kernel again
+  with its tile in two halves (the form `ARC_MOE_RG_TH=8` asks for), half the sums live, and uses it if it spills less.
+  The results are the same bit for bit. Drivers that don't spill it (Intel's 26.40 compiler, the Windows driver) keep
+  the whole tile. On zchef2k's A770 (Qwen4 35B-A3B Q4_K_M, 4K prompt, measured A B B A) the prompt went from 703.7 to
+  721.7 tok/s (+2.6 %), with the narrower form logged for both spilling forms (#151).
+- **B-series cards: no more spills in MTP verification's `gemv_mt_v` (#121).** A Pro B60 on Windows printed 22
+  forms of it spilling up to 1,920 bytes a thread in `runz --mtp --spill-scan`, all at 5 rows and 4-8 tokens. Those forms now get 256
+  registers on Battlemage cards from the start, as `gemv_mt` got in .10. Normal runs already rebuilt them at 256 once
+  the driver reported the spill, so speed and results don't change: each form is now built once instead of twice,
+  and the scan comes out clean.
+- **Arc 140T / 130T: Flash Next's precise mode avoids the same hang form in its PLE block (#127).** Its PLE matrices
+  loaded as f32 rows unless the file stored them as BF16, and the prompt then ran them in the `hc_gemm_f32` form that
+  hangs this GPU. There they now load as in fast mode, and the load's log says so. Untested on a 140T.
+
+- **Arc 140T / 130T: Qwen4 with `--mtp` no longer hangs the GPU in `hc_gemm_f32` (#127).** In Qwen4's UD files the
+  MTP block's mixer matrices are Q5_K, which loaded as f32 rows, the form that hung this GPU before. On these
+  GPUs they now load as Q8_0, and the load's log says how many. Generated text is the same; only the drafts' own
+  numbers move (acceptance within noise on the laptop).
+- **B-series cards: the Q8_0 expert tiles on XMX get 256 registers from the start (#121).** A Pro B60 on Windows
+  printed the form spilling 4,544 bytes a thread in `runz --spill-scan`. Normal runs already rebuilt it at 256 when
+  the driver reported the spill, so speed and results don't change: it is now built once, and the scan is clean.
+
+- **Qwen4 over 3 GPUs: the attention can be split by q-head (`ARC_TP_ATT_QSPLIT=1`, opt-in).** With 2 kv-heads its
+  attention stayed whole on every one of 3 GPUs; now the q-heads go 4 / 4 / 8. Three Pro B50s: prompt +3.6 % at 4K
+  and +11 % at 16K, generation +4.1 %. Opt-in, because the prompt path's same top token against one GPU is 97.9 %.
+  Also fixed with it: a split GPU now builds its own attention plan when it holds fewer q-heads per kv-head than the
+  model (before, such a GPU skipped its attention). Without the switch nothing changes. (#157, catduckgnaf)
+
+- **A split model that gives up on a GPU now ends `runz` (#131).** After "GPU N does not answer: given up on",
+  runz printed the error, but on Linux it could keep running at full CPU without exiting: one B50,
+  `ARC_TP_OVERLAP=1` under `ARC_TP_SIM=1 --gpus 3`, killed by hand after 11 minutes. runz now ends right after the
+  error with exit code 5, without the clean-up that can wait on the threads left behind. If anything still blocks,
+  the process ends 20 s after the give-up. serverz is unchanged: the request gets the error, and the model is
+  marked broken until it's loaded again.
+- **Qwen4 in its default precise mode now batches several conversations (#151).** With 2 or more slots, `serverz`
+  ran them one at a time, so total speed stayed flat (two A770s: 44.6 / 42.5 / 44.9 tok/s at 1 / 2 / 4 slots). Now
+  the slots share each step, as the fast mode's already did. On the laptop, 4 slots give 1.73-1.80x the total speed
+  of one. The output is the same bit for bit. Not yet with `--mtp`.
+
+- **A split model now says when a GPU's part doesn't fit (#131).** `runz --gpus N` and `serverz --gpus N --ctx N`
+  checked the context against the GPU's memory on one GPU and per layer-split stage, but not on the tensor split.
+  On Windows an allocation past a card's memory still succeeds (the driver pages it to RAM), so a `--ctx` too large
+  for a GPU ran far slower without a word. Each GPU whose part doesn't fit now gets a line with the context that
+  would. `runz --must-fit` exits with code 6, as on one GPU. Nothing is refused; `--ctx auto` already fits.
+- **`bench/gpu_sweep`: no false "differs" in its logits checks on MoE models that stream experts.** With `ARC_XCPU`
+  on, the CPU computes the experts the GPU's cache misses, so the logits follow the cache's state and the same
+  setting could hash differently from run to run (a Pro B50, #124). The sweep's logits checks now run with
+  `ARC_XCPU=0`, except when the setting being checked is `ARC_XCPU` itself.
+- **Split models on two or more A770s: no more GPU-to-GPU sums unless asked (#156).** On two A770s under Linux the
+  first direct sums reset the whole host. The split now keeps the sums in host memory on Alchemist, and doesn't even
+  time a direct copy there, unless `ARC_TP_P2P=1`; the start-up line says why. On other GPUs the direct path is
+  chosen only when it times at least as fast as host memory (B-series pairs: within 2 %), no longer at 0.8x of it.
+  The prompt-only direct split stays on Max stacks only. The numbers don't change: every path adds the same parts in
+  the same order.
+
+- **Alchemist: the decode attention no longer spills when set to 3 or more q heads a sub-group.** At 4 q heads
+  (`ARC_ATTN_PLAN=gq=4`, as the sweep tries) `attn_fa` spilled 3.3 KB a thread on an A770 (#125). From 3 q heads it
+  now runs its loops one row at a time, the form the B-series takes above 6, with the same results bit for bit.
+  Above 4 q heads it spills either way, so Alchemist now takes at most 4 (a larger value is lowered, with a note).
+  Alchemist's default, 2 q heads, doesn't change.
+- **Copy drafting on the tensor split (`serverz --gpus N --mtp --copy-draft`).** The drafts come from the context, so
+  the split only verifies them. Three Pro B50s: the 27B's code edit +14.5 %, Ornith 35B-A3B and summaries unchanged,
+  the text the same as without it. (#140, catduckgnaf)
+- **`ARC_TP_WEIGHTS=a,b,...`: the tensor split's shares by weight**, for GPUs with different memory or speed. Unset,
+  the shares are as before, bit for bit. `runz --gpus N` also prints each GPU's weight bytes per block type. (#139,
+  #137, catduckgnaf)
+- **`runz --gpus N` builds the generation kernels before the timed runs.** The first run after a build had reported
+  a fraction of the real speed (three B50s: 4.1 against 29.8 tok/s, the same median step). (#155, catduckgnaf)
+
+- **Qwen4 and Flash Next over several GPUs by layers (`--split layer`).** They ran only with the tensor split before. On
+  two A770s, one in a PCIe 3.0 x4 slot, generation went 16.9 -> 42.0 tok/s against the tensor split, whose sums per
+  layer wait on the slow link. The same logits as one GPU, bit for bit. (#151, lact-lab)
+- **`runz --spill-scan` on the tensor split (`--gpus N`):** every shard's kernel forms and the multi-GPU sums' are
+  scanned too. (#153, catduckgnaf)
+- **The contributor kit's spill scan also runs with `--mtp`** on models with an MTP head, so drafting's own kernels are
+  scanned. Its first run found the B-series verification spills fixed below. (#154, catduckgnaf)
+- **`ARC_TP_SIM=1` with `--split layer`:** each simulated stage's expert cache now gets its share of the one GPU's
+  memory, as the tensor split's shards do. (#152, lact-lab)
+- **B-series cards: drafting's verification step without spills.** The GEMV that checks MTP drafts spilled 960-2,304
+  bytes a thread on a Pro B50 when it handled 15 or more rows x tokens at once. It is now built with 256 registers
+  there, at once instead of once at 128 and again after the spill. Bit for bit.
+- **Qwen4: faster generation at long context.** Past 2,048 keys, Qwen4's sparse attention reads only the key blocks it
+  selected. Its decode attention now shares out those blocks among the GPU's threads, instead of splitting every key
+  evenly. On the laptop the attention at 32K takes 26-31 % less time, and precise-mode generation is ~3 % faster. GPUs
+  with many more threads should gain more. `ARC_ATTN_PLAN=qsl=0` restores the earlier split.
+- **XMX GPUs: dense models start faster.** The start-up check that compares XMX against DP4a no longer builds and runs
+  the MoE expert tiles for models without experts, which never use them. On a B580 one of those tiles spilled
+  registers at every start. A MoE model loaded after a dense one in the same server still runs its own check.
+
+- **Qwen4: the decode attention's second step.**
+  - Short contexts (up to 2,048 keys, where every key is read) now split their keys across the GPU too. On the laptop
+    that cuts the attention at 512 keys by a third.
+  - The step that merges the splits' results in precise mode is a third faster at 32K, with the same results.
+  - Selecting each token's key blocks takes fewer instructions.
+  - Split models get `ARC_ATTN_PLAN=qsh=N`, opt-in: each GPU's own split target. Use it if a split model's generation
+    got slower with the new decode attention (two A770s, #151); 128 gives the earlier split's count there.
+
+- **Arc 140T / 130T: prompt GEMMs without spills.** The 140T preset's XMX GEMM now uses 256 registers except for its
+  H8R layout, where 128 fits; the other layouts spilled 1,568-9,984 bytes a thread with 128. Bit for bit.
+- **Faster prompts for IQ3-class weights on Xe-LPG, the 140T and Alchemist without `--act` int8 rows.** Their DP4a GEMM
+  now works on 8 tokens a step instead of 16: no spill with the newer compilers, and on the laptop the 27B (`--act256`)
+  prompt went from ~110 to ~130 tok/s. Bit for bit.
+- **New, opt-in: a 25 % smaller KV cache (`ARC_KV_V4R=1`).** The cache's values (V) are rotated and stored in 4 bits
+  instead of 8, for the Qwen 3.5 / 3.6 / 3.8 models and Qwen4's fast mode. More context fits in the same memory, and
+  long prompts' attention is ~11 % faster. It costs some accuracy (the 35B-A3B's KL 0.004 -> 0.009), so it stays off
+  by default. Saved sessions record it and refuse to load with the other setting.
+- **Arc 140T / 130T (Arrow Lake H): generation ~48 % faster.** The engine now hands the GPU its kernels in recorded
+  lists of up to 64 by default (`ARC_BATCH=64`), as on Alchemist cards. Kernels sent one at a time left this iGPU
+  idle 13-15 ms of each ~70 ms token. An owner's 140T on Linux with Qwen4 35B-A3B: generation 14.1 -> 21.2 tok/s, a
+  512-token prompt +7 %. The same kernels run in the same order, so the answers are the same bit for bit. Measured on
+  Linux; Windows gets the same default. `ARC_BATCH=0` turns it off.
+- **Arc 140T / 130T: Qwen4's precise prompts ~57 % faster, fast-mode generation ~20 % faster.** Q4_K / Q5_K experts
+  now take the faster expert kernel there too (`ARC_MOE_RG_KQ`, KL-checked as on the other kinds), and the expert
+  kernels for 1-8 tokens use 128 registers. An owner's 140T: a 4K prompt 203 -> 319 tok/s; fast-mode generation
+  13.2-14.8 -> 16.6-17.3 tok/s. `ARC_MOE_RG_KQ=0` / `ARC_MOE_SMALL_GRF=256` turn them back.
+- **B-series: the attention ~27 % faster in long prompts.** The attention reads value rows in two block reads (the
+  plan's `vb`), as on the iGPUs. A B580 owner's 16K prompt: attention 4.86 -> 3.55 s. Bit for bit. `ARC_ATTN_PLAN=vb=0`
+  turns it off.
+
+- **Lunar Lake (Arc 140V / 130V): Qwen4's precise prompts about twice as fast.** Two settings that other Intel GPUs
+  already use by default now apply to Lunar Lake too: Q4_K / Q5_K experts go through the faster expert kernel
+  (`ARC_MOE_RG_KQ`), and the HC mixers run as int8 products (`ARC_HC_W8`). An owner's 140V with Qwen4 35B-A3B
+  UD-IQ4_XS: a 4K prompt 147.0 -> 304.2 tok/s. Both were measured on 12-08 but not switched on then. Accuracy is
+  checked as on the other kinds (KL against f32). `=0` turns either off.
+- **Lunar Lake (Arc 140V / 130V): MoE prompts ~13 % faster, generation ~3 % faster.** The kernels that run a
+  prompt's experts (`moe_rg`, and the per-tile kernels' prompt tiles) and precise mode's one-token expert tile now use
+  128 registers on Lunar Lake instead of 256. They need no more than 128 there, so the larger register file only halved the threads each core runs. An
+  owner's 140V with Qwen4 35B-A3B: a 4K prompt 195.5 -> 221.6 tok/s, generation 27.3 -> 28.1 tok/s. The answers are
+  the same bit for bit. `ARC_MOE_RG_GRF=256` and `ARC_MOE_Q2F_GRF=256` turn them back.
+
+- **B-series and other 16-lane cards: the prompt GEMMs that spilled now don't.** The XMX prompt GEMM is built with
+  128 registers a thread on these cards. For four weight layouts, and for two expert tiles, that was too few: they
+  spilled 768-4,288 bytes a thread on a Pro B60, a B580 and a B50. Those forms now build with 256, and every other
+  form keeps 128. A B60's and a B580's 27B prompt with them at 256: pp4096 +2.4 % and +1.9 %. The answers are the same
+  bit for bit. `ARC_GEMM_GRF=128`, `ARC_MOE_GRF=128` or `ARC_GRF` still choose by hand.
+- **iGPUs and Alchemist: three more spill-free forms.** In Qwen4's precise mode, the one-token GEMV at 2 rows a
+  sub-group (Q5_K, Q4_K, and Q6_K's gemv_v) spilled on the 140T and the 125H; those forms now take 256 registers. So
+  do the 125H's Q3_K / Q5_K one-token down tiles when the experts are not behind the expert cache. Bit for bit.
+- **`bench\gpu_sweep` `-Grf`: a kernel that spills at 128 is no longer a 128 winner.** One kernel name covers several
+  forms, and the per-kernel list could pick 128 for one that spilled there (the 140T's `moe_gateup_q`, 1.8-2 KB a
+  thread). Such kernels keep their defaults, and the sweep lists them.
+- **No register spills on any driver: a kernel that spills at 128 registers is rebuilt at 256 (`ARC_SPILL_REBUILD`,
+  on by default).** Whether a kernel spills depends on the driver's compiler, so a form that is clean with one driver
+  can spill with another. The engine now reads the driver's own spill count for every kernel it makes at 128 registers.
+  When it is not 0, the engine builds that kernel again at 256 and uses it, and the log says so in one line. The
+  answers are the same bit for bit. A kernel that still spills, or was built at 256 already, takes a narrower form
+  where one is listed: so far IQ3-class weights' DP4a prompt GEMM, 8 tokens a step instead of 16, which spilled on a
+  140T's Linux driver. `ARC_SPILL_REBUILD=0` turns both off.
+
+- **Qwen4 / Flash Next generation faster again: one launch fewer a layer (`ARC_HC_LFUSE`, on by default).** The
+  combine after each layer's FFN block is now done inside the next layer's first mixer. That is the same kernel form
+  that already did the attention block's combine inside the FFN mixer. A token takes 814 launches instead of 852. The
+  answers are the same bit for bit. The laptop: 15.3 -> 16.2 tok/s (A B B A, 128 tokens). `ARC_HC_LFUSE=0` turns it
+  off; the owners' runs decide the default per GPU kind.
+
+- **Long prompts resume near where they change, on DeltaNet models (#147).** Qwen4 and the other models with DeltaNet
+  layers can resume a cached prompt only where their recurrent states were kept. That was the system prompt's end and
+  the turn starts, so a request that shared a long start with the last one past the system prompt processed all of it
+  again. Examples: a classifier whose conversation changes at its end, or an agent's user message that grows. The
+  server now also keeps those states in host RAM at the chunk boundaries of a long prompt, and such a request resumes
+  at the last one before it diverges. Qwen4 35B on the laptop, a 10K-token system prompt and a user message growing by
+  ~900 tokens a request: the sixth request answered after 9.0 s instead of 31.8 s. The answers are the same token for
+  token, log-probs included. Up to `ARC_PROMPT_CKPT_GB` of RAM (default 1, all slots together; 0 turns them off);
+  73 MiB a checkpoint for the 35B. The RAM is planned at load: an automatic RAM tier for the experts is that much
+  smaller, and the budget is capped to the RAM left after the load, as its load line says ("prompt checkpoints: up to
+  X GiB of host RAM"). The request's log line says how many it holds.
+
+- **MoE models from the SSD: long prompts keep the RAM tier's experts (#123).** With the GPU's expert cache and the
+  RAM tier together short of every expert, a full tier evicted the expert demoted longest ago for each new one. A
+  prompt chunk sweeps the layers in order and touches nearly every expert, so that evicted exactly what the next chunk
+  needed: a B580 read about 7 times the shortfall each chunk. Now a full tier keeps what it holds during prompt chunks;
+  generation still evicts oldest first. In a simulation of a 15K-token prompt and 256 tokens on Qwen3.6 35B (a 22 %
+  cache, a 63 % tier), the SSD reads fell 41 % (the prompt's 45 %), and generation's stayed as low. Answers are the same
+  bit for bit. `ARC_XTIER_SCAN=0` restores the old rule. Discrete cards only: iGPUs have no RAM tier.
+
+- **Qwen4: the request's system message is cached again (#147).** Qwen4's template opens with its own system turn (the
+  effort line and the tools), and the request's system / developer messages follow as system turns of their own. The
+  server ended the system prompt after the first of them, about 13 tokens, so a long system message was processed
+  again on every request: an agent harness's 46K-token classifier prompt took 115 s each time. A run of system turns
+  now counts as one system prompt; its snapshot and its prefix file cover all of it. The other models' templates
+  write a single system turn, so their cut is unchanged.
+- **CPU experts (`ARC_XCPU`) say when they can't run (#146).** The switch is on by default on the B-series, but the CPU
+  has no kernels yet for Q3_K / Q4_K / Q5_K / Q6_K experts, so on Q3_K_M / Q4_K_M MoE files it did nothing, and
+  nothing said so. The load now prints, for example, "CPU experts (ARC_XCPU): off for 40 of 40 layers: no CPU kernel
+  for Q3_K, Q5_K". Since the next entry, the K-quants have kernels and the line names only what is left.
+
+- **CPU experts for K-quant MoE files (#146).** `ARC_XCPU` now has AVX2 kernels for Q2_K, Q3_K, Q4_K, Q5_K and Q6_K
+  experts, read from the GGUF or from the RAM tier's copies, so Q3_K_M / Q4_K_M MoE models get the CPU's help on
+  B-series cards too. A test with no model checks each type against the reference dequantization (`test_cpu_kquants`).
+  Qwen4's precise mode now runs both of its passes on the CPU as well. One pass, the rule for other models, put its
+  top token below 98 % of the reference's on the laptop. `ARC_XCPU_Q2=0` / `1` still decides for every model.
+  The laptop, every expert-cache miss on the CPU: KL against f32 0.0038 (prose) / 0.0014 (code), the same top token
+  99.1 / 100 %; 0.44 ms an expert on 9 threads.
+
+- **A register-file sweep for every kernel: `ARC_GRF` and `bench\gpu_sweep -Grf` (a test, no default changes).**
+  - `ARC_GRF=all=128` or `all=256` builds every kernel at that register file. `ARC_GRF=attn_q8=256,moe_gateup_q=128`
+    does it for the named kernels only. Either wins over the family switches (`ARC_MOE_GRF` and the others). A start-up
+    line names the overrides.
+  - Failsafes:
+    - 256 is ignored on Xe-LP, which has no such mode: a log line, not an error.
+    - A kernel whose launch needs a bigger work-group than its overridden build allows goes back to its own build,
+      with one warning a kernel name. With a list the own build is kept ready; with `all=` it is made only when a
+      launch is refused (nothing extra built where every launch fits), and given the arguments set so far. Checked on
+      the 125H by capping that limit to 64 for a test: 8 kernels went back, the 9B's logits the same as the defaults'.
+    - The spill warning still names every build that spills, so the log of an `all=128` run lists each kernel that
+      spills at 128 on that GPU. Owners' logs so far: `gemm_x8` (TM 32, CG 2) at 128 and `attn_fa` (FA_QSA) at 256;
+      on the laptop's 125H `attn_fa` and `gdn_recur` at 128.
+  - The same logits with and without it on the laptop's 125H: the golden prompt at the defaults, all=128 and all=256
+    for Qwen4 35B (precise, fast, MTP), the 27B, the 9B and Qwen3.6 35B.
+  - With `ARC_GRF` set, runz's `--prof` lists the kernels behind each row (`grf-names`).
+  - `bench\gpu_sweep.ps1 -Grf` (`.sh --grf`) runs it per model and mode:
+    - pp4096, pp16384 and 64 generated tokens;
+    - the defaults, all=128 and all=256 in A B B A order, profiled;
+    - a table of which register file each kernel wants;
+    - a confirming A B B A of the winners' mix against the defaults.
+    It writes every run's output to one file per GPU. The owners' files decide each kernel's default per GPU kind:
+    256 must beat 128 to be chosen.
+  - `bench\gpu_sweep` (every mode, not only `-Grf`) now runs runz from the repository root, so it works when started
+    from another folder; before, every run there failed with "cannot open zero/kernels/gemm.cl". A run that fails
+    with the defaults now says so and skips that model, instead of printing a table of zeros.
+
+- **Qwen4's precise mode: the MoE down projection of long prompts through decode + GEMM, opt-in
+  (`ARC_MOE_Q2_DOWN=1`).** With `ARC_MOE_Q2_GEMM` (the default on Meteor Lake and the 140T), the Q4_K / Q5_K down
+  projection now has its own decode + GEMM form, which keeps the K-quants' mins (the old attempt without them gave KL
+  0.0104). The laptop: `moe_down` about 27 % less GPU time, the whole 4K prompt about 1.7 % faster, KL 0.0057 / 0.0033
+  (prose / code) against moe_rg's 0.0035 / 0.0018. Off by default until an owner measures it. Costs about 4 MiB of
+  VRAM with the switch. Also tried and not taken: the one-token Q4_K down at 128 registers (slower; see
+  docs/kernel-limits.md).
+
+- **Meteor Lake and the 140T: precise mode's MoE generation builds its one-token expert tile at 128 registers
+  again.** Since 2026-12-08 that tile (`moe_gateup_q` / `moe_down_q`, one token) was built at 256 registers on
+  every GPU. On these 32-byte-register kinds that halves the threads, and the tile uses only about 100 registers.
+  The 128 build is now the default there, for the expert types that spill nothing at 128 with the owners' compiler
+  (Qwen4 35B's IQ4_XS gate / up, for example; its Q4_K down stays at 256). The laptop's 125H, Qwen4 35B-A3B
+  UD-IQ4_XS: `moe_gateup` 443 / 441 -> 411 / 406 ms over 64 tokens, generation about 1 % faster. Bit for bit.
+  Every 256-register form tried instead was slower: reads ahead, byte-pair tables, shuffles
+  (docs/kernel-limits.md). The 140T follows the 125H until its owner measures it (#127).
+  `ARC_MOE_Q2F_GRF=256` brings back the 256 build; `=fit` takes the 128 build on other GPUs.
+
+- **The B390: long Qwen4 prompts about 7 % faster by default (#126).** Attention's value rows are read as sub-group
+  block reads (`ARC_ATTN_PLAN`'s `vb`, bit for bit) on Xe3-LPG too. gee456's B390, Qwen4 pp16384 A B B A:
+  409 / 390 -> 434 / 423 tok/s. `ARC_ATTN_PLAN=vb=0` turns it off.
+- **The Arc 140T: Qwen4's precise prompts about 11 % faster by default (#127).** The three forms its owner measured
+  together are now the 140T's defaults: the mixers' rows in int8 (`ARC_HC_W8`), precise mode's long chunks' gate / up
+  through decode + GEMM (`ARC_MOE_Q2_GEMM`) and attention's value rows read as block reads (`ARC_ATTN_PLAN`'s `vb`).
+  tof06's 140T, Qwen4 precise pp4096 A B B A: 177.2 / 178.9 -> 196.9 / 197.7 tok/s. `=0` (`vb=0`) turns each off.
+
+- **The server: sampling without top-k, and JSON-constrained output, cost less a token (#145).** The texts are the
+  same as before, token for token.
+  - With `top_k` 0 (or below 0), the sampler sorted the whole vocabulary each token. It now radix-sorts the logits
+    alone and gives ids only to the tokens it can draw, when no two of those have equal logits (otherwise it takes the
+    old path). The sum it divides by is added in the same order, so the draws are the same. The constrained sampler
+    (`sample_allowed`) does the same without top-k.
+  - Inside a JSON string value bound by no `pattern`, `format`, `maxLength` or `allOf`, a token made only of plain
+    characters (no quote, backslash or control byte; whole UTF-8) is accepted without running the checker. Any other
+    token is judged by what follows its plain start, once per distinct rest a step. `ARC_JSON_FREE=0` turns this off.
+  - On the laptop (Qwen4 35B-A3B IQ4_XS, 120 tokens): `top_k` 0 13.7 -> 16.3 tok/s; `top_k` 0 with a `json_schema`
+    4.9 -> 8.1 tok/s; `top_k` 40 unchanged (17.6).
+
+- **`--prof` counts bytes and operations for the biggest prompt kernels too.** `moe_gateup` and `moe_down` (every
+  per-tile, `moe_rg` and `moe_gemm` form, from the chunk's slots per expert), `attention` (every route: the int8
+  ones, XMX included, and the float ones), `hc_gemm_f32` and `h8_decode` now print MB a call, GB/s and the share of
+  bandwidth, and the products' TOPS with their share of the peak. Together they were 63-78 % of a Qwen4 prompt with
+  no counts. Float kernels print TFLOPS against a measured f32 peak (a probe at the first profile, `f32_peak`); f16
+  products on XMX count against half the int8 XMX peak; the note above the table names the peaks. Profiling only: the
+  logits are unchanged.
+- **MoE models on discrete cards: the RAM tier wastes less room in files with two record sizes, and its size is
+  safer (#133).**
+  - Where a file's expert records differ by at most an eighth (StealthDrifter's 35B Q3_K_M: 1.38 and 1.51 MB), each
+    record in the tier now takes a slot of the larger size. Any freed slot then fits any expert, and no gaps are left
+    when the mix of sizes changes. In a model of their B580's tier, idle room went from 0.76-1.26 GB to 0.32 GB and
+    evictions from 3,157 to 0. Records further apart are placed so they leave no gap too small for a record. Files
+    with one record size are unchanged.
+  - `--expert-ram-gb` / `ARC_XRAM_GB` above the RAM free at load less 2 GiB is lowered to that, with a line: his
+    7.5 GiB with 6.9 GiB free made Windows page out (now 4.9 GiB). Their 8.5 GiB with 11.0 GiB free stays as it is.
+  - The automatic size is no larger than the experts the GPU's cache does not hold plus room to pack them, so RAM the
+    tier would never use stays free. A line says how far short the tier is when RAM is short.
+  - The session's end line now shows the slot size and its padding, and which part of the waiting records is free
+    room.
+
+- **MoE prompts on the Arc A770 / A750 / A580 and the 140T: the expert GEMMs on XMX in wide tiles (opt-in, same
+  output, bit for bit).**
+  - `ARC_MOE_XW8=1` runs the expert tiles of prompt chunks (after decode_w8) in a new 8-lane XMX kernel,
+    `moe_xw8.cl`: 16 tokens × 32 columns a sub-group for the layout with one scale per 32 values, 16 × 16 for the
+    per-16 layout. `ARC_MOE_X8`'s tiles are 16 × 8, so each activation load now feeds 2-4 times the columns.
+    `ARC_MOE_XW8=16` takes 16 columns for both layouts, for an A B.
+  - The sums are added in the same order as in the DP4a tile kernel: checked at start bit for bit against it, per
+    layout, with and without SwiGLU; a difference keeps the other kernels and says so.
+  - On the 140T, where XMX stays off for Qwen4's dense GEMMs, the switch alone is enough: these tiles are checked and
+    used by themselves, the dense GEMMs staying on DP4a.
+  - Which Qwen4 chunks take them: fast mode's long chunks (gate / up and down); in precise mode, gate / up only with
+    `ARC_MOE_Q2_GEMM=1` on the 140T and Alchemist (its default on Meteor Lake only); the rest stays on moe_rg.
+  - 256 registers without spills (ocloc 26.40 on dg2-g10, arl-h and, emulated, mtl-h).
+  - Off until an A770 or a 140T measures it (`bench\gpu_sweep` row `ARC_MOE_XW8`). Without the switch nothing changes.
+  - The line for XMX expert switches set on a GPU where XMX is off now names `ARC_MOE_XW8` too.
+
+- **Fixed (#144): JSON answers now keep to what llama.cpp enforces (string lengths, patterns, integer bounds, allOf,
+  prefixItems, four formats), and a schema keyword that cannot be enforced gets a 400 instead of being ignored.**
+  - `response_format` `json_schema`: a string's minLength / maxLength (counted in characters of the decoded string, so
+    `\n` or `é` is one) and its `pattern` are enforced while the answer is written, in arrays, anyOf and `$ref` too.
+    At maxLength only the closing quote may come; a string that could no longer match its pattern (within maxLength)
+    is never begun. Until now they were ignored: a 4,000-character prose field ran to the token limit, and a
+    `record_` pattern took `actor_0003`.
+  - Also enforced now: an integer's minimum / maximum / exclusiveMinimum / exclusiveMaximum, allOf, prefixItems, and
+    `format` `date` / `time` / `date-time` / `uuid` with llama.cpp's grammars. Strings are valid UTF-8: a model could
+    spell a pattern's word in overlong byte forms before.
+  - Keywords beside a `$ref` or an anyOf / oneOf (`"$ref": ..., "maxLength": 2`) are enforced as well.
+  - `pattern`: literals, `.`, classes, `\d \w \s`, groups, `|`, `? * + {m,n}`, `^ $` at a top-level branch's ends
+    (`^a|b$`: starts with a, or ends with b), checked without backtracking; at most 4,096 bytes and 64 nested groups,
+    so a client's pattern cannot exhaust the server's stack. Lookarounds and backreferences get a 400, as do other
+    formats, minimum / maximum on numbers, uniqueItems and the other keywords not enforced; annotations (`title`,
+    `description`, `examples` and so on) are accepted. A tool's parameters are not refused: what can be enforced is,
+    the rest is named in one log warning a request. The list: [docs/server.md](docs/server.md).
+  - Cost: a check of a candidate token in a 1,500-character string took 2.0 us with no bound, 5.9 us with maxLength
+    and 9.6 us with a pattern too (the CPU, `bin\test_json.exe`). Answers without a schema are unchanged.
+
+- **Arc 140T / 130T: `ARC_HC_Q8EXACT=0` is no longer taken (#127).**
+  - On an owner's 140T on Linux, Qwen4's f32 mixer rows lost the GPU twice during prompts. That GPU now keeps the
+    exact Q8 rows, which give the same sums, and says so in one line. Other GPUs are unchanged.
+  - The cause is open. That run held ~1 GiB more GPU memory and had less RAM free, so memory pressure is as likely
+    as the f32 rows themselves.
+
+- **MoE prompts on B-series and Xe2 / Xe3 GPUs: the XMX expert kernel can take 32 or 64 tokens a tile (opt-in, same
+  output, bit for bit).**
+  - With `ARC_MOE_RG_TM=32` or `=64`, each expert weight row is decoded once for 32 or 64 tokens instead of once per
+    16, where the experts already run on XMX straight from their raw rows (`ARC_MOE_RG_XMX`).
+  - The same logits bit for bit; no register spills with the users' compiler on any of those GPUs. Off by default
+    until the cards' owners measure it.
+
+- **B-series on Linux: Qwen4 / Flash Next precise mode's attention without register spills (same output, bit for
+  bit).**
+  - At 8 query heads per sub-group (the Linux default on B-series cards since 2026-12-07), the float attention kernel
+    spilled registers to memory. It now walks its keys and values one row at a time there and spills none. Speed to
+    be measured by the owners; `ARC_ATTN_PLAN=u1=0` gives the old form.
+
+- **Qwen4 / Flash Next precise mode: attention 27 % faster in long prompts on Meteor Lake iGPUs (same output, bit for
+  bit).**
+  - The float attention kernel now reads each value row as two sub-group block reads instead of one 16-value read a
+    lane. The laptop's 125H, Qwen4 35B-A3B UD-IQ4_XS precise, 4K prompt: attention 2,581 -> 1,889 ms, 272 -> 287 tok/s.
+  - Other GPUs try it with `ARC_ATTN_PLAN=vb=1`; `vb=0` gives the old form.
+
+- **MoE models on discrete cards with a RAM tier: the tier no longer leaves room idle in files whose experts come in
+  several sizes (#133).**
+  - A free spot in the tier can now take an expert of any size, where before it waited for one of its own size while
+    experts of another size were dropped and read from the SSD again. On StealthDrifter's B580 with the 35B Q3_K_M,
+    about 0.7 GB of a 7.5 GiB tier sat unused that way.
+  - The session's end line now also shows the tier's free space and how many experts sit in both the GPU's cache and
+    the tier.
+  - Same output. To be measured on the owners' cards.
+
+- **Qwen4 / Flash Next prompts faster on Core Ultra (Meteor Lake) iGPUs: `ARC_HC_W8` is now on by default there.**
+  - The mixers run as int8 GEMMs instead of f32. Qwen4 35B-A3B UD-IQ4_XS, 4K prompt: the laptop's 125H precise +10 %,
+    fast +7.6 %; another 125H (#129) precise 183.3 -> 199.4 tok/s, its mixers 4,053 -> ~580 ms.
+  - KL against f32 stays within the limits: precise 0.0035 prose / 0.0018 code (0.0044 / 0.0013 without it), fast
+    0.018 / 0.020 (the same as without it). `ARC_HC_W8=0` gives the old output.
+
+- **Qwen4 precise mode's long prompts 17 % faster on Meteor Lake iGPUs (same output, bit for bit).**
+  - In prompt chunks of 1,280+ tokens the experts' gate / up projections are decoded once per group of experts and run
+    through the int8 GEMM in two passes, instead of decoding the experts again for every 16 tokens. The laptop's 125H,
+    Qwen4 35B-A3B UD-IQ4_XS, 4K prompt: 238 -> 279 tok/s. `ARC_MOE_Q2_GEMM=0` turns it off, `=1` tries it on other
+    GPUs.
+
+- **B-series, Lunar Lake, Panther Lake: the prompt's weight decode (decode_w8) without spills.**
+  - Its loops over a weight block are now unrolled on these GPUs. Before, the block's copy sat in slow private
+    memory (Q4_K, Q2_K, Q6_K, IQ4_XS and Q4_K with mins), with 128 or 256 registers alike.
+  - Same output bit for bit. Speed to be measured by the owners. `ARC_W8SB_UNROLL=0` gives the old form; `=1` tries
+    it on other GPUs.
+
+- **A770 / A-series and Arc 140T: MoE expert kernels without register spills in short prompt chunks and MTP.**
+  - With the drivers those GPUs' owners use (26.40), the expert kernels for 2-8 tokens at a time spilled to memory
+    (an A770's logs: 1,024-1,696 bytes a thread), mostly in K-quant expert types (Q3_K-Q6_K) and in every type's
+    8-token down projection. They now build with 256 registers there, where none spill.
+  - Same output bit for bit. Speed to be measured by the owners.
+  - New switch `ARC_MOE_SMALL_GRF=256` / `128` to try it on other GPUs or turn it off. Not the default on Core Ultra
+    (Meteor Lake) iGPUs: 4 % slower on the laptop's 125H.
+
+- **Faster MoE prompts by default on the Arc B-series and Xe3 (B390 / Panther Lake).**
+  - B-series (B60 / B580 / B70): `ARC_MOE_RG_KQ`, `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` and `ARC_HC_W8` are now on by
+    default. A B60's Qwen4 35B-A3B UD-IQ4_XS precise 4K prompt: 447 -> 1,110 tok/s (2.5x, A B B A); a B580's expert kernels at 4K 5,767 -> 2,964 ms, its mixers 900 -> 231 ms.
+  - Xe3 (B390 / Panther Lake): `ARC_MOE_RG_KQ` and `ARC_HC_W8` on by default. A B390's 4K prompt 276 -> 497 tok/s.
+  - KQ and HC_W8 change the output slightly (KL within the limit, 0.0044 and 0.0038 against f32); XMX and the fold
+    are bit for bit. Each switch set to 0 gives the old path.
+  - XMX in place of the full expert decode + GEMM (models such as Qwen3.6 35B at 1,152+ token chunks) stays opt-in
+    with `ARC_MOE_RG_XMX=1`: a B70 measured it slower in November.
+
+- **New, opt-in: `ARC_MOE_RG_TH=8` for the Arc 140T and the A770 / A-series to try on MoE prompts.**
+  - The MoE expert kernel works on half its tokens at a time, so its sums fit in the registers. With the compiler
+    those GPUs use, it otherwise spills to memory in many expert types (IQ4_XS, IQ2_S, IQ3_S, IQ3_XXS among them).
+  - Same output bit for bit. 18 % slower on the laptop's Core Ultra 5 125H, which does not spill without it, so it is
+    off by default; it becomes the default on a GPU where its owner measures it faster.
+
+- **MoE prompts on XMX for Unsloth's UD files too (B-series, Lunar Lake, Panther Lake), opt-in:
+  `ARC_MOE_RG_KQ=1 ARC_MOE_RG_XMX=1`.**
+  - Expert matrices in Q4_K / Q5_K can now run on XMX. Before, one such matrix in a layer (Qwen4 35B-A3B
+    UD-IQ4_XS's down projection) kept the whole layer off XMX.
+  - New, opt-in: `ARC_MOE_RG_FOLD=1` runs Qwen4's two passes over the experts in one launch per matrix (7 launches a
+    layer -> 3). Slower on the laptop's iGPU without XMX; for B-series owners to measure with XMX.
+  - Same output bit for bit. Speed to be measured on a B60 / B70.
 
 - **MoE prompts faster on the A770 / A-series and on Core Ultra iGPUs without XMX (Meteor Lake, Arrow Lake-S / U):
   `ARC_MOE_RG_KQ` is now on by default there.**

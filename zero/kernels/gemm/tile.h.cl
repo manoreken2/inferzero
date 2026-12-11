@@ -75,6 +75,21 @@ inline int tile_pv4(uint4 p, uint4 v) {
   return a;
 }
 
+#ifdef V4R
+// ---- ARC_KV_V4R: the int8 cache's V in 4 bits (written by ops_attn.cl attn_prep -DV4R)
+// A V block holds 8 bytes per dim for its 16 keys (one uint2 a dim, half of the int8 block's uint4): byte b (0..7)
+// holds key b in its low nibble and key b + 8 in its high nibble, each as the code n = q + 8 of a value q in -7..7
+// (15 levels; code 0, -8, is never written). The readers turn a dim's uint2 (x, y) back into the int8 block's uint4
+// (word w = keys 4w..4w+3, byte j = key 4w + j) as they load it, so every DP4a / DPAS product after the load is the
+// int8 one: word 0 = keys 0-3 = the low nibbles of x, word 1 = keys 4-7 = the low nibbles of y, word 2 = keys 8-11 =
+// the high nibbles of x, word 3 = keys 12-15 = the high nibbles of y.
+// V4R_L: each byte's low nibble n to the signed byte n - 8. n + 0x78 stays below 0x100 (no carry into the next byte),
+// and flipping bit 7 of 0x78 + n gives n - 8 in two's complement (n < 8: 0xF8..0xFF; n >= 8: 0x00..0x07).
+#define V4R_L(w) ((((w) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u)
+#define V4R_H(w) V4R_L((w) >> 4)
+#define V4R_UNPACK(u2) ((uint4)(V4R_L((u2).x), V4R_L((u2).y), V4R_H((u2).x), V4R_H((u2).y)))
+#endif
+
 // ---- 8 rows a sub-group (a DPAS's rows)
 
 // The 8 rows' reduction over the 16 lanes at once (a transposing butterfly: 4 + 2 + 1 + 1 shuffles, then 8 to give

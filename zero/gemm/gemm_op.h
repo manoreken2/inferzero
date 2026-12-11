@@ -10,6 +10,7 @@
 #include "kind.h"     // (Kind, kind_name, kind_of)
 #include "kind_defaults.h"  // (the per-kind entries: GpuDefaults, defaults_for)
 #include "attn_plan.h"      // (the attention strategy's plan: AttnPlan, plan_attention)
+#include "moe_plan.h"       // (the one-token MoE layer's keys: MoePlan, plan_moe)
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -170,11 +171,18 @@ struct ExpertParams {
   bool ink_g = false;        // Inkling's gate / up through decode + GEMM (ARC_INK_MOE_GEMM) ...
   bool ink_dn = false;       // ... and its down projection
   bool down_tile = false;    // Inkling's prompt down projection per tile (ARC_INK_DOWN_TILE)
+  bool q2gemm = false;       // a two-pass model's chunk through decode + GEMM, both passes on one decode (ARC_MOE_Q2_GEMM)
+  bool q2dn = false;         // ... and its down projection, Q4_K / Q5_K with their mins (gemm.cl 103, ARC_MOE_Q2_DOWN)
   bool rgx = false;          // the layer's moe_rg on XMX (ARC_MOE_RG_XMX), where decode + GEMM ran
   int gu_rows = 1;           // the per-tile kernels' rows a sub-group: gate / up (ARC_MOE_GR_GU) ...
   int dn_rows = 4;           // ... and down at this chunk's rows (ARC_MOE_GR_DN one token, _DN_S 2-8 rows, 1 prompts)
   int gu_rl = 1;             // one token: groups of those rows a sub-group takes in turn, gate / up (ARC_MOE_RL_GU) ...
   int dn_rl = 1;             // ... and down (ARC_MOE_RL_DN); the grid that many times smaller (-DGU_RL / -DDN_RL)
+  // (a launch over fewer experts than the token's NU, the expert cache's split (ARC_XSPLIT: hits, then misses; or the
+  //  hits alone with ARC_XCPU): gu_rows / gu_rl / dn_rl without the kind's moe_hc_* rows, which measure faster only
+  //  over a whole layer's experts. Switches set by hand win as above; bit for bit either way)
+  int gu_rows_part = 1, gu_rl_part = 1, dn_rl_part = 1;
+  bool dn_qin = false;       // one token: the down kernel quantizes h itself, no moe_quant launch (ARC_MOE_DN_QIN)
   bool asct = false;         // the activation scales transposed first (prompt tiles, ARC_MOE_ASCT)
   bool gu2 = false;          // gate then up in passes over K (-DGU_TWO, ARC_MOE_GU2) ...
   int gu_mc = 0;             // ... with this many slots a pass (-DGU_MC, ARC_MOE_GU_MC; 0 the kernel's 4)
@@ -182,6 +190,8 @@ struct ExpertParams {
   bool dn_grf256 = false;    // ... and down (ARC_MOE_GRF=256, or the fused two passes)
   bool nv_fold = false;      // NVFP4's two scales folded per 32 (ARC_NVFP4_FOLD)
   int rg_ny = 0;             // moe_rg's tile work-groups (ARC_MOE_RG_NY; 0: max_tiles)
+  int rg_tm = 16;            // moe_rg's XMX form: slots a tile, 16 / 32 / 64 (ARC_MOE_RG_TM; moe_scan -DTM2) ...
+  size_t rg_max_tiles = 0;   // ... and its tiles launched for
   bool rg_imul = false;      // moe_rg -DRG_IMUL (ARC_RG_IMUL)
   int cg = 1;                // moe_gemm: 16-column groups a work-group (ARC_MOE_CG) ...
   int wy = 1;                // ... and tile rows a work-group (ARC_MOE_WY)

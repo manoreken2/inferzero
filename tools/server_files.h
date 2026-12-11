@@ -183,15 +183,44 @@ inline bool device_name(const std::string& s) {
   if (u == "CON" || u == "PRN" || u == "AUX" || u == "NUL" || u == "CONIN$" || u == "CONOUT$") return true;
   return u.size() == 4 && (u.rfind("COM", 0) == 0 || u.rfind("LPT", 0) == 0) && u[3] >= '0' && u[3] <= '9';
 }
-// a file name that is safe on disk and in a header: ASCII letters, digits and . _ - ( ) space; at most 80 characters;
-// a device name ("CON.txt", "nul", "COM1.csv") gets a "_" in front
+// a file name that is safe on disk: ASCII letters, digits and . _ - ( ) space, and since 2026-12-10 every other
+// character written in well-formed UTF-8 (a Chinese title was saved as "AI____...", one "_" per byte, issue #158;
+// every exe runs with the UTF-8 code page, tools/utf8.manifest, and a download sends the name in filename*, see
+// /files/); other ASCII bytes, a broken UTF-8 sequence, C1 controls and the invisible or direction-changing characters
+// (U+200B-U+200F, U+2028-U+202E, U+2066-U+2069, U+FEFF) become "_". At most 80 bytes, cut between characters; a
+// device name ("CON.txt", "nul", "COM1.csv") gets a "_" in front
 inline std::string safe_name(const std::string& in) {
   std::string base = in.substr(in.find_last_of("/\\") == std::string::npos ? 0 : in.find_last_of("/\\") + 1), out;
-  for (unsigned char c : base) out += (isalnum(c) || strchr("._-() ", c)) && c < 128 ? (char)c : '_';
+  for (size_t k = 0; k < base.size();) {
+    const unsigned char c = (unsigned char)base[k];
+    if (c < 128) {  // (c != 0: strchr finds the terminator)
+      out += c && (isalnum(c) || strchr("._-() ", c)) ? (char)c : '_';
+      ++k;
+      continue;
+    }
+    // a UTF-8 sequence: its length from the lead byte, continuation bytes 10xxxxxx, the shortest form, no surrogate
+    const int n = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    uint32_t cp = n == 2 ? c & 31u : n == 3 ? c & 15u : c & 7u;
+    bool ok = n > 0 && k + n <= base.size();
+    for (int j = 1; ok && j < n; ++j) {
+      const unsigned char d = (unsigned char)base[k + j];
+      ok = (d & 0xC0) == 0x80;
+      cp = cp << 6 | (d & 63u);
+    }
+    ok = ok && !(n == 3 && cp < 0x800) && !(n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) && !(cp >= 0xD800 && cp <= 0xDFFF);
+    // (a well-formed character left out: one "_"; a broken sequence: one per byte)
+    const bool keep = ok && !(cp >= 0x80 && cp <= 0x9F) && !(cp >= 0x200B && cp <= 0x200F) &&
+                      !(cp >= 0x2028 && cp <= 0x202E) && !(cp >= 0x2066 && cp <= 0x2069) && cp != 0xFEFF;
+    if (keep) out.append(base, k, (size_t)n);
+    else out += '_';
+    k += ok ? (size_t)n : 1;
+  }
   while (!out.empty() && (out[0] == '.' || out[0] == ' ')) out.erase(0, 1);
   if (out.size() > 80) {  // (an "extension" over 16 characters is none: 80 - its size would underflow)
     const std::string e = ext_of(out).size() <= 16 ? ext_of(out) : "";
-    out = out.substr(0, 80 - (e.empty() ? 0 : e.size() + 1)) + (e.empty() ? "" : "." + e);
+    size_t cut = 80 - (e.empty() ? 0 : e.size() + 1);
+    while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;  // (not inside a character)
+    out = out.substr(0, cut) + (e.empty() ? "" : "." + e);
   }
   if (device_name(out.substr(0, out.find('.')))) out = "_" + out;
   return out.empty() ? "file" : out;

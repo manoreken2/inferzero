@@ -82,6 +82,11 @@
     //  kernels' options, by today's rules (moved from here unchanged, 2026-12-05); the routes below only read it)
     const gemm::Plan ep = plan_experts(L, T);
     const gemm::ExpertParams& ex = ep.ex;
+    // (a launch over `ne` of the token's NU experts, the expert cache's split below: fewer than NU take the plain row
+    //  forms, ExpertParams::gu_rows_part; the whole layer keeps the plan's)
+    gemm::ExpertParams ex_part = ex;
+    ex_part.gu_rows = ex.gu_rows_part, ex_part.gu_rl = ex.gu_rl_part, ex_part.dn_rl = ex.dn_rl_part;
+    auto ex_for = [&](int ne) -> const gemm::ExpertParams& { return ne < NU || xs_warm_ ? ex_part : ex; };
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
@@ -110,8 +115,11 @@
       }
       if (tp_moe()) tp_moe_mask();  // (multi-GPU: the other GPUs' experts get no slots)
       {
-        cl_kernel k = kernel("moe", defs, "moe_scan");
+        // (ARC_MOE_RG_TM: moe_rg's XMX form's tiles of 32 / 64 slots too, in the same launch; expert.h moe_rg)
+        const bool tm2 = ex.rg_tm != 16;
+        cl_kernel k = kernel("moe", defs + (tm2 ? " -DTM2=" + std::to_string(ex.rg_tm) : std::string()), "moe_scan");
         set_args(k, 0, mcount_, moffs_, mcursor_, mtiles_, mtstart_);
+        if (tm2) set_args(k, 5, mtiles2_, mtstart2_);
         size_t g1 = hp.n_expert, l1 = hp.n_expert;
         run("moe_scan", k, 1, &g1, &l1);
       }
@@ -123,6 +131,16 @@
         size_t g1 = ((size_t)n + 255) / 256 * 256, l1 = 256;
         run("moe_scatter", k, 1, &g1, &l1);
       }
+    }
+    // (--prof only: each expert's slots in this chunk, from moe_scan's offsets (it clears the counts), for the expert
+    //  kernels' bytes and operations (prof_x, expert.h). One read a layer in profiled runs; nothing else reads it.
+    //  Not on a split model, whose masked experts' slots the last offset would count)
+    prof_cnt_.clear();
+    if (profile && !(T == 1 && !q2g) && !tp_moe()) {
+      std::vector<int> off(hp.n_expert);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, moffs_, CL_TRUE, 0, off.size() * 4, off.data(), 0, nullptr, nullptr));
+      prof_cnt_.resize(hp.n_expert);
+      for (int e = 0; e < hp.n_expert; ++e) prof_cnt_[e] = (e + 1 < hp.n_expert ? off[e + 1] : n) - off[e];
     }
     // (ARC_DUMP_ROUTES=file: append the experts every token chose in this layer, for expert-cache studies:
     //  int32 layer, int32 tokens, then tokens x NU int32 expert ids)
@@ -178,18 +196,23 @@
     // of a split token (ARC_XSPLIT_TAB below)
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
+      if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
+      // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
-                                             : std::string()), "moe_quant");
+                                             : std::string()) +
+                                      (ex.q2dn ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()),
+                       "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
+      if (ex.q2dn) set_args(k, 5, msum_);
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };
     // One token whose experts are partly not cached: the cached ones' gate / up and down run while stream_layer reads
     // the others from the SSD, then the others' (the same kernels on per-slot rows: bit-identical). The victims of
     // the reads are never experts of this layer, so the running kernels' experts stay put. Flash Next (22 % cached,
-    // 84.5 % hits): 6.6 -> 7.3 tok/s. ARC_XSPLIT=0: all after the reads.
-    static const bool xsplit = !getenv("ARC_XSPLIT") || atoi(getenv("ARC_XSPLIT")) != 0;
+    // 84.5 % hits): 6.6 -> 7.3 tok/s. ARC_XSPLIT=0: all after the reads (the default on Alchemist since 2026-12-10).
+    const bool xsplit = xe2_xsplit();  // (its default per GPU kind: zero/xe2/engine_xe2.h, off on Alchemist)
     cl_mem tiles = mtiles_;
     std::vector<int> tl1;
     // (a batched step of 2 Flash Next slots split the same way: the same tok/s, 2026-10-27: not kept)
@@ -213,9 +236,15 @@
       if (skip_x) xc_->skip_layer(L.il, NU);
     }
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
+    bool hits_early = false;  // (the split's hits queued right after the routing read, below)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
     if (skip_x) {
-    } else if (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && xsplit && !q2g && (!tp_moe() || xsplit_tp())) {
+    // (2026-12-10, #123 / #165: the branch also without the split where ARC_XCPU takes the layer: its read, the CPU's
+    //  misses and the GPU's experts in one list, one launch for gate / up and one for down, as ARC_XSPLIT=0 runs them.
+    //  The split (the hits' kernels first) only with xsplit; XCPU no longer needs it, so a GPU kind can turn the split
+    //  off and keep the CPU's experts)
+    } else if (xc_ && T == 1 && !ex.use_gemm && hp.moe_std && (xsplit || xcpu_layer_ok(L)) && !q2g &&
+               (!tp_moe() || xsplit_tp())) {
       tl1.resize(1 + 3 * (size_t)NU);
       const bool xcpu = xcpu_layer_ok(L);
       const auto tr = hclk::now();
@@ -248,13 +277,22 @@
         const bool hit = xc_->cached(L.il, e);
         // (ARC_XCPU: a miss whose record is in the RAM tier goes to the CPU; one that is not is read and copied as
         //  before, which puts it in the tier for the next time)
-        if (xcpu && !hit && xc_->st.ram_src(L.il, e)) {
+        if (xcpu && !hit && (xc_->st.ram_src(L.il, e) || xcpu_gguf_test(L))) {
           xmiss.emplace_back(e, tl1[2 + 3 * t]);
           continue;
         }
         auto& v = hit ? xt_hit_h_ : xt_miss_h_;
         v.insert(v.end(), tl1.begin() + 1 + 3 * t, tl1.begin() + 4 + 3 * t);
         ++v[0];
+      }
+      if (!xsplit && !xmiss.empty() && xt_hit_h_[0] > 0) {
+        // (without the split: every GPU expert in one list, one launch after ensure; the hits first, then the misses,
+        //  so ensure sees them in the split's order: the same cache state after it, the same experts on the CPU later)
+        std::vector<int> all(xt_hit_h_);
+        all.insert(all.end(), xt_miss_h_.begin() + 1, xt_miss_h_.end());
+        all[0] += xt_miss_h_[0];
+        xt_miss_h_.swap(all);
+        xt_hit_h_.assign(1, 0);
       }
       const int nh = xt_hit_h_[0], ng = xt_miss_h_[0];
       // (2026-11-22, #57: the two lists through host memory of their own, copied without a wait. Each blocking write
@@ -291,21 +329,28 @@
         ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), xt_miss_->ptr, h + nb, xt_miss_h_.size() * 4, nullptr, 0,
                                                nullptr));
       };
-      if (nh > 0 && ng > 0) {
+      // (2026-12-10, #123: with ARC_XCPU the hits first also when the CPU takes every miss (ng 0). Before, such a
+      //  layer queued its hits only after ensure, the misses' table and the checks: Andr010's B580 had the GPU idle
+      //  8.86 ms a token after XCPU's routing reads, 1.93 without. The same kernels on the same rows: bit for bit)
+      if (nh > 0 && (ng > 0 || !xmiss.empty())) {
         write_lists();
-        gap_end(0);  // (the hits' kernels before the misses' reads)
-        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex, T, Mp, xt_hit_, xtab_l); });
+        gap_end(0);  // (the hits' kernels before the misses' reads, or the CPU's)
+        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
         quant_h();
-        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex, T, xt_hit_, xtab_l); });
+        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex_for(nh), T, xt_hit_, xtab_l); });
+        // (flush any recorded batch so the hits' kernels start executing on the GPU while ensure() reads/copies misses)
+        if (XCache::copy_overlap_on()) zrt::flush(zrt::D());
         tiles = xt_miss_;
-      } else if (!xmiss.empty() && nh + ng > 0) {  // (the GPU's experts are the hits alone, or the copied misses alone)
+        hits_early = true;
+      } else if (!xmiss.empty() && ng > 0) {  // (the GPU's experts: the copied misses alone, or all of them unsplit)
         write_lists();
-        tiles = nh > 0 ? xt_hit_ : xt_miss_;
+        tiles = xt_miss_;
       }
     }
     // (decode + GEMM decodes every expert of a group: the layer's experts all resident first)
     // (ARC_XCPU: the GPU's experts, hits and the misses not in the RAM tier, through ensure; the CPU's are not copied)
-    const bool xgpu = xmiss.empty() || xt_hit_h_[0] + xt_miss_h_[0] > 0;
+    // (none left for the launches below when the hits went first and the CPU takes every miss)
+    const bool xgpu = xmiss.empty() || (hits_early ? xt_miss_h_[0] : xt_hit_h_[0] + xt_miss_h_[0]) > 0;
     if (!xmiss.empty()) {
       std::vector<int> ids;
       for (const auto* v : {&xt_hit_h_, &xt_miss_h_})
@@ -324,7 +369,7 @@
     //      Linux showed the same race (issue #74: Flash Next with a cold cache, KL against f32 0.88 mean / 10.3 max,
     //      10 of 13 top tokens; with 1: 0.0075 / 0.026, 13 of 13, as ARC_XSPLIT=0). Nothing in it is Alchemist's: the
     //      read is the same on every GPU. (Also no longer computed from the first engine's GPU for all of a split)
-    if (tiles == xt_miss_ && xt_miss_) {
+    if (tiles == xt_miss_ && xt_miss_ && xgpu) {  // (no GPU misses left: no kernel reads the table)
       static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
         const size_t nb = (size_t)hp.n_expert * 8;
@@ -378,6 +423,8 @@
     }
     // (a split layer's first expert kernel: all hits (1), or misses read first, on the GPU or the CPU (2))
     if (gap_on_) gap_end(xt_miss_h_[0] == 0 && xmiss.empty() ? 1 : 2);
+    // (the experts the launches below cover: the split's misses or hits alone, else the whole layer)
+    const gemm::ExpertParams& exs = ex_for(tiles == xt_miss_ ? xt_miss_h_[0] : tiles == xt_hit_ ? xt_hit_h_[0] : NU);
     // (the experts' gate / up and down through the shared layer, on the plan's routes: zero/gemm/strategies/expert.h)
     experts("moe_gateup", ep, ex.gu, [&] {
       if (ex.gu == gemm::Route::ExpertRg) {
@@ -385,7 +432,7 @@
       } else if (ex.gu == gemm::Route::ExpertGemm) {
         moe_gemm(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertSmall) {
-        if (xgpu) mm_expert_small_gu(L, ex, T, Mp, tiles, xtab_l);  // (ARC_XCPU: none when the CPU takes all of the layer's experts)
+        if (xgpu) mm_expert_small_gu(L, exs, T, Mp, tiles, xtab_l);  // (ARC_XCPU: none when the CPU takes all of the layer's experts)
       } else {
         mm_expert_tile_gu(L, ex, Mp, defs);
       }
@@ -406,7 +453,7 @@
       } else if (ex.dn == gemm::Route::ExpertGemm) {
         moe_gemm(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertSmall) {
-        if (xgpu) mm_expert_small_dn(L, ex, T, tiles, xtab_l);
+        if (xgpu) mm_expert_small_dn(L, exs, T, tiles, xtab_l);
       } else {
         mm_expert_tile_dn(L, ex, defs);
       }

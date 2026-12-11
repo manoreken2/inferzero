@@ -37,7 +37,7 @@ function Get-SplitSet([string]$p, $paths) {
 # %USERPROFILE%\.inferzero\zero\models (one GGUF for a split model: Flash Next)
 function Test-ArcHave($m, [string]$hub) {
   if (Test-ArcModel $m $hub) { return $true }
-  if (-not $m.files) { return $false }  # (flash-ar4: Test-ArcModel looked for its package)
+  if (-not $m.files) { return $false }
   $pk = Join-Path (Get-AppDir) "zero\models"  # (app-dir.ps1: loaded by zero-launcher.ps1)
   if (-not (Test-Path $pk)) { return $false }
   $main = Split-Path $m.files[0] -Leaf
@@ -267,8 +267,7 @@ function Show-Downloads {
         $m = $ArcModels[$i]
         if (Test-ArcHave $m $hub) { continue }
         $tok += $m.key; $total += $m.gb * 1e9; $disk += $(if ($m.disk) { $m.disk } else { $m.gb })
-        foreach ($rp in @($m.repo, $m.drafter.repo, $m.extra.repo) + @($m.more_repos)) { if ($rp) { $dirs += Join-Path $hub ("models--" + ($rp -replace "/", "--")) } }
-        if ($m.install -eq "autoround") { $dirs += Get-AutoRoundDir }  # (its expert file and package count as they are written)
+        foreach ($rp in @($m.repo, $m.drafter.repo, $m.extra.repo)) { if ($rp) { $dirs += Join-Path $hub ("models--" + ($rp -replace "/", "--")) } }
       }
       $paths = @($st.hf | ForEach-Object { $_.path })
       $want = @()

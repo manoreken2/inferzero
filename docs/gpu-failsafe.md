@@ -81,6 +81,7 @@ The limit (`ARC_GPU_WAIT_S`), as built (2026-11-23; the design above proposed 12
 |---|---|---|
 | every GPU, one-GPU waits | **off** unless `ARC_GPU_WAIT_S` is set (at least 5 s; any value with `ARC_GPU_FAULT_TEST`) | the longest real single waits are not measured yet, and a wait with a limit may poll a CPU core in the driver where the unlimited one sleeps |
 | test runs | `bench/gpu_guard.ps1` / `.sh` set it a little below their timeout | the program's own limit names the kernel before the watchdog kills it |
+| `bench/gpu_sweep.ps1` / `.sh` | per runz run, 600 s plus its prompt at 20 tok/s, at least 4,096 tokens (`-WaitS` / `--wait-s` sets the 600; 0: none; an `ARC_GPU_WAIT_S` set before is kept), since 2026-12-10 | without it a hung kernel waited 34 minutes until the GPU was lost (#125, an A770 at `ARC_GRF=all=128`); a prompt is one wait to its end (the laptop's 27B: 16K tokens one wait of 125 s), so a fixed limit would stop long contexts |
 | split model's shards | `TpEngine`'s own limit; past it the marker is written too (`split=1`) | the failover goes on as before |
 
 - **The longest wait:** `ARC_WAIT_STATS=1` prints the run's longest single GPU wait at the end, to pick a default for
@@ -88,7 +89,10 @@ The limit (`ARC_GPU_WAIT_S`), as built (2026-11-23; the design above proposed 12
 - **The last kernel launched:** each launch stores its kernel's name pointer in `gpufail::last_kernel`
   (`src/gpu_fail.h`; one store, no string copy). The hang message names it:
   `GPU hang: GPU 0: the work it was given did not finish within 60 s (ARC_GPU_WAIT_S) (the last kernel launched:
-  attn_x8, in attn_bench)`.
+  attn_x8, in attn_bench)`. It is the last one *queued*: the launches are asynchronous, so the kernel that hung can
+  be an earlier one of the same wait (#125: `moe_route1`, after which the engine waits to read a token's experts,
+  named for a hang in any kernel of that layer before it). `ARC_ZE_SYNC_EACH=1` waits after every launch, so the
+  name is the kernel that hung (slow; for reproducing a hang only).
 ## 3. `gpu_fatal`: the one way out after a GPU fault
 
 `gpu_fatal(kind, detail)`, in `zero/clrt.h`, used by `ZE_CHECK` (through `ze_fail_hook`, which exists), by `wait_for`'s timeout, and by device-lost results:

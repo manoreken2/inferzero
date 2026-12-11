@@ -43,6 +43,9 @@
 #if HD % 32 || HD > 256 || HPG % NH
 #error "attn_fx: HD a multiple of 32 up to 256, NH dividing HPG"
 #endif
+#if defined(V4R) && HD != 256
+#error "attn_fx: V4R with 256-dim heads only"
+#endif
 
 // (the 8 rows' reductions over the 16 lanes, P's rows as the A operand of the P . V DPAS, the DPAS itself: tile.h.cl's
 //  tile_rmax8 / tile_rsum8, tile_p_pair, tile_i8_r8 / tile_u8_r8; kernels/gemm/tile.h.cl, put in front of this file)
@@ -131,8 +134,14 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
       const int nb0 = 2 * (s + FX_PFD), nb1 = min(2 * (s + FX_PFD) + 1, bl);
       for (int p = sg; p < 32; p += FX_NSG) {
         const size_t ob = blk0 + (size_t)(((p & 8) ? nb1 : nb0) % nbc);
+#ifdef V4R  // (a packed V block is 4 pieces: the other 4 of V's are left out)
+        if ((p & 16) && (p & 4)) continue;
+        __global const uint* base = (p & 16) ? (__global const uint*)vq + ob * (FX_BU / 2) : kq + ob * FX_BU;
+        intel_sub_group_block_prefetch_ui8(base + (p & 7) * 128);
+#else
         __global const uint* base = (p & 16) ? (__global const uint*)vq : kq;
         intel_sub_group_block_prefetch_ui8(base + ob * FX_BU + (p & 7) * 128);
+#endif
       }
     }
 #endif
@@ -181,14 +190,21 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
     const ushort8 pa = (ushort8)((ushort)pr0, (ushort)(pr0 >> 16), (ushort)pr1, (ushort)(pr1 >> 16), (ushort)pr2,
                                  (ushort)(pr2 >> 16), (ushort)pr3, (ushort)(pr3 >> 16));
     // P . V: lane = dim 16 i + lane, the 32 keys' bytes of that dim from the two blocks
+#ifdef V4R  // (ARC_KV_V4R: the packed blocks, a uint2 a dim, unpacked to the int8 words as they load: tile.h.cl)
+    __global const uint2* vp0 = (__global const uint2*)vq + o0 * HD;
+    __global const uint2* vp1 = (__global const uint2*)vq + o1 * HD;
+#define FX_VLD(vp, ix) V4R_UNPACK((vp)[ix])
+#else
     __global const uint4* vp0 = vq + o0 * (FX_BU / 4);
     __global const uint4* vp1 = vq + o1 * (FX_BU / 4);
+#define FX_VLD(vp, ix) (vp)[ix]
+#endif
 #pragma unroll
     for (int i = 0; i < FX_DG; ++i) {
 #if defined(FX_ABL_PV)  // (no V loads, no DPAS, no update)
       o[i] += ps;
 #else
-      const uint4 v0 = vp0[16 * i + lane], v1 = vp1[16 * i + lane];
+      const uint4 v0 = FX_VLD(vp0, 16 * i + lane), v1 = FX_VLD(vp1, 16 * i + lane);
 #if defined(FX_ABL_PVD)  // (the loads, no DPAS)
       const int8 acc = as_int8((uint8)(v0, v1)) ^ convert_int8(pa);
 #else
@@ -212,6 +228,7 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
   FX_WR(0, s0) FX_WR(1, s1) FX_WR(2, s2) FX_WR(3, s3) FX_WR(4, s4) FX_WR(5, s5) FX_WR(6, s6) FX_WR(7, s7)
 #undef FX_WR
 #undef FX_QA
+#undef FX_VLD
 #ifdef FX_QRE
 #undef FX_QR
 #endif

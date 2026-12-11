@@ -21,7 +21,7 @@ int tile_cg_for(int N) const {
 // A chunk's W8 tile: the 140T preset's forms where it takes the GEMM (p140_take), else the GPU's default; the tile's
 // tokens, column groups, split-K pieces, token tiles a work-group and the row sweep
 void plan_tile(const GpuWeight& w, int Mp, int acc, gemm::TileParams& t) const {
-  // (the 140T preset: XMX with 32 tokens, 2 column groups and 128 registers where it takes the GEMM, else the DP4a
+  // (the 140T preset: XMX with 32 tokens, 2 column groups and 128 registers for H8R, 256 for the other layouts (p140_g128) where it takes the GEMM, else the DP4a
   //  default: 16 tokens, 256 registers, one column group)
   const bool pt = p140_take(w, Mp);
   t.form = pt ? 1 : p140_ ? 0 : -1;
@@ -83,7 +83,7 @@ void mm_tile(const char* name, const GpuWeight& w, const gemm::TileParams& t, in
     if (x16_matmul(name, w, wq, wh, Mp, C, ldc, c_off, a, act32)) return;
   }
   const int cg = t.cg, tm = t.tm;
-  cl_kernel k = t.form == 1 ? gemm_kernel(w.gemm_qtype, act32, 1, 2, 32, 1)
+  cl_kernel k = t.form == 1 ? gemm_kernel(w.gemm_qtype, act32, 1, 2, 32, p140_g128(w.gemm_qtype))
                 : t.form == 0 ? gemm_kernel(w.gemm_qtype, act32, 0, 1, 16, 0) : gemm_kernel(w.gemm_qtype, act32, -1, cg);
   int M = Mp, N = w.N, K = w.K;
   // (the grid covers whole 16-column groups and tm-token tiles: other shapes would leave rows or columns out)

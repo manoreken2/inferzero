@@ -23,6 +23,27 @@ int main() {
   fs::remove_all(root, ec);
   fs::create_directories(root, ec);
   _putenv_s("ARC_DATA_DIR", root.string().c_str());
+  // safe_name: other scripts kept whole (issue #158); broken UTF-8, controls and direction marks "_"; cut between characters
+  {
+    const std::string zh = "AI\xE6\x8A\x80\xE6\x9C\xAF\xE6\x96\xB9\xE6\xA1\x88-v1.0.docx";  // (AI, four Chinese characters)
+    check("safe_name: Chinese kept", files::safe_name(zh) == zh, files::safe_name(zh));
+    check("safe_name: Latin accents kept", files::safe_name("R\xC3\xA9sum\xC3\xA9.pdf") == "R\xC3\xA9sum\xC3\xA9.pdf");
+    check("safe_name: ASCII specials", files::safe_name("a:b*c?.txt") == "a_b_c_.txt", files::safe_name("a:b*c?.txt"));
+    check("safe_name: broken UTF-8", files::safe_name("x\xE6\x8A.txt") == "x__.txt", files::safe_name("x\xE6\x8A.txt"));
+    check("safe_name: overlong form", files::safe_name("\xC0\xAF.txt") == "__.txt", files::safe_name("\xC0\xAF.txt"));
+    check("safe_name: right-to-left override", files::safe_name("a\xE2\x80\xAEgpj.exe") == "a_gpj.exe", files::safe_name("a\xE2\x80\xAEgpj.exe"));
+    check("safe_name: NUL byte", files::safe_name(std::string("a\0b.txt", 7)) == "a_b.txt");
+    std::string longzh;
+    for (int k = 0; k < 40; ++k) longzh += "\xE6\x96\xB9";  // (120 bytes)
+    const std::string cut = files::safe_name(longzh + ".docx");
+    check("safe_name: cut between characters", cut.size() <= 80 && cut.size() >= 75 && (cut.size() - 5) % 3 == 0 &&
+                                                   cut.substr(cut.size() - 5) == ".docx", cut);
+    // the stored name of a document the model wrote: on disk with its own characters, read back by its id
+    files::Store st;
+    const files::Info z = st.put(zh, "zh", "c158");
+    files::Info back;
+    check("Chinese name on disk", fs::exists(fs::u8path(z.path)) && z.name == zh && st.get(z.id, back) && back.name == zh, z.path);
+  }
   {
     files::Store st;
     // an upload before the chat's first save: a folder with only the date and id

@@ -69,12 +69,24 @@
       k_gdn_conv1_ = kernel("ops", co + " -DCONV_UPD", "gdn_conv");
     }
     k_conv_upd_ = p("conv_state_update");
-    k_gnorm_ = hp.hc ? kernel("ops", "-DGATE_SIGMOID", "gated_norm_quant") : kernel("ops", h8f_defs_, "gated_norm_quant");
-    k_attn_prep_ = kernel("ops", sb_opt(256), "attn_prep");
-    k_attn_gate_ = kernel("ops", h8f_defs_, "attn_gate_quant");
+    const std::string gn = hp.hc ? "-DGATE_SIGMOID" : h8f_defs_;
+    k_gnorm_ = kernel("ops", gn, "gated_norm_quant");
+    // (a prompt chunk's own, over 8 rows, chunk_grf: the same two kernels where it asks for no other register file)
+    k_conv_upd_c_ = kernel("ops", chunk_grf(9), "conv_state_update");
+    k_gnorm_c_ = kernel("ops", chunk_grf(9) + gn, "gated_norm_quant");
+    // (ARC_KV_V4R: V stored rotated in 4 bits by attn_prep, rotated back by the gate; every V reader built with it too:
+    //  att below, attn_ps_kernel, attn_decode_rows, qsa_attention, attnfx_defs, the H8 gate in layer_attn)
+    if (kv_v4r()) {
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        zlog::eprintf("inferzero: ARC_KV_V4R: the KV cache's V rotated per head and stored in 4 bits (%zu bytes a position "
+                      "and kv head instead of %zu)\n", kv_pos_bytes(), 2 * (size_t)hp.head_dim + 8);
+    }
+    k_attn_prep_ = kernel("ops", sb_opt(256) + v4r_opt(), "attn_prep");
+    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt(), "attn_gate_quant");
     k_gdn_gates_ = p("gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
-    k_attn_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + attn_fa_defs(), "attn_fa");
+    k_attn_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + fa_vb_def() + fa_u1_def() + attn_fa_defs(), "attn_fa");
     // (ARC_GDN_PF=2..8, opt-in: gdn_recur keeps that many tokens' operands in flight, bit-identical; kernels/ops.cl)
     const int gdn_pf = getenv("ARC_GDN_PF") ? std::clamp(atoi(getenv("ARC_GDN_PF")), 1, 8) : 1;
     // (ARC_GDN_L1PF=D: token t+D's operands prefetched into L1, bit-identical; 2 by default on discrete cards, off on
@@ -91,7 +103,7 @@
     auto att = [&](int tpw) {
       return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
              std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(256) +
-             (hp.qwen3 ? " -DHD=" + std::to_string(hp.head_dim) : std::string());
+             (hp.qwen3 ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
     };
     // (a hand-set tpw past the driver's limit for the built kernel goes back to the default here: zero/gemm/strategies/attn.h)
     k_attn_q8_ = attn_q8_kernel(att);
@@ -746,11 +758,10 @@
   // masks is the next step.
   // (Flash Next's default since 2026-11-22, the user's choice once its PLE block and Q4_K prompt rows were made exact:
   //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
-  //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode; a model with AR4_128 experts keeps it on
-  //  for its own engine, fn_precise_hold_)
+  //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
   bool fn_precise() const {
     static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
-    return (opt.fn_precise >= 0 ? opt.fn_precise != 0 : env) || fn_precise_hold_.on;  // (EngineOptions::fn_precise: a variant's)
+    return (opt.fn_precise >= 0 ? opt.fn_precise != 0 : env);  // (EngineOptions::fn_precise: a variant's)
   }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
   //  2026-11-18). The HC mixers' rows as the file has them (BF16) are the default since 2026-11-19 (the user's
@@ -836,10 +847,36 @@
     return true;
   }
   // (a whole matrix falls back to f32 if one value does not come back: the load's log line says how many did)
-  int hc_rows_n_[4] = {0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32)
+  int hc_rows_n_[5] = {0, 0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32 / Q8_0 not exact)
+  int ple_file_n_ = 0;  // (precise mode's PLE matrices loaded as the file's weights, not f32 rows: load_exact)
+  // (the Arc 140T / 130T: no f32 mixer rows at all, hc_q8exact below. A matrix neither Q8 form holds exactly, such as
+  //  Qwen4 UD files' Q5_K MTP block (blk.40.hc_*, nextn.hc_head_*: 6 matrices), loads as Q8_0 requantized there: with
+  //  f32 rows, --mtp brought hc_gemm_f32 -DHC_F32 back into the prompt (the MTP block's mixers over the chunk's rows)
+  //  and pengsolaris's 140T lost the GPU in it, fast mode, --bench-pp 4096 --mtp (#127, 2026-12-10). The MTP block's
+  //  mixers shape the drafts only: the verified tokens are the same. A file whose main layers' mixers are neither
+  //  Q8_0 nor Q6_K (nor BF16) would be requantized too: Qwen4's mixers through Q5_0 rounding, emulated on the laptop,
+  //  KL against f32 0.093 / 0.116 (precise / fast) as f32 rows and 0.107 / 0.097 requantized, against the file's
+  //  0.0056 / 0.029: such a file loses far more to its own rounding than to this)
+  bool hc_f32_rows_refused() const { return gemm_kind() == gemm::Kind::XeLPGPlus; }
+  // The exact Q8 rows: ARC_HC_Q8EXACT's, except on the Arc 140T / 130T, where the f32 rows are refused (#127,
+  // 2026-12-08): Qwen4 35B-A3B with ARC_HC_Q8EXACT=0 lost the GPU in hc_gemm_f32 twice on a 140T (Linux, driver
+  // 26.44.40734), at layer 33 of a 4,096-token chunk and at layer 1 of a later 512-token chunk, while the Q8 rows run
+  // clean; the same kernel's f32 form runs on the laptop's 125H and compiles without spills for arl-h (ocloc 26.40).
+  // The Q8 rows give the f32 rows' sums bit for bit in hc_gemm_f32, so only the switch's test of f32 rows is lost
+  bool hc_q8exact() const {
+    if (hc_q8exact_env()) return true;
+    if (gemm_kind() != gemm::Kind::XeLPGPlus) return false;
+    static bool said = false;
+    if (!said) {
+      said = true;
+      zlog::eprintf("inferzero: ARC_HC_Q8EXACT=0 not taken on this GPU (Arc 140T / 130T): its f32 mixer rows lost the "
+                    "GPU in hc_gemm_f32 (#127); the exact Q8 rows, the same sums\n");
+    }
+    return true;
+  }
   GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const GgufTensor* src = nullptr) {
     const bool exact16 = hc_bf16_exact(v);
-    if (hc_q8exact_env() && !exact16) {
+    if (hc_q8exact() && !exact16) {
       const auto q8 = quantize_rows_q8_0(v.data(), N, K);
       std::vector<float> back(v.size());
       dequant_row(GGML_Q8_0, q8.data(), (int64_t)v.size(), back.data());
@@ -857,6 +894,10 @@
         w.raw = buf(q8s.size() + kRawSlack, nullptr);
         if (w.raw) CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, q8s.size(), q8s.data(), 0, nullptr, nullptr));
         return w;
+      }
+      if (hc_f32_rows_refused()) {  // (the 140T: Q8_0 requantized, not f32; above)
+        ++hc_rows_n_[4];
+        return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
       }
     }
     ++hc_rows_n_[exact16 ? 2 : 3];
@@ -891,6 +932,24 @@
     std::vector<float> v((size_t)N * K);
     dequant_row(t.type, t.data, (int64_t)N * K, v.data());
     return hc_exact_weight(v, N, K);
+  }
+  // (precise mode's PLE pair on the Arc 140T / 130T, hc_f32_rows_refused: a matrix whose values BF16 does not hold
+  //  exactly would be f32 rows, which the PLE block runs in hc_gemm_f32 -DHC_F32 from 9 rows, the form that lost that
+  //  GPU (#127). There both load as the file's own weights instead (load_w: the fast mode's PLE path; ple_block picks
+  //  its path from the key's type, so the pair goes together); a BF16-exact pair stays BF16 rows)
+  bool ple_exact_ok(const std::string& key, const std::string& value) {
+    if (!hc_f32_rows_refused()) return true;
+    for (const std::string* n : {&key, &value}) {
+      const GgufTensor& t = f_.get(*n);
+      const int64_t cnt = (int64_t)t.dims[0] * (t.dims.size() > 1 ? (int64_t)t.dims[1] : 1);
+      std::vector<float> v((size_t)cnt);
+      dequant_row(t.type, t.data, cnt, v.data());
+      if (!hc_bf16_exact(v)) {
+        ple_file_n_ = 2;
+        return false;
+      }
+    }
+    return true;
   }
   int hc_lr_pad() const { return padded_k(hp.hc_lr); }
   // Flash Next mixer up projection [HCE][hc_lr], its K padded with zeros to a multiple of 256
@@ -980,16 +1039,16 @@
     // The output head first: the GPU reads a large buffer allocated late in the load (after gigabytes of other
     // weights) at about half the speed (Gemma 4 12B's 826 MB head: 14 ms per token first, 21-28 ms last).
     // (a layer split's stage, opt.pp_begin / pp_end: its layers only, in layers_ from 0 with each layer's own il; the
-    //  head and the MTP block on the last stage only; Qwen's dense and standard MoE models (2026-11-22: each stage its
-    //  own expert cache for its layers, open_experts), not Gemma, DeepSeek, Flash Next or Inkling 2 yet. Inkling was
+    //  head and the MTP block on the last stage only; Qwen's dense, standard MoE and Flash Next / Qwen4 models (each
+    //  stage its own expert cache for its layers, open_experts), not Gemma, DeepSeek or Inkling 2 yet. Inkling was
     //  let through before 2026-11-27 (its experts are standard MoE, moe_std): load_weights_inkling loads every layer
     //  whatever the stage's range and ink_forward runs the whole looped graph, so each stage ran the full model on the
     //  previous stage's output; refused now, as the tensor split refuses it in engine_inkling.h)
     const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     if ((lb > 0 || le < hp.n_layer) &&
-        (hp.gemma || hp.ds41 || hp.hc || hp.inkling || (hp.moe && !hp.moe_std) || hp.ple_layer >= 0 || lb >= le))
-      throw std::runtime_error("--split layer: Qwen's dense and standard MoE models only for now (not Gemma, DeepSeek, "
-                               "Flash Next or Inkling 2) and a non-empty range of layers");
+        (hp.gemma || hp.ds41 || hp.inkling || (hp.moe && !hp.moe_std) || lb >= le))
+      throw std::runtime_error("--split layer: Qwen's dense, standard MoE and Flash Next / Qwen4 models only for now "
+                               "(not Gemma, DeepSeek or Inkling 2) and a non-empty range of layers");
     // (Gemma 4 drafts with its own drafter (--mtp-model), never DFlash2: --dflash returned unread before 2026-11-27,
     //  since load_weights_gemma4 returns before load_dflash. Refused, as DeepSeek-V4.1 and Inkling 2 refuse it. The
     //  server's automatic search skips Gemma, so only a drafter given by hand reaches here)
@@ -997,6 +1056,7 @@
       throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
                                "--mtp-model, or the drafter next to the model)");
     if (pp_last()) load_head();
+    if (hp.hc && has_ple()) load_ple_table();
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
@@ -1014,8 +1074,9 @@
         }
         if (il == hp.ple_layer) {
           // (precise mode: the file's BF16 rows, exact, for hc_gemm_f32 on f32 inputs; else Q8_0 for the int8 GEMMs)
-          L.ple_key = fn_precise() ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
-          L.ple_value = fn_precise() ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
+          const bool exact = fn_precise() && ple_exact_ok(p + "ple_key.weight", p + "ple_value.weight");  // (140T)
+          L.ple_key = exact ? load_exact(p + "ple_key.weight") : load_w(p + "ple_key.weight");
+          L.ple_value = exact ? load_exact(p + "ple_value.weight") : load_w(p + "ple_value.weight");
           L.ple_nk = load_f32(p + "ple_norm_key.weight");
           L.ple_nq = load_f32(p + "ple_norm_query.weight");
           L.ple_nc = load_f32(p + "ple_norm_conv.weight");
@@ -1037,7 +1098,7 @@
         L.ssm_norm = load_f32(p + "ssm_norm.weight");
         L.conv_state = buf(conv_bytes());
         L.S = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
-        if (opt.mtp && !hp.gemma) {
+        if ((opt.mtp || copy_on()) && !hp.gemma) {
           const size_t g0 = gpu_bytes, rows = 1 + kMaxDrafts;
           L.S_next = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
           L.conv_pre = buf(conv_bytes());
@@ -1071,7 +1132,10 @@
     const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
     const size_t g_mtp = gpu_bytes;
     struct MtpBytes { Engine& e; size_t g0; ~MtpBytes() { e.mem_mtp_ += e.gpu_bytes - g0; } } mtp_bytes{*this, g_mtp};
-    if (opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight")) {
+    bool mtp_here = opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight");
+    if (mtp_here && opt.tp_size > 1) mtp_here = mtp_split_place(mp);  // (a split: GPU 0 only, if it fits)
+    if (mtp_here) {
+      MtpDims mtp_dims(*this);
       has_mtp = mtp_block_ = true;
       mtp_.il = hp.n_layer;
       if (hp.hc) {  // (Flash Next, QUEUE F34: a layer as its others, with the mixers; no PLE)
@@ -1089,7 +1153,7 @@
       if (hp.moe) {
         const uint64_t sb0 = stream_bytes_;
         load_moe(mtp_, mp);
-        if (mtp_ext_ && stream_) {  // (not in the model's expert file: all of them on the GPU)
+        if ((mtp_ext_ || mtp_pin_) && stream_) {  // (not in the model's expert file: all of them on the GPU)
           stream_bytes_ = sb0;
           if (!opt.dry) pin_mtp_experts(mtp_);
           else gpu_bytes += pin_bytes(mtp_.il);
@@ -1111,6 +1175,7 @@
       }
       clFinish(cl_.queue);
     }
+    bind_qsa_tails();
     // DFlash2 (with or without the MTP block: with both, mtp_draft picks one per step; Flash Next: the features are the
     // means of the residual streams, the PLE / QSA state rolled back in verify_done)
     if (!opt.dflash.empty()) load_dflash(opt.dflash);
@@ -1121,7 +1186,9 @@
               "decoding)\n");
     // (--mtp on a file without the MTP block and no drafter: said, not plain decoding in silence. Unsloth's
     //  Qwen3.6-35B-A3B-UD-Q4_K_M.gguf has none: a B390 owner saw --mtp run at plain speed with no MTP line, issue #75)
-    if (opt.mtp && opt.mtp_block && pp_last() && !has_mtp && !opt.dry && !opt.copy_draft) {
+    // (a split: the block is on GPU 0 only, so the other shards say nothing; the file decides: it says it when it has no block)
+    if (opt.mtp && opt.mtp_block && pp_last() && !has_mtp && !opt.dry && !opt.copy_draft &&
+        !(opt.tp_size > 1 && f_.find(mp + "nextn.eh_proj.weight"))) {
       static std::once_flag said;
       std::call_once(said, [] {
         LOG_WRN("--mtp: this model file has no MTP block (no blk.N.nextn tensors) and no drafter: plain decoding. A "

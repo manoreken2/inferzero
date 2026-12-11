@@ -1,7 +1,7 @@
 # inferzero setup: everything needed on this laptop, in one command. Safe to run again: done steps are skipped.
 #
 #   setup                        check the requirements, build, choose models to download, connect Pi
-#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq flash flash-ar4 9b 4b g12 g31 e4b whisper asr, all, none)
+#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq flash 9b 4b g12 g31 e4b whisper asr, all, none)
 #   setup -Tests                 also build the test tools and run the regression tests (needs the 4B model)
 #   setup -NoPi                  leave Pi alone
 #   setup -Yes                   do not ask (the downloads of the models given with -Models)
@@ -27,7 +27,7 @@ setup: everything inferzero needs on this laptop, in one command. Safe to run ag
 
 USAGE
   setup                          check, build, ask which models to download, connect Pi
-  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq flash flash-ar4 9b 4b g12 g31 e4b, whisper asr
+  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq flash 9b 4b g12 g31 e4b, whisper asr
                                  (speech to text), or all / none
   setup -Tests                   also build the test tools and run the regression tests (needs the 4B model)
   setup -NoPi                    leave Pi alone
@@ -58,9 +58,6 @@ MODELS
   27b  Qwen3.8 27B (ISTA-DASLab GSQ-RCO IQ3_S, MTP)        12.1 GB
   35b  Qwen3.6 35B-A3B (Unsloth UD-IQ4_XS, MTP) + image projector  19.1 GB
   35b-gsq  Qwen3.6 35B-A3B 2-bit GSQ (converted here, no MTP)  12.6 GB download, 11.7 GB converted
-  flash-ar4  Qwen3.8 Flash Next with Intel's AutoRound INT4 experts (safetensors imported here;
-           precise mode by itself)  189 GB download, ~290 GB of disk at the most, ~207 GB kept (the
-           UD-Q4_K_XL stays as a model of its own; the AutoRound shards are deleted when you agree)
   9b   Qwen3.5 9B (Unsloth UD-Q4_K_XL, MTP)                6.1 GB
   4b   Qwen3.5 4B (Unsloth UD-Q4_K_XL, MTP)                3.0 GB
   g12  Gemma 4 12B (Google QAT Q4_0) + image projector + drafter  7.4 GB
@@ -79,6 +76,13 @@ function Head($n, $t) { Write-Host ""; Write-Host "[$n/6] $t" -ForegroundColor C
 function Ok($m) { Write-Host "  ok    $m" }
 function Note($m) { Write-Host "  note  $m" -ForegroundColor Yellow }
 function Bad($m, $fix) { Write-Host "  FAIL  $m" -ForegroundColor Red; if ($fix) { Write-Host "        $fix" }; exit 1 }
+# (flash-ar4, Flash Next with Intel's AutoRound INT4 experts: AutoRound support removed 2026-12-10, less code to keep)
+function Test-Removed([string]$k) {
+  if ($k -eq "flash-ar4") {
+    Bad "flash-ar4 is no longer offered: AutoRound support was removed (2026-12-10)" ("use flash (Flash Next as a GGUF); an imported package in " +
+      "$env:USERPROFILE\.inferzero\zero\models\Qwen3.8-Flash-Next-AutoRound-INT4 can be deleted")
+  }
+}
 function Ask($q, [bool]$def = $true) {
   if ($Yes) { return $true }
   $a = Read-Host "  $q $(if ($def) { '[Y/n]' } else { '[y/N]' })"
@@ -113,8 +117,8 @@ elseif ($null -eq $vcvars) {
 elseif ($vcvars) { Ok "C++ compiler: $(Split-Path (Split-Path (Split-Path (Split-Path $vcvars))))" }
 else { Ok "C++ compiler: cl from this Developer prompt ($env:VCToolsInstallDir)" }
 
-# (no Python: the downloads are scripts\hf-get.ps1's, the 35b-gsq conversion bin\convert_gsq.exe's and the flash-ar4
-#  import bin\import_autoround_experts.exe's, since 2026-11-15)
+# (no Python: the downloads are scripts\hf-get.ps1's and the 35b-gsq conversion bin\convert_gsq.exe's, since
+#  2026-11-15)
 
 $piBin = Join-Path $env:USERPROFILE ".pi\agent\bin"
 $hasPi = Test-Path $piBin
@@ -193,8 +197,6 @@ $gsq35 = Join-Path $modelDir "Qwen3.6-35B-A3B-GSQ2-arc.gguf"
 # (35b-gsq: the 2-bit GSQ file, converted by bin\convert_gsq.exe: smaller, no MTP; setup's own step)
 $catalog = @($ArcModels) + @([pscustomobject]@{ key = "35b-gsq"; name = "Qwen3.6 35B-A3B 2-bit GSQ (converted)"
     repo = "ISTA-DASLab/Qwen3.6-35B-A3B-2Bit-GSQ"; gb = 12.6; files = @() })
-# (flash-ar4: in the shared list, scripts\model-catalog.ps1, imported by scripts\autoround.ps1, which the list
-#  dot-sources; not scripts\get-autoround.ps1, whose param block set this script's -Yes to false)
 $ErrorActionPreference = "Continue"
 $listed = @(& (Join-Path $bin "serverz.exe") --list-models 2>$null | ConvertFrom-Json | ForEach-Object { $_ })
 $ErrorActionPreference = "Stop"
@@ -203,7 +205,6 @@ $ErrorActionPreference = "Stop"
 function Present($m) {
   # (a file from before 2026-11-10, keyed arcinferzero.*, is listed as unsupported: converted again)
   if ($m.key -eq "35b-gsq") { return (Test-Path $gsq35) -and -not ($listed | Where-Object { $_.path -and $_.path -ieq $gsq35 -and -not $_.supported }) }
-  if ($m.key -eq "flash-ar4") { return Test-AutoRound }
   if (Test-ArcModel $m $hub) { return $true }
   $main = Split-Path $m.files[0] -Leaf
   $pkg = $main -replace "-00001-of-\d{5}\.gguf$", ".gguf"  # (a split model kept as a package: one GGUF, Flash Next)
@@ -216,15 +217,15 @@ foreach ($m in $catalog) {
 $want = @()
 if ($Models) {
   # (all: every model but Flash Next, 141 GB of disk: by name only)
-  if ($Models -contains "all") { $want = @($catalog | Where-Object { $_.key -notin "flash", "flash-ar4" } | ForEach-Object { $_.key }) }
+  if ($Models -contains "all") { $want = @($catalog | Where-Object { $_.key -ne "flash" } | ForEach-Object { $_.key }) }
   elseif ($Models -notcontains "none") {
-    foreach ($k in $Models) { if (-not ($catalog | Where-Object { $_.key -eq $k })) { Bad "unknown model '$k'" "use 27b 35b 35b-gsq flash flash-ar4 9b 4b g12 g31 e4b whisper asr, all or none" } }
+    foreach ($k in $Models) { Test-Removed $k; if (-not ($catalog | Where-Object { $_.key -eq $k })) { Bad "unknown model '$k'" "use 27b 35b 35b-gsq flash 9b 4b g12 g31 e4b whisper asr, all or none" } }
     $want = $Models
   }
 } elseif (-not $Yes) {
   $a = Read-Host "  Models to download (e.g. '27b 4b whisper asr'; Enter = none)"
   $want = @(($a -split "[,;\s]+") | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
-  foreach ($k in $want) { if (-not ($catalog | Where-Object { $_.key -eq $k })) { Bad "unknown model '$k'" "use 27b 35b 35b-gsq flash flash-ar4 9b 4b g12 g31 e4b whisper asr" } }
+  foreach ($k in $want) { Test-Removed $k; if (-not ($catalog | Where-Object { $_.key -eq $k })) { Bad "unknown model '$k'" "use 27b 35b 35b-gsq flash 9b 4b g12 g31 e4b whisper asr" } }
 }
 $todo = @($catalog | Where-Object { $want -contains $_.key -and -not $_.have })
 if ($todo | Where-Object { $_.key -eq "35b-gsq" }) {  # its tokenizer comes from the 4B GGUF
@@ -251,9 +252,7 @@ if ($todo) {
   if (-not $Yes -and -not $Models) { if (-not (Ask ("Download {0} ({1:N1} GB)?" -f (($todo | ForEach-Object { $_.key }) -join ", "), $gb))) { $todo = @() } }
   foreach ($m in $todo) {
     Write-Host "  downloading $($m.key): $($m.repo)"
-    if ($m.key -eq "flash-ar4") {
-      try { $null = Install-AutoRound -Yes:$Yes } catch { Bad "the AutoRound import failed" "$_" }
-    } elseif ($m.key -eq "35b-gsq") {
+    if ($m.key -eq "35b-gsq") {
       # (the whole checkpoint, every file of the repository, by scripts\hf-get.ps1: what huggingface_hub's
       #  snapshot_download took before 2026-11-15)
       try {
@@ -318,7 +317,7 @@ else {
     [string[]]$tools = @("tools\tok_test.cpp", "tools\chat_render.cpp", "tools\ref_forward.cpp", "tools\tool_stream_test.cpp",
                          "tests\test_http.cpp", "tests\test_api_compat.cpp", "tests\test_xcache_pools.cpp", "tests\test_xram_plan.cpp", "tests\test_hang_probe.cpp", "tests\test_sampler.cpp",
                          "tests\test_hc.cpp", "tests\test_quant_rows.cpp", "tests\test_web_tools.cpp",
-                         "tests\test_gguf_pack.cpp", "tests\test_json.cpp", "tests\test_fa.cpp",
+                         "tests\test_gguf_pack.cpp", "tests\test_json.cpp", "tests\test_fa.cpp", "tests\test_cpu_kquants.cpp",
                          "tests\test_route.cpp", "tests\test_chat_store.cpp", "tests\test_doc_read.cpp",
                          "tests\test_office.cpp", "tests\test_pdf_scan.cpp", "tests\test_audio.cpp")
     Write-Host "  building the test tools..."

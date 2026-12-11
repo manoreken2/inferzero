@@ -45,9 +45,9 @@ struct ServeOpts {
   // --gpus N: the model split over N GPUs (zero/mgpu): the server drives shard 0, its calls mirrored on the others.
   // The tensor split takes Qwen3.5 / 3.6 / 3.8, Flash Next and DeepSeek-V4.1, the layer split Qwen's dense and
   // standard MoE models. Images: DeepSeek-V4.1 with the tensor split since 2026-12-11 (#103: the encoder runs on
-  // shard 0's GPU and its rows reach every shard, mirrored with the forward). The other encoders, MTP / DFlash2,
-  // saved prompts and sessions: still text only on either split (the GPU and host snapshots do run; the kernels'
-  // warm-up runs on every GPU since 2026-11-27, #102)
+  // shard 0's GPU and its rows reach every shard, mirrored with the forward). MTP and copy drafting run across a
+  // tensor split; DFlash2, the other encoders, saved prompts and sessions: off on a split (the GPU and host
+  // snapshots do run; the kernels' warm-up runs on every GPU since 2026-11-27, #102)
   int gpus = 1;
   // --split layer (zero/mgpu/engine_pp.h): the GPUs as stages over ranges of the layers instead (--split tensor, the
   // default: each layer's matrices split); --tensor-split a,b,...: GPU g's share of the layers (GPU 0: the last ones)
@@ -144,17 +144,18 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  are not fed to a split yet - Qwen's inline media runs nested inside mirrored forwards - and the layer split
   //  has no embedding input to its first stage at all)
   const bool img_split = so.gpus > 1 && !so.split_layer && arch == "deepseek41" && so.mmproj != "-";
-  if (so.gpus > 1) {  // (what a split model does not do yet: see ServeOpts::gpus)
+  if (so.gpus > 1) {  // (tensor split: MTP and copy drafting run across shards; DFlash2 remains off)
     // (said, not dropped silently: --mmproj was accepted with --gpus 2 and /props said vision: false with no line
     //  why; catduckgnaf, issue #59)
     if (!so.mmproj.empty() && so.mmproj != "-" && !img_split)
       LOG_WRN("--gpus %d: images are not read with this split yet; %s is not loaded (DeepSeek-V4.1 on the tensor "
               "split is the one that does, #103)\n", so.gpus, so.mmproj.c_str());
-    if (so.eo.mtp || !so.eo.dflash.empty())
-      LOG_INF("--gpus %d: drafting (MTP / DFlash2) is off for a split model for now\n", so.gpus);
+    if (!so.eo.dflash.empty())
+      LOG_INF("--gpus %d: DFlash2 drafting is off for a split model for now\n", so.gpus);
+    if (so.eo.copy_draft || (getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0))
+      LOG_INF("--gpus %d: copy drafting on; verification and rollback run on every shard\n", so.gpus);
     if (!so.split_layer && !so.shares.empty())
       LOG_WRN("--tensor-split is for --split layer (each GPU's share of the layers); the tensor split ignores it\n");
-    so.eo.mtp = false;
     so.eo.dflash.clear();
     so.dflash_auto = false;
     if (!img_split) so.mmproj = "-";
@@ -163,6 +164,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   }
   EngineOptions eo = so.eo;
   eo.state_snaps = 3;  // (kSnaps, server.cpp: the memory a model that nearly fills a discrete card keeps for them)
+  eo.ckpt_gb = prompt_ckpt_gb();  // (the prompt checkpoints' host RAM, planned at load: server_chat.h)
   // (--mtp-model: the head or drafter of one model; the engine decides whether it fits (its own test, Qwen heads and
   //  Gemma drafters alike) and, for another model after a switch, says so and loads that one as without it)
   eo.mtp_model_soft = true;
@@ -434,6 +436,10 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
                       : "no context fits this stage: --tensor-split for fewer of its layers, or --ctx auto");
     }
   }
+  // (a tensor split with --ctx given: each GPU's part, TpEngine::fit_warnings. It said nothing before: four B60s on a
+  //  1 TB box ran every --ctx given, the parts past a card paged to RAM, #131, 2026-12-10)
+  if (!so.ctx_auto && L->tp)
+    for (const std::string& w : L->tp->fit_warnings()) LOG_WRN("%s\n", w.c_str());
   try {  // (the log's model and memory lines, docs/logging.md; /metrics' model_info: never a reason the load fails)
     const auto& h = eng.hp;
     // (general.file_type as llama.cpp names it: the main quant; a mixed file such as UD-Q4_K_XL says its base)
@@ -510,7 +516,9 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       }
     }
     const auto tw = std::chrono::steady_clock::now();
-    loadp::busy("warming up the kernels (first start after an update: up to a minute)");
+    // (the kernels compiled counted as they come: 125 took 4.5 minutes on a 125H, Qwen4 with its MTP head, under a line
+    //  that said "up to a minute" and did not move; 2026-12-11)
+    loadp::KernelPhase kernels;
     // (a tokenizer that gives no token for "Hi": no warm-up, the kernels compile on the first request. #102, a tiny
     //  test model whose vocabulary encoded it to nothing, and [0] read past the end)
     const std::vector<int> hi = L->tok->encode("Hi", false);
@@ -656,7 +664,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (!eo.mtp) layout += "-std";
   if (eo.mtp && !eo.dflash.empty() && !eo.mtp_block) layout += "-nomtp";
   if (L->eng->hp.gemma) layout += "-q2";  // (Gemma 4: two-pass states; the one-pass ones of before 2026-10-22 stay unused)
-  // (the engine's own attention mode, not eo's: precise Flash Next and every AR4 model turn int8 attention off in the
+  // (the engine's own attention mode, not eo's: precise Flash Next turns int8 attention off in the
   //  engine, whose states then cannot be saved; with eo's the caches opened, saved nothing, and deleted the files the
   //  same model had saved in its fast mode as unreadable. Audit 2026-11-14)
   const bool saveable = eo.attn_int8 && L->eng->opt.attn_int8;

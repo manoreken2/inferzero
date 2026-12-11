@@ -3,6 +3,7 @@
 // output) choosing exactly as the implementation before it (kept below as OldSampler, the reference).
 // Build: .\build.ps1 tests\test_sampler.cpp, run: .\bin\test_sampler.exe
 #include "../tools/sampler.h"
+#include <chrono>
 #include <cstdio>
 #include <set>
 
@@ -367,17 +368,57 @@ int main() {
              pen ? "with penalties / bias" : "default parameters", n, wide, tails, bad, badcalls);
     expect(bad == 0 && badcalls == 0, what);
   }
+  // ---- sample_first (#145, 2026-12-10, llama.cpp's order): greedy, sample_allowed()'s token; drawn, an allowed token
+  //      always, -1 exactly where sample_allowed() finds none; everything allowed, sample()'s token for the same seed
+  //      with one predicate call (sampled; greedy is sample_allowed() itself). Its own generator: the tests after it
+  //      see the inputs they saw before
+  for (int pen = 0; pen < 2; ++pen) {
+    std::mt19937_64 g1(20261210 + pen);
+    int n = 0, greedy_bad = 0, not_allowed = 0, none_bad = 0, all_bad = 0, calls_bad = 0;
+    for (int c = 0; c < 800; ++c) {
+      const int V = c % 7 == 0 ? 1 + (int)(g1() % 600) : 64 + (int)(g1() % 20000);
+      const auto l = rand_logits(g1, V, c % 3);
+      SamplingParams p = rand_params(g1, V, pen == 1);
+      const int dens[] = {1000, 500, 50, 5, 1, 0};
+      const int den = dens[g1() % 6];
+      const uint64_t salt = g1();
+      auto allowed = [&](int t) { return (std::mt19937_64(salt ^ (uint64_t)t)() % 1000) < (uint64_t)den; };
+      std::vector<int> rec = rand_recent(g1, V);
+      Sampler a(p), b(p), s(p), f(p);
+      for (int d = 0; d < 3; ++d, ++n) {
+        const int x = a.sample_first(l, rec, allowed), y = b.sample_allowed(l, rec, allowed);
+        if (p.temperature <= 0.0f) greedy_bad += x != y;
+        not_allowed += x >= 0 && !allowed(x);
+        none_bad += (x < 0) != (y < 0);
+        int calls = 0;
+        const int u = s.sample(l, rec), v = f.sample_first(l, rec, [&](int) { ++calls; return true; });
+        bool ban = false;
+        for (const auto& [bt, bv] : p.logit_bias) ban = ban || (bt == u && bv <= -100.0f);
+        if (!ban && p.temperature > 0.0f) all_bad += u != v, calls_bad += calls != 1;
+        if (x >= 0) rec.push_back(x);
+      }
+    }
+    char what[260];
+    snprintf(what, sizeof what, "sample_first(): %s: greedy as sample_allowed, allowed tokens only, sample()'s draw when "
+             "all are allowed (%d draws; %d / %d / %d / %d / %d wrong)", pen ? "with penalties / bias" : "default parameters",
+             n, greedy_bad, not_allowed, none_bad, all_bad, calls_bad);
+    expect(greedy_bad == 0 && not_allowed == 0 && none_bad == 0 && all_bad == 0 && calls_bad == 0, what);
+  }
   // ---- sample_sparse() (docs/design-step-waits.md step 5): from a row compacted as the GPU does (every token with
   //      raw >= max - delta, the touched tokens' raw logits), the same tokens and random draws as sample() on the
   //      full row, or false and nothing drawn (the caller then samples the full row). Ties (mode 1), a caller's
   //      override (set), NaN rows, and deltas below / at / above 40 T.
   for (int pen = 0; pen < 2; ++pen) {
-    int n = 0, exact = 0, bad = 0;
+    int n = 0, exact = 0, bad = 0, bad_first = 0, lazy = 0, cpu_exact = 0, bad_cpu = 0, bad_ref = 0, n_plain = 0, plain_exact = 0;
     for (int c = 0; c < 600; ++c) {
       const int V = 300 + (int)(g() % 5000);
       SamplingParams p = rand_params(g, V, pen != 0);
       if (pen && g() % 4 == 0) p.logit_bias.push_back({(int)(g() % V), -100.0f});
-      Sampler full(p), sp(p);
+      Sampler full(p), sp(p), ff(p), fs(p), cs(p), fr(p);  // (ff / fs: sample_first on the full row / with the compacted one, #151;
+      // cs: compact_row on the CPU, then sample_sparse; fr: sample_first as it was, sample() on the full row first)
+      const uint64_t salt = 0x9e3779b97f4a7c15ull * (uint64_t)(c + 1) + (uint64_t)pen;  // (not from g: the tests after see their inputs)
+      const int den = (int)(salt % 3) * 450 + 100;  // (100, 550 or 1000 of 1000 tokens allowed)
+      auto allowed = [&](int t) { return (std::mt19937_64(salt ^ (uint64_t)t)() % 1000) < (uint64_t)den; };
       std::vector<int> rec = rand_recent(g, V);
       for (int step = 0; step < 4; ++step) {
         std::vector<float> l = rand_logits(g, V, (c + step) % 3);
@@ -414,13 +455,193 @@ int main() {
         if (sp.sample_sparse(s, rec, a)) ++exact;
         else a = sp.sample(l, rec);
         bad += a != b;
+        int reads = 0;
+        const int x = ff.sample_first(l, rec, allowed);
+        const int y = fs.sample_first(&s, [&]() -> const std::vector<float>& { ++reads; return l; }, rec, allowed);
+        bad_first += x != y, lazy += reads == 0;
+        {
+          Sampler::SparseRow r;
+          cs.compact_row(l, rec, r);
+          int z = -1;
+          const bool plain = (c + step) % 3 == 0 && p.temperature > 0.0f && !(c % 50 == 7 && step == 2);
+          n_plain += plain;  // (no built-in ties, no NaN, sampled: the row decides nearly all; a chance tie in the top 257 not)
+          if (cs.sample_sparse(r, rec, z)) ++cpu_exact, plain_exact += plain;
+          else z = cs.sample(l, rec);
+          bad_cpu += z != b;
+          int w = p.temperature <= 0.0f ? fr.sample_allowed(l, rec, allowed) : fr.sample(l, rec);  // (greedy: as it was)
+          bool banned = false;
+          for (const auto& [bt, bb] : p.logit_bias) banned = banned || (bt == w && bb <= -100.0f);
+          if (p.temperature > 0.0f && (w < 0 || banned || !allowed(w))) w = fr.sample_allowed(l, rec, allowed);
+          bad_ref += w != x;
+        }
         rec.push_back(b);
       }
     }
-    char what[200];
+    char what[320];
     snprintf(what, sizeof what, "sample_sparse(): %s: the same tokens and draws as sample() (%d steps, %d from the "
              "compacted row, %d differ)", pen ? "with penalties / bias" : "default parameters", n, exact, bad);
     expect(bad == 0 && exact > n / 4, what);
+    snprintf(what, sizeof what, "sample_first() with the compacted row (#151): %s: the full row's tokens (%d steps, %d "
+             "without reading the full row, %d differ)", pen ? "with penalties / bias" : "default parameters", n, lazy, bad_first);
+    expect(bad_first == 0 && lazy > 0, what);
+    snprintf(what, sizeof what, "compact_row() (#151, the full row compacted on the CPU): %s: sample()'s tokens and draws "
+             "(%d steps, %d from the CPU's row, %d of %d without ties / NaN / greedy; %d differ; sample_first against its old form: %d differ)",
+             pen ? "with penalties / bias" : "default parameters", n, cpu_exact, plain_exact, n_plain, bad_cpu, bad_ref);
+    expect(bad_cpu == 0 && bad_ref == 0 && n_plain > 0 && plain_exact >= n_plain - n_plain / 100, what);
+  }
+  // ---- compact_row()'s time on a real vocabulary (#151): the widest cut it takes (top k 0, i.e. 256, top p 1.0,
+  //      T 1.5) and the default (top k 20, T 0.7), compact_row + sample_sparse (the full row when it can't) no slower
+  //      than sample() itself; no top k: incomplete at once (sample() as before). Same tokens throughout
+  {
+    const int V = 248320, N = 60;
+    std::mt19937_64 gr(11);
+    std::normal_distribution<float> nd(0.0f, 2.5f);
+    std::vector<std::vector<float>> rows(4, std::vector<float>(V));
+    for (auto& r : rows) {
+      for (auto& x : r) x = nd(gr);
+      r[gr() % V] = 18.0f, r[gr() % V] = 16.0f;
+    }
+    struct Case { const char* name; int k; float top_p, T; };
+    const Case cases[] = {{"top k 0, top p 1.0, T 1.5", 0, 1.0f, 1.5f}, {"top k 20, top p 0.95, T 0.7", 20, 0.95f, 0.7f}};
+    for (const Case& cs : cases) {
+      SamplingParams p;
+      p.temperature = cs.T, p.top_k = cs.k, p.top_p = cs.top_p, p.has_seed = true, p.seed = 5;
+      p.presence_penalty = 1.0f;
+      std::vector<int> rec;
+      for (int i = 0; i < 200; ++i) rec.push_back((int)(gr() % V));
+      Sampler a(p), b(p);
+      Sampler::SparseRow s;
+      int bad = 0;
+      double ta = 1e30, tb = 1e30;  // (the faster of three rounds each: less noise from the machine)
+      for (int round = 0; round < 3; ++round) {
+        double ra = 0, rb = 0;
+        for (int it = 0; it < N; ++it) {
+          const auto& r = rows[it % rows.size()];
+          const auto t0 = std::chrono::steady_clock::now();
+          const int x = a.sample(r, rec);
+          const auto t1 = std::chrono::steady_clock::now();
+          b.compact_row(r, rec, s);
+          int y = -1;
+          if (!b.sample_sparse(s, rec, y)) y = b.sample(r, rec);
+          const auto t2 = std::chrono::steady_clock::now();
+          ra += std::chrono::duration<double, std::milli>(t1 - t0).count();
+          rb += std::chrono::duration<double, std::milli>(t2 - t1).count();
+          bad += x != y;
+        }
+        ta = std::min(ta, ra / N), tb = std::min(tb, rb / N);
+      }
+      char what[240];
+      snprintf(what, sizeof what, "compact_row() time, 248,320 logits, %s, presence 1.0: sample() %.2f ms, the CPU's "
+               "row %.2f ms a token (%d differ)", cs.name, ta, tb, bad);
+      expect(bad == 0 && tb <= ta, what);
+    }
+    SamplingParams p;
+    p.temperature = 1.5f, p.top_k = -1;
+    Sampler c(p);
+    Sampler::SparseRow s;
+    c.compact_row(rows[0], {}, s);
+    expect(!s.complete && s.cand.empty(), "compact_row() without a top k: incomplete, nothing read (sample() as before)");
+  }
+  // ---- no top-k over a large vocabulary (#145): draw_wide() against draw()'s sort of every pair (the reference below,
+  //      draw() as it was), the same tokens; rows with ties (mode 1) take draw() itself
+  {
+    auto ref = [](const std::vector<float>& l, const SamplingParams& p, std::mt19937_64& rng) {
+      const float best = *std::max_element(l.begin(), l.end()), thr = best - 40.0f * p.temperature;
+      std::vector<std::pair<float, int>> c;
+      for (int i = 0; i < (int)l.size(); ++i)
+        if (l[i] >= thr) c.push_back({l[i], i});
+      const int k = (int)c.size();
+      std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
+      const float mx = c[0].first;
+      double z = 0;
+      std::vector<double> pr(k);
+      for (int i = 0; i < k; ++i) z += pr[i] = std::exp((c[i].first - mx) / p.temperature);
+      int n = k;
+      double cum = 0;
+      for (int i = 0; i < k; ++i) {
+        pr[i] /= z;
+        if (p.min_p > 0 && pr[i] < p.min_p * pr[0]) { n = std::max(1, i); break; }
+        cum += pr[i];
+        if (cum >= p.top_p) { n = i + 1; break; }
+      }
+      double tot = 0;
+      for (int i = 0; i < n; ++i) tot += pr[i];
+      std::uniform_real_distribution<double> u(0.0, tot);
+      double r = u(rng);
+      for (int i = 0; i < n; ++i) {
+        r -= pr[i];
+        if (r <= 0) return c[i].second;
+      }
+      return c[n - 1].second;
+    };
+    int n = 0, bad = 0, wide = 0;
+    for (int row = 0; row < 120; ++row) {
+      const int V = 4000 + (int)(g() % 60000);
+      std::vector<float> l = rand_logits(g, V, row % 3 == 1 ? 1 : 0);
+      if (row % 3 == 2)  // (a peaked row: a few tokens far above the rest, as a model's logits)
+        for (int j = 0; j < 8; ++j) l[g() % V] += 12.0f + (float)(g() % 8);
+      SamplingParams p;
+      const float temps[] = {0.3f, 0.8f, 1.0f, 1.5f};
+      const float tps[] = {0.9f, 0.95f, 1.0f};
+      const float mps[] = {0.0f, 0.05f, 0.1f};
+      p.temperature = temps[g() % 4];
+      p.top_p = tps[g() % 3];
+      p.min_p = mps[g() % 3];
+      p.top_k = -1;
+      p.seed = g() | 1;
+      p.has_seed = true;
+      Sampler s(p);
+      std::mt19937_64 rr(p.seed);
+      for (int step = 0; step < 6; ++step) {
+        const int a = s.sample(l, {}), b = ref(l, p, rr);
+        ++n;
+        bad += a != b;
+      }
+      wide += s.wide_draws();
+    }
+    char what[200];
+    snprintf(what, sizeof what, "no top-k, large rows: draw_wide() draws the same tokens as the full sort (%d draws, %d "
+             "without the sort, %d differ)", n, wide, bad);
+    expect(bad == 0 && wide > n / 2, what);
+  }
+  // ---- sample_allowed() with no top-k (#145): allowed_wide() against the loop over the sorted vocabulary (set_wide
+  //      off), the same tokens; predicates that allow most tokens (a JSON string), a few, or only far-down ones
+  {
+    int n = 0, bad = 0, wide = 0;
+    for (int row = 0; row < 150; ++row) {
+      const int V = 600 + (int)(g() % 40000);
+      std::vector<float> l = rand_logits(g, V, row % 3 == 1 ? 1 : 0);
+      if (row % 3 == 2)
+        for (int j = 0; j < 8; ++j) l[g() % V] += 12.0f + (float)(g() % 8);
+      SamplingParams p;
+      const float temps[] = {0.3f, 0.8f, 1.0f, 1.5f};
+      const float tps[] = {0.9f, 0.95f, 1.0f};
+      const float mps[] = {0.0f, 0.05f, 0.1f};
+      p.temperature = temps[g() % 4];
+      p.top_p = tps[g() % 3];
+      p.min_p = mps[g() % 3];
+      p.top_k = -1;
+      p.seed = g() | 1;
+      p.has_seed = true;
+      if (row % 5 == 4) p.logit_bias.push_back({(int)(g() % V), -100.0f});
+      const int kind = row % 4, mod = 2 + (int)(g() % 7);
+      auto ok = [&](int t) {
+        return kind == 0 ? t % 13 != 0 : kind == 1 ? t % mod == 0 : kind == 2 ? (t * 7919) % 1000 < 3 : true;
+      };
+      Sampler s(p), o(p);
+      o.set_wide(false);
+      const auto rec = rand_recent(g, V);
+      for (int step = 0; step < 4; ++step) {
+        const int a = s.sample_allowed(l, rec, ok), b = o.sample_allowed(l, rec, ok);
+        ++n;
+        bad += a != b;
+      }
+      wide += s.wide_draws();
+    }
+    char what[200];
+    snprintf(what, sizeof what, "sample_allowed(), no top-k: allowed_wide() takes the same tokens as the sorted loop "
+             "(%d draws, %d without the sort, %d differ)", n, wide, bad);
+    expect(bad == 0 && wide > n / 3, what);
   }
   if (fails) {
     printf("%d FAILED\n", fails);

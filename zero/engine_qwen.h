@@ -100,8 +100,9 @@
           CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * 2 * nv * 4, 0, nullptr, nullptr));
         }
         if (!upd1) {
-          set_args(k_conv_upd_, 0, bq, L.conv_state, C, Tq);
-          run("conv_state_update", k_conv_upd_, 1, &g1, &l1);
+          cl_kernel ku = T > 8 ? k_conv_upd_c_ : k_conv_upd_;
+          set_args(ku, 0, bq, L.conv_state, C, Tq);
+          run("conv_state_update", ku, 1, &g1, &l1);
         }
       }
       // (mode 3 without XMX, or its check failed: gdn_recur, not gdn_chunk, which the 125H runs 10-14x slower)
@@ -161,10 +162,11 @@
       return;
     }
     if (!norm_done) {
-      set_args(k_gnorm_, 0, o_, zc, L.ssm_norm, Di, Mp, T, eps, aq_, asc_, absum_, a_out);
+      cl_kernel kn = T > 8 ? k_gnorm_c_ : k_gnorm_;
+      set_args(kn, 0, o_, zc, L.ssm_norm, Di, Mp, T, eps, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      if (wide_rows(T)) run_rows_wide("gated_norm_quant", k_gnorm_, Di, T);
-      else run("gated_norm_quant", k_gnorm_, 2, gws, lws);
+      if (wide_rows(T)) run_rows_wide("gated_norm_quant", kn, Di, T);
+      else run("gated_norm_quant", kn, 2, gws, lws);
     }
     if (hp.hc) tp_out_hc("gemm_ssm_out", L.ssm_out, Mp, a_out);  // (Flash Next: the block output, into hco_)
     else tp_out("gemm_ssm_out", L.ssm_out, Mp, a_out);
@@ -206,13 +208,20 @@
   // accepted rows' keys when drafts are rejected (Flash Next does it in hc_spec_save / hc_rollback, with its PLE
   // state). qsa_bak_ is a slot role: a slot's pass may be settled after other slots ran
   void qsa_spec_save() {
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, layers_[qsa_host()].conv_state, qsa_bak_, qsa_tail_off(0), 0,
-                                 conv_bytes() - qsa_tail_off(0), 0, nullptr, nullptr));
+    const int qh = qsa_host();
+    if (qh >= 0)
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, layers_[qh].conv_state, qsa_bak_, qsa_tail_off(0), 0,
+                                   conv_bytes() - qsa_tail_off(0), 0, nullptr, nullptr));
+    else if (qsa_tail_buf_)
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_tail_buf_, qsa_bak_, 0, 0, qsa_tail_buf_->size, 0, nullptr, nullptr));
   }
   void qsa_rollback(int rows) {
-    const int p0 = pos - 1 - (int)last_drafts_.size();
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_bak_, layers_[qsa_host()].conv_state, 0, qsa_tail_off(0),
-                                 conv_bytes() - qsa_tail_off(0), 0, nullptr, nullptr));
+    const int p0 = pos - 1 - (int)last_drafts_.size(), qh = qsa_host();
+    if (qh >= 0)
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_bak_, layers_[qh].conv_state, 0, qsa_tail_off(0),
+                                   conv_bytes() - qsa_tail_off(0), 0, nullptr, nullptr));
+    else if (qsa_tail_buf_)
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_bak_, qsa_tail_buf_, 0, 0, qsa_tail_buf_->size, 0, nullptr, nullptr));
     qsa_tails_from_pass(p0, rows);
   }
   // the QSA work of one sequence: indexer rows r0 .. r0 + T - 1 of qsa_ixo_ at positions pos0 .. (its pooled keys and
@@ -220,7 +229,9 @@
   // rs, ur: the rows' rotary positions as attn_prep takes them, cache position + rs, or with ur each row's own (t, h,
   // w) from rpos_ (an image's rows; not in batched passes). The indexer's queries and pooled keys are rotated at them,
   // as llama.cpp rotates them (2026-12-04, fix/qsa-mrope: before, at the cache position, wrong past an image)
+  bool qsa_listed_ = false;  // (the last qsa_seq wrote the seen tiles' list, qsa_tl_, for its rows)
   bool qsa_seq(Layer& L, int r0x, int T, int pos0, int rs, int ur) {
+    qsa_listed_ = false;
     if (hp.qsa_off) return false;
     const int QR = L.qr, D = hp.qsa_dim, H = hp.qsa_heads, ldx = (1 + H) * D, ntop = hp.qsa_topk / QR;
     const std::string defs = qsa_defs(L);  // (the QSA 27B: -DQSA_PRE, each raw key RMS-normed with its pre_weight as it is
@@ -240,16 +251,26 @@
       size_t g1 = (size_t)16 * (b1 - b0), l1 = 16;
       run("qsa", k, 1, &g1, &l1);
     }
-    {
+    static const bool qsa_always = getenv("ARC_QSA_ALWAYS") != nullptr;  // (read once: every QSA layer)
+    const bool dense = b1 <= ntop && !qsa_always;  // every row sees at most ntop blocks
+    // (sparse, without the 27B's QSA_PRE: the tail and the indexer queries in one launch, qsa_tq, the same values; the
+    //  plan's qsl=0 keeps the two launches. Step 2 of the decode attention, 2026-12-09)
+    const bool tq = !dense && !L.ix_kp && attn_plan().qsl;
+    if (!tq) {
       cl_kernel k = kernel("ops", defs, "qsa_tail");
       int tt = T;
       set_args(k, 0, ixo, ld, p0, tt, L.qtail, kp, eps, rs, rp, ur);
       size_t g1 = D, l1 = D;
       run("qsa", k, 1, &g1, &l1);
     }
-    static const bool qsa_always = getenv("ARC_QSA_ALWAYS") != nullptr;  // (read once: every QSA layer)
-    if (b1 <= ntop && !qsa_always) return false;  // every row sees at most ntop blocks: dense
-    {
+    if (dense) return false;
+    if (tq) {
+      cl_kernel k = kernel("ops", defs, "qsa_tq");
+      int tt = T;
+      set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect, tt, L.qtail);
+      size_t gws[2] = {(size_t)16 * (H + 1), (size_t)T}, lws[2] = {16, 1};
+      run("qsa", k, 2, gws, lws);
+    } else {
       cl_kernel k = kernel("ops", defs, "qsa_q");
       set_args(k, 0, ixo, ld, p0, L.ix_qn, eps, ts, nr, qsa_qx_, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)16 * H, (size_t)T}, lws[2] = {16, 1};
@@ -278,8 +299,14 @@
         run("qsa_score", k, 2, gws, lws);
       }
       {
-        cl_kernel k = kernel("ops", defs, "qsa_select");
+        // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
+        qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
+        cl_kernel k = kernel("ops", defs + (qsa_listed_ ? " -DQSA_LIST" : ""), "qsa_select");
         set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
+        if (qsa_listed_) {
+          int tls = qsa_tls(ctx);
+          set_args(k, 7, qsa_tl_, tls);
+        }
         size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
         run("qsa_select", k, 2, gws, lws);
       }
@@ -300,7 +327,7 @@
   // attention with the QSA masks: attn_q8 for prompt chunks, attn_decode row by row (key splits as attn_decode_rows)
   void qsa_attention(Layer& L, int T, int pos0) {
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
-    const std::string q = " -DQSA -DQR=" + std::to_string(QR);
+    const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
     int qmw = qsa_mask_words(ctx);
     if (T > 8) {
       cl_kernel k = attn_q8_kernel([&](int tpw) {
@@ -311,23 +338,45 @@
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
       const int tpw = attn_tpw(), lsz = attn_lsz();  // (the attention plan's: zero/gemm/attn_plan.h)
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+      // (--prof: the masks keep each row's top qsa_topk keys)
+      launch_bytes(attn_bytes(nkv, hd, pos0 + T, T, nh, 0), attn_ops(nh, hd, pos0, T, hp.qsa_topk));
       run("attention", k, 2, gws, lws);
       return;
     }
-    const int hs = attn_hs_for(hpg), nsp = hpg / hs;
+    // (2026-12-10: with ARC_KV_V4R one q head a sub-group. Its QSA form at 2 (-DQSA -DV4R -DQLIST, the 35B's 8 q heads
+    //  a kv head) spilled 384 bytes a thread with the laptop's driver (32.0.101.9175, runz --spill-scan), at 1 none.
+    //  The key splits stay those of the usual heads a sub-group (nsp_s), so every partial sum and its combination are
+    //  the same: bit for bit. Qwen4 35B fast mode, 8K prompt, tg64 18.03 -> 18.24 tok/s)
+    const int hs = kv_v4r() ? 1 : attn_hs_for(hpg), nsp = hpg / hs, nsp_s = hpg / attn_hs_for(hpg);
+    // (the plan's qsl: the split over the row's seen tiles, qsa_tl_, toward dec_sg sub-groups, at most apart_'s 512
+    //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups)
+    const bool qlist = qsa_listed_;
     cl_kernel kd = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-                                     " -DHS=" + std::to_string(hs) + " -DTPW=1" + sb_opt(hd) + q, "attn_decode");
+                                     " -DHS=" + std::to_string(hs) + " -DTPW=1" + sb_opt(hd) + q + (qlist ? " -DQLIST" : ""),
+                          "attn_decode");
     int nn = nh, hdd = hd, cp = ctx, w = 0;
+    if (qlist && attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
     for (int t = 0; t < T; ++t) {
       const int p = pos0 + t;
       int S = 256;
-      while (S > 32 && (p / S + 1) * nkv * nsp < 512) S /= 2;
+      while (S > 32 && (p / S + 1) * nkv * nsp_s < 512) S /= 2;
       int kstart = 0, ns = p / S + 1, pp = p, row = t, prow = 0;
+      if (qlist) {
+        const int tiles = std::min(p / 16 + 1, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;  // (as attn_fa's)
+        ns = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(512, tiles / 2)));  // (2 tiles a split at least)
+      }
       set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S, qsa_mask_, qmw);
+      if (qlist) {
+        int tls = qsa_tls(ctx);
+        set_args(kd, 16, qsa_tl_, tls, ns);
+      }
       size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
+      launch_bytes(attn_bytes(nkv, hd, p + 1, 1, nh, ns), attn_ops(nh, hd, p, 1, hp.qsa_topk));
+      v4w_arg(kd, L);
       run("attention", kd, 2, gws, lws);
       set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
       size_t g1 = (size_t)nn * hd, l1 = 64;
+      launch_bytes(attn_comb_bytes(hd, nn, ns));
       run("attn_combine", k_attn_comb_, 1, &g1, &l1);
     }
   }
@@ -379,6 +428,7 @@
         set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM, from(o_, (size_t)r0 * nh * hd * 4),
                  w, nlo, nhi, ns, fa_part_);
         size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
+        launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
         run("attention", k, 3, gws, lws);
         cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
         set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
@@ -395,6 +445,7 @@
       set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM, from(o_, (size_t)r0 * nh * hd * 4),
                w, nlo, nhi);
       size_t gws[3] = {(size_t)16 * fs, (size_t)nkv, (size_t)(n + gr - 1) / gr}, lws[3] = {(size_t)16 * fs, 1, 1};
+      launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
       run("attention", k, 3, gws, lws);
     };
     if (!batch_.empty()) {  // a batched pass: each sequence's rows with its slot's caches and position (T <= 8)
@@ -486,7 +537,7 @@
           int cx = c.cap, nn = nh, nkv = 1, p0 = c.p0, mm = c.M, w = qmw, r = qr;
           if (x == 0) {
             const int gq = fa_gq();
-            cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq) + " -DFA_QSA" + attn_fa_defs(), "attn_fa");
+            cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq) + " -DFA_QSA" + fa_vb_def() + fa_u1_def() + attn_fa_defs(), "attn_fa");
             set_args(k, 0, bq, bk, bv, cx, nn, nkv, p0, mm, bo, bm, w, r);
             size_t gws[3] = {16, (size_t)(nh / gq), (size_t)((c.M + 15) / 16 * 16)}, lws[3] = {16, 1, 16};
             run("qsa_fx16_check", k, 3, gws, lws);
@@ -523,7 +574,38 @@
     for (cl_mem& m : bufs) free_buf(m);
     return worst;
   }
-  void qsa_float_attention(Layer& L, int T, int pos0, bool sparse) {
+  // (the plan's qsl=2, a test: each listed row's tiles against the tiles the mask lets attn_fa see, read back on the
+  //  host: a key k <= pos is seen if it lies in the incomplete tail (k >= nv x qr) or its block's mask bit is set. A
+  //  difference is said with its layer, row and position; a summary line every 1,000 rows)
+  void qsa_list_check(const Layer& L, int T, int pos0) {
+    const int qmw = qsa_mask_words(ctx), tls = qsa_tls(ctx), qr = std::max(1, L.qr);
+    std::vector<uint32_t> mk((size_t)T * qmw);
+    std::vector<int32_t> tl((size_t)T * tls);
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, qsa_mask_, CL_TRUE, 0, mk.size() * 4, mk.data(), 0, nullptr, nullptr));
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, qsa_tl_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
+    static long rows = 0, bad = 0;
+    for (int m = 0; m < T; ++m) {
+      const int pos = pos0 + m, nv = (pos + 1) / qr;
+      std::vector<int> want;
+      for (int t = 0; t <= pos / 16; ++t) {
+        bool seen = false;
+        for (int k = t * 16; k < t * 16 + 16 && k <= pos && !seen; ++k)
+          seen = k >= nv * qr || ((mk[(size_t)m * qmw + (k / qr) / 32] >> ((k / qr) & 31)) & 1u);
+        if (seen) want.push_back(t);
+      }
+      const int32_t* got = tl.data() + (size_t)m * tls;
+      bool same = got[0] == (int)want.size();
+      for (size_t i = 0; same && i < want.size(); ++i) same = got[1 + i] == want[i];
+      ++rows;
+      if (!same && ++bad <= 20)
+        zlog::eprintf("inferzero: qsl check: layer %d row %d position %d: the list has %d tiles, the mask %zu%s\n", L.il,
+                      m, pos, got[0], want.size(), got[0] == (int)want.size() ? " (other tiles)" : "");
+    }
+    if (rows % 1000 < (long)T) zlog::eprintf("inferzero: qsl check: %ld rows, %ld differ\n", rows, bad);
+  }
+  // (a_out >= 0, the plan's fgate (feat/attn-dec3 1c), up to 8 rows: attn_fa also gates and quantizes its output as
+  //  attn_gate_quant would, rows Mp, act32 a_out; true when it did, so layer_attn skips attn_gate_quant)
+  bool qsa_float_attention(Layer& L, int T, int pos0, bool sparse, int Mp = 0, int a_out = -1) {
     if (T > 8) {
       int nt = 0, nhw = 0;
       if (cl_kernel k = qsa_fx16_kernel(nt, nhw)) {
@@ -532,26 +614,67 @@
         set_args(k, 0, qrope_, L.kc, L.vc, cap, nh, pp, tt, o_, qsa_mask_, qmw, qr);
         const int hpg = hp.n_head / hp.n_head_kv, tq = 8 * nt, lsz = 16 * nt * nhw;
         size_t gws[2] = {(size_t)(T + tq - 1) / tq * lsz, (size_t)hp.n_head_kv * (hpg / nhw)}, lws[2] = {(size_t)lsz, 1};
+        // (--prof: f16 products on XMX; the sparse masks keep each row's top qsa_topk keys)
+        launch_flops(attn_f_bytes(hp.n_head_kv, hp.head_dim, pos0 + T, T, nh), attn_ops(nh, hp.head_dim, pos0, T, sparse ? hp.qsa_topk : 0), true);
         run("attention", k, 2, gws, lws);
-        return;
+        return false;
       }
     }
     const bool split = T <= 8 && pos0 + T > 128;
-    const int ns = split ? std::min(64, ((pos0 + T + 15) / 16 + 7) / 8) : 1;
-    const std::string defs = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + " -DFA_QSA" + (split ? " -DFA_QSA_SPLIT" : "") + attn_fa_defs();
-    cl_kernel k = kernel("ops", defs, "attn_fa");
+    // (the plan's qsl: the split over the row's seen tiles where qsa_select listed them (sparse rows), toward dec_sg
+    //  sub-groups, at most fa_part_'s 512 splits a row over the 8 rows' room (8 x 64); else the earlier split, equal
+    //  shares of every tile, 8 tiles a split up to 64)
+    //  Step 2 (2026-12-09): the dense rows too (QSA dense below 2,048 keys, or off): every tile, toward the same
+    //  target; and at least 2 tiles a split, as the combine's cost grows with the splits (precise 4K: 22 -> 37 ms / 64
+    //  tokens on the 125H at one tile a split)
+    const bool qlist = split && sparse && qsa_listed_;
+    const int gq = fa_gq(), hgs = hp.n_head / gq;
+    int ns = split ? std::min(64, ((pos0 + T + 15) / 16 + 7) / 8) : 1;
+    if (split && attn_plan().qsl) {
+      const int all = (pos0 + T + 15) / 16;
+      const int tiles = qlist ? std::min(all, hp.qsa_topk / std::max(1, L.qr) + 2) : all;  // (seen tiles at most: a selected block each, the tail)
+      ns = std::clamp((qsa_dec_sg() + hgs - 1) / hgs, 1, std::max(1, std::min(512 / T, tiles / 2)));
+    }
+    // (the plan's fcomb, feat/attn-dec3 1b: the split's parts combined inside attn_fa by the last split of each row
+    //  and head group, counted in fa_cnt_ (zeroed when made, each count set back to 0 by that split), no combine launch)
+    const bool fcomb = split && attn_plan().fa_fcomb;
+    const std::string defs = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq) + " -DFA_QSA" +
+                             (split ? std::string(" -DFA_QSA_SPLIT") : fa_vb_def()) + (qlist ? " -DFA_QLIST" : "") +
+                             fa_u1_def() + attn_fa_defs();
+    const bool fgate = a_out >= 0 && T <= 8 && (!split || fcomb);
+    cl_kernel k = kernel("ops", defs + (fcomb ? " -DFA_FCOMB" : "") + (fgate ? " -DFA_FGATE" + h8f_defs_ : std::string()), "attn_fa");
     int cap = ctx, nh = hp.n_head, nkv = hp.n_head_kv, pp = pos0, tt = T;
     int qmw = sparse ? qsa_mask_words(ctx) : 0, qr = std::max(1, L.qr);
     set_args(k, 0, qrope_, L.kc, L.vc, cap, nh, nkv, pp, tt, o_, qsa_mask_, qmw, qr);
     if (split) set_args(k, 12, ns, fa_part_);
-    size_t gws[3] = {16, (size_t)(nh / fa_gq()), (size_t)((T * ns + 15) / 16 * 16)}, lws[3] = {16, 1, 16};
+    if (qlist) {
+      int tls = qsa_tls(ctx);
+      set_args(k, 14, qsa_tl_, tls);
+      if (attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
+    }
+    if (fcomb) {
+      if (!fa_cnt_) {  // (a count per row (8 at most) and head group (nh at most), all 0)
+        std::vector<int> z((size_t)8 * hp.n_head, 0);
+        fa_cnt_ = buf(z.size() * sizeof(int), z.data());
+      }
+      set_args(k, qlist ? 16 : 14, fa_cnt_);
+    }
+    if (fgate) {  // (attn_gate_quant's arguments after the others)
+      int ldq = nh * hp.head_dim * 2 + 2 * nkv * hp.head_dim, K = nh * hp.head_dim, M = Mp, a32 = a_out;
+      set_args(k, 12 + (split ? 2 : 0) + (qlist ? 2 : 0) + (fcomb ? 1 : 0), big_, ldq, K, M, aq_, asc_, absum_, a32);
+    }
+    // (the plan's fz, feat/attn-dec3 1a: sub-groups a work-group along rows x splits; the spare ones return at once)
+    const int fz = attn_plan().fa_fz;
+    size_t gws[3] = {16, (size_t)(nh / fa_gq()), (size_t)((T * ns + fz - 1) / fz * fz)}, lws[3] = {16, 1, (size_t)fz};
+    launch_flops(attn_f_bytes(nkv, hp.head_dim, pos0 + T, T, nh), attn_ops(nh, hp.head_dim, pos0, T, sparse ? hp.qsa_topk : 0));
     run("attention", k, 3, gws, lws);
-    if (split) {
-      cl_kernel combine = kernel("ops", defs, "qsa_fa_combine");
+    if (split && !fcomb) {
+      cl_kernel combine = kernel("ops", defs + (attn_plan().qsl ? " -DFA_COMB_LDS" : ""), "qsa_fa_combine");  // (step 2)
       set_args(combine, 0, fa_part_, nh, ns, o_);
       size_t global[3] = {256, (size_t)nh, (size_t)T}, local[3] = {256, 1, 1};
       run("attn_combine", combine, 3, global, local);
     }
+    return fgate;
   }
   void layer_attn(Layer& L, int T, int Mp) {
     if (hp.qwen3) return layer_qwen3_attn(L, T, Mp);
@@ -582,6 +705,7 @@
         set_args(k_attn_prep_, 0, from(big_, (size_t)q.row * ldq * 4), ldq, nh, nkv, L.q_norm, L.k_norm, Tq, p0, eps,
                  theta_scale, nr, kq_scale, qrope_, L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, qsc_, ur, sect);
         size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
+        v4w_arg(k_attn_prep_, L);
         run("attn_prep", k_attn_prep_, 2, gws, lws);
         const bool sparse = L.qr > 0 && qsa_seq(L, q.row, Tq, q.pos, q.rs, 0);
         if (!opt.attn_int8 && L.qr > 0) qsa_float_attention(L, Tq, q.pos, sparse);
@@ -598,6 +722,7 @@
       set_args(k_attn_prep_, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_,
                L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rpos_ ? rpos_ : qsc_, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
+      v4w_arg(k_attn_prep_, L);
       run("attn_prep", k_attn_prep_, 2, gws, lws);
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
@@ -608,11 +733,14 @@
     // (attn_ps whose work-group the built kernel cannot take: its keys go off, and the chunk takes the next route)
     cl_kernel kps = ar == gemm::AttnRoute::Ps ? attn_ps_kernel(hd) : nullptr;
     if (ar == gemm::AttnRoute::Ps && !kps) ar = attn_route(qsa, T, pos);
+    bool gated = false;  // (the attention gated and quantized its output itself: the plan's fgate)
     if (!batch_.empty()) {
       // (done above, per sequence)
     } else if (ar == gemm::AttnRoute::Fa && L.qr > 0) {
       attn_note(ar, T, qsa ? "float, sparse masks" : "float");
-      qsa_float_attention(L, T, pos, qsa);
+      // (the plan's fgate: only where attn_gate_quant would run below, not the H8 output's attn_gate_h8r, not V4R)
+      const bool fg = ap.fa_fgate && v4r_opt().empty() && (hp.hc || !h8_out_ok(L.wo, nh * hd, Mp, T));
+      gated = qsa_float_attention(L, T, pos, qsa, Mp, fg ? act32_for(true) : -1);
     } else if (qsa) {
       attn_note(ar, T, "sparse masks");
       qsa_attention(L, T, pos);
@@ -629,7 +757,7 @@
       int p0 = pos, cx = ctx, nn = nh, TT = T, w = 0;
       set_args(kp, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, w);
       size_t gws[2] = {(size_t)(T + ap.ps_tpw - 1) / ap.ps_tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));  // (--prof's bytes: every position to the chunk's end)
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0));  // (--prof: every position to the chunk's end)
       run("attention", kp, 2, gws, lws);
     } else if (ar == gemm::AttnRoute::Fx) {
       // (plain causal prompts as flash attention on XMX: zero/xe2/engine_xe2.h)
@@ -639,7 +767,7 @@
       set_args(k_attn_fx_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
       size_t gws[2], lws[2];
       attnfx_grid(T, nkv, gws, lws);
-      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0), true);
       run("attention", k_attn_fx_, 2, gws, lws);
     } else if (ar == gemm::AttnRoute::Q8 || ar == gemm::AttnRoute::Q8x) {
       attn_note(ar, T, ar == gemm::AttnRoute::Q8x ? "on XMX, checked" : "DP4a");
@@ -648,26 +776,27 @@
       set_args(k_attn_q8_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
       const int tpw = attn_tpw(), lsz = attn_lsz();
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0), ar == gemm::AttnRoute::Q8x);
       run("attention", k_attn_q8_, 2, gws, lws);
     } else {
       attn_note(ar, T, "float");
       int p0 = pos, cx = ctx;
       set_args(k_attn_, 0, qrope_, L.kc, L.vc, cx, nh, nkv, p0, T, o_);
       size_t gws[3] = {16, (size_t)(nh / ap.fa_gq), (size_t)Mp}, lws[3] = {16, 1, 16};
+      launch_flops(attn_f_bytes(nkv, hd, pos + T, T, nh), attn_ops(nh, hd, pos, T, 0));
       run("attention", k_attn_, 3, gws, lws);
     }
     const int a_out = act32_for(true);
     if (!hp.hc && h8_out_ok(L.wo, nh * hd, Mp, T)) {  // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h)
       H8Share sh(this);
       int K = nh * hd;
-      cl_kernel k = h8_out_kernel("attn_gate_h8r", K, Mp, L.wo.role);
+      cl_kernel k = h8_out_kernel("attn_gate_h8r", K, Mp, L.wo.role, v4r_opt());  // (ARC_KV_V4R: V's rotation undone)
       set_args(k, 0, o_, big_, ldq, K, Mp, T, aq_, asc_, absum_, a_out, h8_aq_, h8_asc_);
       h8_out_run("attn_gate_h8r", k, K, Mp);
       tp_out("gemm_o", L.wo, Mp, a_out);
       return;
     }
-    {
+    if (!gated) {  // (attn_fa -DFA_FGATE did it: the plan's fgate)
       int K = nh * hd;
       set_args(k_attn_gate_, 0, o_, big_, ldq, K, Mp, T, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};

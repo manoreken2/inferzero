@@ -34,6 +34,16 @@
   bool hc_cfuse_ok(int T) const {
     return hc_cfuse_on() && T == 1 && hc_shape_ok() && hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
+  // ARC_HC_LFUSE (2026-12-09, default on, =0 off): a layer's FFN combine left to the next layer's attention mixer
+  // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false in the chunked
+  // prompt loop, where other chunks' layers run between a layer and the next one of the same rows
+  int hc_pend_ld_ = -1, hc_pend_il_ = -1;
+  bool hc_lfuse_seq_ = true;
+  bool hc_lfuse_ok(const Layer& L, int T) const {
+    static const bool on = !getenv("ARC_HC_LFUSE") || atoi(getenv("ARC_HC_LFUSE")) != 0;
+    return on && hc_lfuse_seq_ && hc_cfuse_ok(T) && &L != &layers_.back() && L.il + 1 != hp.ple_layer &&
+           (&L + 1)->il == L.il + 1;
+  }
   std::string hc_shape_defs(int N) const {
     if (!hc_flat_on()) return std::string();
     return " -DHC_SHAPE -DHC_SE=" + std::to_string(hp.n_embd) + " -DHC_SHC=" + std::to_string(hp.hc_n) +
@@ -76,7 +86,9 @@
       launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
       run("hc_down1", k1, 2, g1, l1);
       // (the block input's quantization inside hc_up1, -DHC_UPQ, 2026-11-18: one launch fewer a mixer, bit-identical;
-      //  ARC_HC_UPQ=0: the separate quant_rows as before)
+      //  ARC_HC_UPQ=0: the separate quant_rows as before. Its --prof-gen share (a B60: 54 % of the bandwidth against the
+      //  separate pair's 68 %) is fences and barriers, ~7.7 us a launch, not bytes; plain steps were a wash there,
+      //  docs/lessons-intel-arc-igpu.md, 2026-12-09)
       static const bool upq_env = !getenv("ARC_HC_UPQ") || atoi(getenv("ARC_HC_UPQ")) != 0;
       const bool upq = upq_env && E % 256 == 0;
       // (ARC_HC_UPN, 2026-12-07: hc_up1 with every stream's row loaded before the reductions, -DHC_UPN; bit for bit.
@@ -118,10 +130,13 @@
     //  its GEMMs take both passes; otherwise the residual is quantized and run as a second, accumulating pass.
     //  KL against f32, Qwen4 UD-IQ4_XS, 480 tokens: precise 0.0038 prose / 0.0017 code (f32 mixers 0.0023 / 0.0012; a
     //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
-    static const bool w8_env = getenv("ARC_HC_W8") && atoi(getenv("ARC_HC_W8")) != 0;
+    //  ARC_HC_W8=0 / 1, else the kind's default: gemm::KindEntry::hc_w8, on the B-series and Xe3-LPG since 2026-12-08;
+    //  the line below only where the switch asks for it)
+    static const int w8_sw = getenv("ARC_HC_W8") ? (atoi(getenv("ARC_HC_W8")) != 0 ? 1 : 0) : -1;
+    const bool w8_env = w8_sw >= 0 ? w8_sw == 1 : gemm_defaults().hc_w8;
     const bool w8 = w8_env && hc_bf16() && down.type == GGML_Q8_0 && (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
                     (HC * E) % 256 == 0 && KP % 256 == 0;
-    if (w8_env && !w8) {
+    if (w8_sw == 1 && !w8) {
       static bool why_logged = false;
       if (!why_logged) {
         why_logged = true;
@@ -143,7 +158,7 @@
     // (4, the default since 20 Oct: the up projection's input as two int8 passes, the values then their rounding
     //  residual, accumulated: KL 0.0647 -> 0.0483 against the f32 reference, prompts 5-7 % slower; 0: one int8 pass)
     // (BF16 mixer rows: always the f32 GEMMs, mode 1)
-    // (the environment's mode read once; precise mode, which a loaded AR4 model turns on, asked every time)
+    // (the environment's mode read once; precise mode, a variant's option, asked every time)
     static const int env_mode = [] {
       const int m = getenv("ARC_HC_F32") ? atoi(getenv("ARC_HC_F32")) : 4;
       if (m < 0 || m > 4) zlog::eprintf("ARC_HC_F32=%d: not 0..4, the int8 mixers\n", m);
@@ -224,7 +239,7 @@
       }
     }
     {
-      cl_kernel k = kernel("ops", "", "hc_gate_mean_quant");
+      cl_kernel k = kernel("ops", chunk_grf(T), "hc_gate_mean_quant");
       int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
       set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
@@ -262,8 +277,9 @@
   }
   // the token ids before the current position, from the PLE layer's state (restored with snapshots / sessions)
   void ple_sync() {
+    if (!has_ple()) return;
     int32_t v[2] = {0, 0};
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, layers_[ple_local()].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
                                  nullptr));
     ple_prev_[0] = v[0] - 1;  // (stored + 1: a reset state of zeros reads as "no token")
     ple_prev_[1] = v[1] - 1;
@@ -272,6 +288,7 @@
   // forward()'s refresh of the token ids before pos: the read only when the host's pair may be stale (ple_known_).
   // ARC_PLE_CHECK=1 (a test): the read every time, compared with the host's pair; a difference ends the run
   void ple_refresh() {
+    if (!has_ple()) return;
     static const bool check = getenv("ARC_PLE_CHECK") && atoi(getenv("ARC_PLE_CHECK")) != 0;
     if (!ple_known_) return ple_sync();
     if (!check) return;
@@ -283,11 +300,25 @@
       std::exit(9);
     }
   }
+  void ple_embed_tokens(const int* tokens, int T, const float* const* med = nullptr) {
+    if (!has_ple()) return;
+    if (!med) med = media_rows(tokens, T);
+    if (med) {  // (an image's rows: <|image_pad|> in the n-gram hash, as forward_embd)
+      std::vector<int> ids(tokens, tokens + T);
+      for (int t = 0; t < T; ++t)
+        if (med[t]) ids[t] = hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos;
+      ple_embed(ids.data(), T);
+    } else {
+      ple_embed(tokens, T);
+    }
+  }
   // n-gram rows of the chunk's tokens (host hash, rows read from the table in the GGUF) into ple_emb_; advances the
   // token history (host and the PLE layer's state). llama.cpp qwen4exp: predecessors that are missing (sequence
   // start) or an EOS cut the window; everything at or before the cut reads as EOS. An image's rows (forward_embd)
   // are <|image_pad|> here, ple.image_token_id, as the model's own input ids have them.
   void ple_embed(const int* tokens, int T) {
+    if (!has_ple()) return;
+    const int pl = ple_local();
     const auto h0 = hclk::now();
     struct Acc { double& t; hclk::time_point a; ~Acc() { t += hms(a); } } acc{hst_ple_ms_, h0};
     if (!batch_.empty()) {  // a batched pass: each sequence's rows after its slot's token ids, into its slot's state
@@ -304,8 +335,8 @@
         h.ple_prev[0] = tk[q.n - 1];
         const int32_t v[2] = {h.ple_prev[0] + 1, h.ple_prev[1] + 1};
         point_to(q.slot);
-        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0,
-                                      nullptr, nullptr));
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
+                                      nullptr));
       }
       ple_known_ = false;  // (the slots' pairs went to their records, not to ple_prev_; the next forward reads)
       return;
@@ -320,9 +351,9 @@
     ple_prev_[0] = tokens[T - 1];
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
     if (T == 1)
-      write_nowait(nw_ple_st_, layers_[hp.ple_layer].conv_state, ple_tok_off(), v, 8);
+      write_nowait(nw_ple_st_, layers_[pl].conv_state, ple_tok_off(), v, 8);
     else
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
                                     nullptr));
     ple_known_ = true;  // (the pair just queued is the host's: in order before any later read)
   }
@@ -432,18 +463,20 @@
   }
   // before a verification pass: the PLE / QSA state and the token ids before it (see hc_rollback)
   void hc_spec_save(int tok) {
+    if (!has_ple()) return;
     spec_prev_[0] = ple_prev_[0];
     spec_prev_[1] = ple_prev_[1];
     spec_tok_ = tok;
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, hc_bak_, ple_hist_off(), 0,
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, layers_[ple_local()].conv_state, hc_bak_, ple_hist_off(), 0,
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));
   }
   // after a verification pass with rejected drafts (pos still after the whole pass): the PLE history, the token ids and
   // every QSA layer's tail as after the pass's first `rows` tokens (the state before the pass, then the same kernels
   // over those rows of the pass)
   void hc_rollback(int rows) {
-    const int p0 = pos - 1 - (int)last_drafts_.size();
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_bak_, layers_[hp.ple_layer].conv_state, 0, ple_hist_off(),
+    if (!has_ple()) return;
+    const int p0 = pos - 1 - (int)last_drafts_.size(), pl = ple_local();
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_bak_, layers_[pl].conv_state, 0, ple_hist_off(),
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));
     {
       cl_kernel k = kernel("ops", "", "ple_hist_update");
@@ -457,7 +490,7 @@
     ple_prev_[0] = tk(rows - 1);
     ple_prev_[1] = rows >= 2 ? tk(rows - 2) : spec_prev_[0];
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[hp.ple_layer].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
                                   nullptr));
     ple_known_ = true;  // (the pair rolled back is the host's own)
   }

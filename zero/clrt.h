@@ -9,6 +9,8 @@
 #include "../src/gpu_order.h"
 #include "ze_min.h"
 #include "io_beat.h"  // (g_kernel_builds: a program build counted as a split model's sign of life, ClRt::build)
+#include "../src/load_progress.h"  // (kernel_compiled: the warm-up's count)
+#include "gemm/kind.h"  // (gemm::kind_of: ARC_GRF=256 ignored on Xe-LP, zrt::grf_xe_lp)
 #ifdef _WIN32
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
@@ -18,9 +20,11 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <source_location>
 #include <stdexcept>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -69,10 +73,42 @@ struct ZKernel {
   //  address: after a free, a new buffer at the same address must be set again, see zrt::mem_free)
   struct Arg { uint8_t sz = 0; bool set = false; uint32_t gen = 0; unsigned char v[16]; };
   std::vector<Arg> args;
+  // (ARC_GRF's per-kernel override, a test: k is the kernel built at grf_ovr registers, alt the same kernel as its
+  //  program was built, given every argument too. A launch asking more work-items than k takes (grf_max) swaps them
+  //  for good: the override refused for that kernel, said once. zrt::grf_spec)
+  ze_kernel_handle_t alt = nullptr;
+  int grf_ovr = 0;
+  uint32_t grf_max = 0;
+  // (ARC_GRF=all=...: no alt made ahead; grf_own is the program built at all='s register file, whose own build is made
+  //  only when a launch is refused, and grf_args every argument set so far (the last value each), set on that build
+  //  then. A local-memory argument (no value) is kept as its size)
+  struct ZProg* grf_own = nullptr;
+  struct GrfArg { bool set = false, local = false; size_t sz = 0; std::vector<unsigned char> v; };
+  std::vector<GrfArg> grf_args;
+  // (the rebuild on spill, zrt::spill_rebuild_on: k is the kernel built again at 256 registers because its 128 build
+  //  spilled with this driver, alt that 128 build; the same failsafe as ARC_GRF's (grf_ovr 256, grf_max), said as such)
+  bool spill_rb = false;
 };
 // indirect: built with -DXCACHE (see kernel()); bin_bytes: the native binary's size (bench/xw_peak --all: the code a
-// variant compiles to, a measure of its instructions)
-struct ZProg { ze_module_handle_t m; bool indirect = false; std::string opts; size_t bin_bytes = 0; };
+// variant compiles to, a measure of its instructions). src / grf_alt: ARC_GRF's per-kernel list only (the source kept to
+// build the program again at the other register file, and those builds)
+struct ZProg {
+  ze_module_handle_t m;
+  bool indirect = false;
+  std::string opts;
+  size_t bin_bytes = 0;
+  std::string src;
+  ZProg* grf_alt[2] = {nullptr, nullptr};  // (at 128, at 256)
+  // (ARC_GRF=all=...: the options the engine asked for, when all= changed their register file, and the builder that
+  //  makes that build later, zrt::grf_refuse)
+  std::string own_opts;
+  void* grf_rt = nullptr;
+  ZProg* (*grf_rebuild)(void* rt, ZProg* p) = nullptr;
+  // (the rebuild on spill: the source of a program built at 128, kept to build it again at 256 if one of its kernels
+  //  spills; one copy per distinct source, shared by its programs, ClRt::src_keep)
+  std::shared_ptr<const std::string> src_keep;
+  ZProg* narrow = nullptr;  // (its narrower form's build, zrt::narrow_form, made by ClRt::spill_rebuild)
+};
 typedef ZMem* cl_mem;
 typedef ZKernel* cl_kernel;
 typedef ZProg* cl_program;
@@ -142,7 +178,7 @@ struct Dev {
   // (integrated() / xehpc() / hw_threads(), read once: they were a zeDeviceGetProperties each call, ~660 a token per
   //  shard on the GEMV path, and a split model's shard threads called them together: 4 B60s' 27B step 18.4 -> 48.8 ms,
   //  issue #4, 2026-11-21)
-  int integ = -1, xehpc_dev = -1;
+  int integ = -1, xehpc_dev = -1, copy_grp = -2;  // (copy_grp: its copy-only queue group, -1 none, -2 not read yet)
   int64_t hw_thr = -1, pci_id = -1;
   char pci[24] = "";  // (its PCI address, ze_pci_address: the hang marker's pci=, read at open; "" when not known)
   // (ARC_LAUNCH_STATS: kernels appended since the immediate list's last cut, zrt::cut_note; atomic: the expert cache's
@@ -154,6 +190,13 @@ struct Dev {
   ze_command_list_handle_t cl_tp = nullptr;  // (see tp_copy_list)
   ze_event_handle_t tp_ev[32] = {};          // (see tp_event)
   std::vector<ze_event_handle_t> ev_free;  // (see ev_get)
+  // (a long prompt's progress: an event after each layer, passed in order by the sync() that waits anyway: mark_add)
+  std::vector<ze_event_handle_t> mark_ev;
+  std::vector<int64_t> mark_v;
+  uint64_t mark_w = 0, mark_r = 0;       // (marks queued; marks passed)
+  uint64_t mark_from = 0;                // (the first mark that is mark_fn's, see marks_for)
+  std::function<void(int64_t)> mark_fn;  // (called with a mark's value once the GPU has passed it: inside sync(), so it
+                                         //  must not throw nor use the engine; may be empty)
   double ev_ns_per_tick = 0;
   uint64_t ev_mask = ~0ull;
   std::vector<Mapping>* maps = nullptr;  // (see clEnqueueMapBuffer)
@@ -198,6 +241,64 @@ struct SpillScanRow {
 };
 inline std::atomic<bool> spill_scan_on{false};
 inline std::atomic<int> spill_scan_phase{0};
+// The rebuild on spill (ARC_SPILL_REBUILD, on by default; =0 off): a kernel built at 128 registers that the driver
+// says spills (zeKernelGetProperties' spillMemSize) is built again at 256 and that build is used, once a kernel and
+// options. Which forms spill depends on the driver's compiler (the 140T's moe_down_q Q6_K spilled 96 bytes with 26.05
+// and none with 26.40), so a table made with one compiler cannot cover every user's: the driver's own count decides.
+// The register file changes no arithmetic: bit for bit. Not on Xe-LP (no 256-register mode), not under runz
+// --spill-scan (it reports the forms as the engine asks them), and not for a kernel ARC_GRF decides (all=, or its name)
+inline bool spill_rebuild_on() {
+  static const bool on = !getenv("ARC_SPILL_REBUILD") || atoi(getenv("ARC_SPILL_REBUILD")) != 0;
+  return on && !spill_scan_on.load(std::memory_order_relaxed);
+}
+// (ARC_SPILL_REBUILD=2, a test: every kernel taken as spilling and every rebuild or narrower form used where it builds,
+//  so a GPU whose driver spills none of them still runs those builds; the logits must equal =0's bit for bit)
+inline bool spill_rebuild_test() {
+  static const bool t = getenv("ARC_SPILL_REBUILD") && atoi(getenv("ARC_SPILL_REBUILD")) == 2;
+  return t;
+}
+// (a build option as a whole token of opts, or a token starting with t)
+inline bool opt_has(const std::string& o, const std::string& t) {
+  for (size_t p = o.find(t); p != std::string::npos; p = o.find(t, p + 1))
+    if ((p == 0 || o[p - 1] == ' ') && (p + t.size() == o.size() || o[p + t.size()] == ' ')) return true;
+  return false;
+}
+inline bool opt_prefix(const std::string& o, const std::string& t) {
+  for (size_t p = o.find(t); p != std::string::npos; p = o.find(t, p + 1))
+    if (p == 0 || o[p - 1] == ' ') return true;
+  return false;
+}
+// The rebuild on spill's second step, the narrower forms: a kernel that still spills with this driver at the register
+// file it ends with (256, or 128 where 256 was no better or does not exist) is built once more with a few defines that
+// keep fewer values live and change no sum's terms or order (bit for bit), and that build is used if it spills less.
+// Not by default, because a driver that does not spill the usual form can be slower with the narrower one. One entry
+// a form, each checked with ocloc 26.40 (no spill, the same instructions) and on the laptop (the same logits):
+//  - gemm, the W8 layout 101 (IQ3-class weights) on DP4a at 16 tokens: -DTP=8, 8 tokens a step instead of 16 (gemm.cl
+//    TP). ocloc 26.40 mtl-h / arl-h / dg2-g10 at 256: 15 scratch messages -> 0, 1,793 / 1,792 instructions; a 140T's
+//    driver 26.44 spilled it 288 bytes a thread (tof06, #127). The laptop's driver (32.0.101.9175) does not spill it,
+//    and there TP 8 was faster anyway: the 27B --act256 pp4096 A B B A 111.5 / 137.6 / 127.0 / 109.4 tok/s (2026-12-09)
+//  - moe_rg, the DP4a form's 16-slot tile in two halves of 8 (-DRG_TH=8, decode_moe.cl; ARC_MOE_RG_TH=8's form: half
+//    the sums live, the weights decoded twice, each slot's steps in the same order). zchef2k's A770 (#125, Linux,
+//    compute runtime 26.05 / IGC 2.28.4) spilled the whole tile at 256 registers: Q4_K (-DQT=12 -DXCACHE) 896 bytes a
+//    thread, Q5_K (-DQT=13) 288. ocloc 26.40 dg2-g10 builds both forms of QT 12 / 13 / 21 / 23 with -DXCACHE at 256
+//    without a spill, so only a driver whose compiler spills the whole tile takes it. Not the XMX form (-DRG_XMX, its
+//    8-lane -DRG_SG8, its 32 / 64-slot tiles), nor a form that sets RG_TH already (2026-12-10)
+//  - attn_fa at 8 q heads a sub-group (the Linux B-series' default): its heads in two passes of 4 (-DFA_HP=2,
+//    ops_attn.cl; the same grid, each head's sums in the same order). cbetti's B580 (#123, Linux, compute runtime
+//    26.05) spilled the QSA forms 3,392 / 4,288 bytes a thread at 256 with FA_U1; the laptop driver's compiler for
+//    bmg-g21 192 / 207 scratch messages -> 0 with it; ocloc 26.40 builds GQ 8 without a spill (2026-12-10)
+// The defines to add to kernel `name` built with o, or nullptr; an empty name: any kernel (build() keeps the source)
+inline const char* narrow_form(const std::string& name, const std::string& o) {
+  if ((name.empty() || name == "gemm") && opt_has(o, "-DQTYPE=101") && !opt_has(o, "-DACT32") &&
+      !opt_prefix(o, "-DTP=") && !opt_prefix(o, "-DTM=") && !opt_has(o, "-DXMX") && !opt_has(o, "-DMOE_TILES"))
+    return "-DTP=8";
+  if ((name.empty() || name == "moe_rg") && opt_has(o, "-DMOE_RG") && !opt_prefix(o, "-DRG_TH=") &&
+      !opt_prefix(o, "-DRG_TM=") && !opt_has(o, "-DRG_XMX") && !opt_has(o, "-DRG_SG8"))
+    return "-DRG_TH=8";
+  if ((name.empty() || name == "attn_fa") && opt_has(o, "-DGQ=8") && !opt_prefix(o, "-DFA_HP="))
+    return "-DFA_HP=2";
+  return nullptr;
+}
 // (runz --spill-scan --spill-dry: the passes' kernels are made, which records their forms, but not run: a form's spill
 //  bytes are the build's, not the run's. Set after the load, whose self-checks need their results. Every launch's sizes
 //  are still checked; a null event is what clWaitForEvents / clReleaseEvent already take)
@@ -342,8 +443,29 @@ inline int batch_max();
 // (Linux too since 2026-11-21: an A750 with the i915 driver, the 4B's generation 46.0 -> 66.6 tok/s, with MTP 68.4 ->
 //  88.5 with GU / DB as well (hakangit, issue #72); an A770 with the xe driver neither gains nor loses (128: -0.5 %
 //  against a 1.7 % drift; skipzx-lab, #45). The same commands in the same order: the same results)
+// (the Arc 140T / 130T (Arrow Lake H, Xe-LPG+) too since 2026-12-09: pengsolaris's 140T on Linux (xe, 26.05), Qwen4
+//  UD-Q4_K_XL, --bench-pp 512 --n 64 --prof-gen, A B B A: tg64 14.13 / 21.17 / 21.18 / 14.67 tok/s, the GPU idle 13-15
+//  ms of a 68-71 ms token at 0 and never at 64; pp512 409.0 -> 438 (#127). Measured on Linux only; Windows takes it
+//  as Alchemist does. Not Meteor Lake's Xe-LPG: the laptop's 125H (Windows), the same A B B A, tg64 17.18 -> 16.23
+//  tok/s, its GPU idle under 0.1 ms a token unbatched)
+inline int batch_default_kind(uint32_t id, bool integrated, bool sg8) {
+  const gemm::Kind k = gemm::kind_of(id, integrated, false, sg8);
+  if (k == gemm::Kind::XeLPGPlus) return 64;
+  return sg8 && !integrated ? 64 : 0;  // (Alchemist, and a discrete GPU with 8-lane sub-groups not known by its ID)
+}
+// A GPU's kind from its handle, for choices a split model makes over all its GPUs (TpEngine::choose_sums). Its ID
+// decides Ponte Vecchio (kind_of's own range); a discrete ID not known falls back on the sub-group sizes, as there.
+inline gemm::Kind kind_for(ze_device_handle_t dev) {
+  ze_device_properties_t p{};
+  p.stype = ZE_STYPE_DEVICE_PROPERTIES;
+  ze_device_compute_properties_t cp{};
+  cp.stype = ZE_STYPE_DEVICE_COMPUTE_PROPERTIES;
+  if (zeDeviceGetProperties(dev, &p) != 0 || zeDeviceGetComputeProperties(dev, &cp) != 0) return gemm::Kind::Xe2HPG;
+  bool sg8 = false;
+  for (uint32_t i = 0; i < cp.numSubGroupSizes && i < ZE_SUBGROUPSIZE_COUNT; ++i) sg8 = sg8 || cp.subGroupSizes[i] == 8;
+  return gemm::kind_of(p.deviceId, (p.flags & 1u) != 0, false, sg8);  // (flags bit 0: integrated)
+}
 inline int batch_default_for(ze_device_handle_t dev) {
-  {
   ze_device_properties_t p{};
   p.stype = ZE_STYPE_DEVICE_PROPERTIES;
   ze_device_compute_properties_t cp{};
@@ -352,8 +474,7 @@ inline int batch_default_for(ze_device_handle_t dev) {
   bool sg8 = false;
   for (uint32_t i = 0; i < cp.numSubGroupSizes && i < ZE_SUBGROUPSIZE_COUNT; ++i) sg8 = sg8 || cp.subGroupSizes[i] == 8;
   if (getenv("ARC_NO_SG8") && atoi(getenv("ARC_NO_SG8")) != 0) sg8 = false;
-  return sg8 && !(p.flags & 1u) ? 64 : 0;  // (flags bit 0: integrated)
-  }
+  return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8);  // (flags bit 0: integrated)
 }
 struct BatchFns {
   struct ListDesc { ze_structure_type_t stype; const void* pNext; uint32_t ordinal, flags; };
@@ -634,6 +755,58 @@ inline void wait_plain(const Dev& d, W w, const char* what) {
     while (ns > m && !wait_max_ns.compare_exchange_weak(m, ns)) {}
   }
 }
+// How far the GPU is in the work queued, for a long prompt's progress (Engine::forward): an event is signalled on the
+// immediate list where mark_add(v) stands, and the next sync() first waits for each of them in order, calling
+// Dev::mark_fn(v), then for the rest as before. No wait is added (that sync() waited for all of it), nothing polls.
+// Not on a split model's thread (its waits have their own limit and abort, sync() below)
+inline void mark_add(int64_t v) {
+  if (tp_guarded) return;
+  Dev& d = D();
+  const uint32_t kMarks = 256;
+  if (d.mark_ev.empty()) {
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, kMarks};
+    ze_event_pool_handle_t pool = nullptr;
+    ZE_CHECK(zeEventPoolCreate(ctx_of(d), &pd, 1, &d.dev, &pool));
+    std::vector<ze_event_handle_t> ev(kMarks);
+    for (uint32_t i = 0; i < kMarks; ++i) {
+      ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0, 0};
+      ZE_CHECK(zeEventCreate(pool, &ed, &ev[i]));
+    }
+    d.mark_v.assign(kMarks, 0);
+    d.mark_ev = std::move(ev);
+  }
+  if (d.mark_w - d.mark_r >= kMarks) return;  // (the GPU is that far behind: this one left out)
+  const size_t i = (size_t)(d.mark_w % kMarks);
+  d.mark_v[i] = v;
+  ZE_CHECK(zeCommandListAppendBarrier(imm_k(d), d.mark_ev[i], 0, nullptr));
+  ++d.mark_w;
+}
+// the marks, then the rest of the list, within one timeout in all (a Level Zero wait for wait_plain: one limit for the
+// whole, as the sync without marks, so a hang is found as soon. The time inside mark_fn, which may write to a slow
+// client, counts too: the GPU runs on meanwhile, and a wait of 0 for work that is done succeeds, so only a GPU still
+// busy past the limit fails)
+inline ze_result_t marks_and_list(Dev& d, uint64_t timeout) {
+  using clock = std::chrono::steady_clock;
+  const auto t0 = clock::now();
+  auto left = [&]() -> uint64_t {
+    if (timeout == UINT64_MAX) return UINT64_MAX;
+    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count();
+    return ns < timeout ? timeout - ns : 0;
+  };
+  while (d.mark_r != d.mark_w) {
+    const size_t i = (size_t)(d.mark_r % d.mark_ev.size());
+    if (const ze_result_t r = zeEventHostSynchronize(d.mark_ev[i], left()); r != ZE_RESULT_SUCCESS) return r;
+    if (const ze_result_t r = zeEventHostReset(d.mark_ev[i]); r != ZE_RESULT_SUCCESS) return r;
+    const bool mine = d.mark_r++ >= d.mark_from;  // (not a mark of a pass that an exception ended)
+    if (mine && d.mark_fn) d.mark_fn(d.mark_v[i]);
+  }
+  return zeCommandListHostSynchronize(d.cl, left());
+}
+// from here on the marks queued are fn's (null: nobody's); those before it, not passed yet, report to nobody
+inline void marks_for(Dev& d, std::function<void(int64_t)> fn) {
+  d.mark_from = d.mark_w;
+  d.mark_fn = std::move(fn);
+}
 inline void sync() {
   Dev& d = D();
   if (launch_stats_on()) ++sync_n;
@@ -645,7 +818,7 @@ inline void sync() {
   const WaitNote wn;
   Dev& gd = d.g();
   if (!tp_guarded || (gd.sync_timeout_ns.load() == UINT64_MAX && !gd.abort.load())) {
-    wait_plain(d, [&d](uint64_t t) { return zeCommandListHostSynchronize(d.cl, t); }, "the work it was given");
+    wait_plain(d, [&d](uint64_t t) { return marks_and_list(d, t); }, "the work it was given");  // (a prompt's progress)
     d.sync_gen.fetch_add(1, std::memory_order_relaxed);
     return;
   }
@@ -710,6 +883,23 @@ inline void list_wait(ze_command_list_handle_t l) {
 // A second immediate command list for copies that run while `cl` executes kernels (the expert cache's prompt
 // prefetch, xcache.h): on a copy engine when the device has one, else on another queue of the compute group.
 inline ze_command_list_handle_t new_copy_list(const char** kind, int* ord_out, int* idx_out);
+// this thread's GPU's copy-only queue group (copy flag, no compute flag), -1: none; read once per Dev
+inline int copy_group() {
+  Dev& d = D();
+  if (d.copy_grp == -2) {
+    uint32_t ng = 0;
+    ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(d.dev, &ng, nullptr));
+    std::vector<ze_command_queue_group_properties_t> gp(ng);
+    for (auto& g : gp) g.stype = ZE_STYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(d.dev, &ng, gp.data()));
+    d.copy_grp = -1;
+    for (uint32_t i = 0; i < ng && d.copy_grp < 0; ++i)
+      if ((gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
+          !(gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE))
+        d.copy_grp = (int)i;
+  }
+  return d.copy_grp;
+}
 inline ze_command_list_handle_t copy_list() {
   if (D().cl_copy) return D().cl_copy;
   int ord = 0, idx = 0;
@@ -748,10 +938,8 @@ inline ze_command_list_handle_t new_copy_list(const char** kind, int* ord_out, i
   std::vector<ze_command_queue_group_properties_t> gp(ng);
   for (auto& g : gp) g.stype = ZE_STYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
   ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(D().dev, &ng, gp.data()));
-  int ord = -1, idx = 0;
-  for (uint32_t i = 0; i < ng && ord < 0; ++i)  // a copy-only group
-    if ((gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE))
-      ord = (int)i, *kind = "copy engine";
+  int ord = copy_group(), idx = 0;  // a copy-only group
+  if (ord >= 0) *kind = "copy engine";
   for (uint32_t i = 0; i < ng && ord < 0; ++i)  // else the compute group, its second queue when it has one
     if (gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)
       ord = (int)i, idx = gp[i].numQueues > 1 ? 1 : 0, *kind = idx ? "second compute queue" : "compute queue";
@@ -789,6 +977,9 @@ inline bool integrated() {
   }
   return d.integ == 1;
 }
+// this thread's GPU has a dedicated copy-only command queue group: the group new_copy_list puts copy_list() on (one
+// source for both, so the 1-token copy overlap, xcache.h copy_overlap_on, is never on with the list on a compute queue)
+inline bool has_copy_engine() { return copy_group() >= 0; }
 // this thread's GPU is a Data Center GPU Max (Ponte Vecchio, Xe-HPC: device IDs 0x0BD0-0x0BDB, the Max 1550 0x0BD5;
 // or its name), 2026-11-21: the defaults hibagus's sweeps measured there (zero/xe2/engine_xe2.h xehpc_on)
 inline bool xehpc() {
@@ -831,6 +1022,70 @@ inline bool panther_lake() {
 inline bool xe_lpg() {
   const uint32_t id = pci_device_id();
   return id >= 0x7D00 && id <= 0x7DFF;
+}
+// ARC_GRF (a test, 2026-12-09; the register-file sweep, bench/gpu_sweep -Grf): every kernel's register file by hand,
+// over the family switches (ARC_MOE_GRF, ARC_MOE_SMALL_GRF, ARC_MOE_Q2F_GRF, the kinds' defaults):
+//   ARC_GRF=all=128 | all=256              every program built at that register file
+//   ARC_GRF=attn_q8=256,moe_gateup_q=128   those kernels (by name) only; with all=... in the same list, the names win
+// One start-up line says the overrides. Failsafes: Xe-LP has no 256-register mode, so =256 is ignored there (said);
+// a kernel whose launch asks more work-items than its override's build takes goes back to its program's own build
+// (said, ZKernel::alt); the spill warning (ClRt::kernel) still names any form that spills.
+struct GrfSpec {
+  int all = 0;                                   // 0: none, else 128 / 256
+  std::unordered_map<std::string, int> by_name;  // kernel name -> 128 / 256
+};
+inline const GrfSpec& grf_spec() {
+  static const GrfSpec s = [] {
+    GrfSpec g;
+    const char* e = getenv("ARC_GRF");
+    if (!e || !*e) return g;
+    std::string said;
+    std::stringstream ss(e);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+      while (!item.empty() && item.back() == ' ') item.pop_back();
+      if (item.empty()) continue;
+      const size_t eq = item.find('=');
+      const std::string key = eq == std::string::npos ? "" : item.substr(0, eq);
+      const int v = eq == std::string::npos ? 0 : atoi(item.c_str() + eq + 1);
+      if (key.empty() || (v != 128 && v != 256)) {
+        zlog::eprintf("inferzero: ARC_GRF: \"%s\" ignored (name=128 / name=256, or all=128 / all=256)\n", item.c_str());
+        continue;
+      }
+      if (key == "all") g.all = v;
+      else g.by_name[key] = v;
+      said += (said.empty() ? "" : ", ") + key + "=" + std::to_string(v);
+    }
+    if (!said.empty())
+      zlog::eprintf("inferzero: ARC_GRF (a test): register files by hand, over the family switches: %s%s\n", said.c_str(),
+                    g.all && !g.by_name.empty() ? " (the named kernels over all=)" : "");
+    return g;
+  }();
+  return s;
+}
+inline constexpr const char* kGrfOpt = "-cl-intel-256-GRF-per-thread";
+inline int grf_of(const std::string& opts) { return opts.find(kGrfOpt) != std::string::npos ? 256 : 128; }
+// opts at the register file `want` (128: the 256 option taken out; 256: put in front, as the engine's kGrf256 is)
+inline std::string grf_set(std::string opts, int want) {
+  for (size_t at; (at = opts.find(kGrfOpt)) != std::string::npos;) {
+    size_t n = strlen(kGrfOpt);
+    if (at + n < opts.size() && opts[at + n] == ' ') ++n;
+    opts.erase(at, n);
+  }
+  return want == 256 ? std::string(kGrfOpt) + " " + opts : opts;
+}
+// this thread's GPU is Xe-LP (no 256-register mode): ARC_GRF's 256 not taken there
+inline bool grf_xe_lp() {
+  Dev& d = D();
+  return gemm::kind_of(pci_device_id(), d.integ == 1, false, false) == gemm::Kind::XeLP;
+}
+inline bool grf_256_ok() {
+  if (!grf_xe_lp()) return true;
+  static std::atomic<bool> said{false};
+  if (!said.exchange(true))
+    zlog::eprintf("inferzero: ARC_GRF: 256 ignored on this GPU (Xe-LP has no 256-register mode)\n");
+  return false;
 }
 // this thread's GPU's hardware threads (EUs x threads per EU: a Pro B70 2,048, a B60 1,280); 0 if not known
 inline uint32_t hw_threads() {
@@ -1526,6 +1781,49 @@ inline void watch_wait(ZKernel* k, ze_event_handle_t ev, bool keep, const uint32
     D().ev_free.push_back(ev);
   }
 }
+// ARC_GRF's override of k refused: a launch asks `asked` work-items, more than its override's build takes. k runs its
+// program's own build from now on (ZKernel::alt, which was given every argument too); said once a kernel name.
+// With all=, that build is made here, the first time a launch of the program's kernels is refused, and given the
+// arguments set so far (ZKernel::grf_args); not made where every launch fits, so it costs nothing there
+inline void grf_refuse(ZKernel* k, uint32_t asked) {
+  if (!k->alt && k->grf_own) {
+    ZProg* own = k->grf_own;
+    static std::mutex bmu;
+    std::lock_guard<std::mutex> g(bmu);
+    ZProg*& a = own->grf_alt[grf_of(own->own_opts) == 256 ? 1 : 0];
+    if (!a) a = own->grf_rebuild(own->grf_rt, own);
+    ze_kernel_desc_t kd{ZE_STYPE_KERNEL_DESC, nullptr, 0, k->name.c_str()};
+    if (!a || zeKernelCreate(a->m, &kd, &k->alt) != ZE_RESULT_SUCCESS) {
+      k->alt = nullptr;
+      k->grf_own = nullptr;  // (nothing to fall back on: the launch goes on as it would have, said by its own check)
+      LOG_WRN("inferzero: ARC_GRF: %s: its own build could not be made; the override stays\n", k->name.c_str());
+      return;
+    }
+    if (own->indirect) zeKernelSetIndirectAccess(k->alt, 7);
+    for (size_t i = 0; i < k->grf_args.size(); ++i) {
+      const ZKernel::GrfArg& ga = k->grf_args[i];
+      if (ga.set) zeKernelSetArgumentValue(k->alt, (uint32_t)i, ga.sz, ga.local ? nullptr : ga.v.data());
+    }
+    k->grf_args.clear();
+    k->grf_args.shrink_to_fit();
+    k->grf_own = nullptr;
+    k->opts = own->own_opts;
+  }
+  std::swap(k->k, k->alt);
+  k->gx = k->gy = k->gz = 0;
+  const int ovr = k->grf_ovr;
+  k->grf_ovr = -ovr;
+  static std::mutex mu;
+  static std::set<std::string> said;
+  std::lock_guard<std::mutex> g(mu);
+  if (!said.insert(k->name).second) return;
+  if (k->spill_rb)  // (the rebuild on spill, ClRt::spill_rebuild: back to the 128 build, which spills)
+    LOG_WRN("inferzero: kernel %s: a launch asks %u work-items, its 256-register rebuild (made because its 128 build "
+            "spills with this driver) takes at most %u; back to the 128 build\n", k->name.c_str(), asked, k->grf_max);
+  else
+    LOG_WRN("inferzero: ARC_GRF: %s=%d refused: a launch asks %u work-items, its build at %d registers takes at most %u; "
+            "the kernel keeps its own register file\n", k->name.c_str(), ovr, asked, ovr, k->grf_max);
+}
 }  // namespace zrt
 // a buffer argument (a registered cl_mem) becomes its USM pointer; anything else is passed as given
 inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
@@ -1555,6 +1853,16 @@ inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
   if (zeKernelSetArgumentValue(k->k, i, sz, v) != ZE_RESULT_SUCCESS) {
     if (a) a->set = false;
     return -51;
+  }
+  if (k->alt) zeKernelSetArgumentValue(k->alt, i, sz, v);  // (ARC_GRF: the other build kept ready, zrt::grf_refuse)
+  else if (k->grf_own) {  // (ARC_GRF=all=: kept for the own build, made only if a launch is refused)
+    if (k->grf_args.size() <= i) k->grf_args.resize(i + 1);
+    ZKernel::GrfArg& ga = k->grf_args[i];
+    ga.set = true;
+    ga.local = v == nullptr;
+    ga.sz = sz;
+    if (v) ga.v.assign((const unsigned char*)v, (const unsigned char*)v + sz);
+    else ga.v.clear();
   }
   if (a) {
     a->sz = (uint8_t)sz;
@@ -1598,6 +1906,7 @@ inline void print_last_launch() {
 inline bool kernel_group_fits(cl_kernel k, uint32_t x, uint32_t* limit = nullptr) {
   if (limit) *limit = 0;
   if (k->gx == x && k->gy == 1 && k->gz == 1) return true;
+  if (k->grf_ovr > 0 && (k->alt || k->grf_own) && k->grf_max && x > k->grf_max) zrt::grf_refuse(k, x);  // (ARC_GRF)
   if (zeKernelSetGroupSize(k->k, x, 1, 1) == ZE_RESULT_SUCCESS) {
     k->gx = x, k->gy = 1, k->gz = 1;
     return true;
@@ -1635,6 +1944,8 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     for (int d = 0; d < 3; ++d)
       while (ls[d] > 1 && gs[d] % ls[d]) --ls[d];
   }
+  if (k->grf_ovr > 0 && (k->alt || k->grf_own) && k->grf_max && ls[0] * ls[1] * ls[2] > k->grf_max)  // (ARC_GRF: a group too big for it)
+    zrt::grf_refuse(k, ls[0] * ls[1] * ls[2]);
   if (ls[0] != k->gx || ls[1] != k->gy || ls[2] != k->gz) {
     ZE_CHECK(zeKernelSetGroupSize(k->k, ls[0], ls[1], ls[2]));
     k->gx = ls[0], k->gy = ls[1], k->gz = ls[2];
@@ -1725,10 +2036,19 @@ inline cl_int clReleaseKernel(cl_kernel k) {
     gpufail::last_kernel.compare_exchange_strong(nm, nullptr);  // (nor the failsafe's message)
   }
   zeKernelDestroy(k->k);
+  if (k->alt) zeKernelDestroy(k->alt);
   delete k;
   return CL_SUCCESS;
 }
-inline cl_int clReleaseProgram(cl_program p) { if (p) { zeModuleDestroy(p->m); delete p; } return CL_SUCCESS; }
+inline cl_int clReleaseProgram(cl_program p) {
+  if (p) {
+    for (ZProg* a : p->grf_alt) clReleaseProgram(a);  // (ARC_GRF's builds of it)
+    clReleaseProgram(p->narrow);
+    zeModuleDestroy(p->m);
+    delete p;
+  }
+  return CL_SUCCESS;
+}
 inline cl_int clReleaseCommandQueue(cl_command_queue) { return CL_SUCCESS; }
 inline cl_int clReleaseContext(cl_context) { return CL_SUCCESS; }
 
@@ -1736,6 +2056,18 @@ struct ClRt {
   std::string device_id, cache_dir;
   bool sg8 = true;  // (sub-groups of 8 lanes: Xe-LPG yes; Xe2 / Xe3 (Lunar Lake, Battlemage, Panther Lake) only 16 / 32)
   bool soft_fail = false;  // (a failed compile, module or kernel creation throws instead of ending the process: XMX check)
+  // (the rebuild on spill: each distinct source of a 128-register program, kept once, zrt::spill_rebuild_on)
+  std::mutex src_mu;
+  std::unordered_map<uint64_t, std::shared_ptr<const std::string>> src_kept;
+  std::shared_ptr<const std::string> src_keep(const std::string& src) {
+    std::lock_guard<std::mutex> g(src_mu);
+    std::shared_ptr<const std::string>& s = src_kept[fnv1a(src)];
+    if (!s || *s != src) {
+      if (s) return std::make_shared<const std::string>(src);  // (a hash collision: its own copy)
+      s = std::make_shared<const std::string>(src);
+    }
+    return s;
+  }
   bool xmx = false;  // (the driver offers DPAS: Xe2 / Xe3, Arrow Lake H; the engine still checks it, Engine::xmx_check)
   bool block2d = false;  // (cl_intel_subgroup_2d_block_io: 2D block loads, Xe2 / Xe3; zero/xe2/engine_xe2.h ARC_GEMM_2D)
   bool i64max = false;  // (cl_khr_int64_base_atomics and _extended_atomics: the output head's own argmax, engine_compact.h)
@@ -1830,7 +2162,7 @@ struct ClRt {
       //  batch_default_for, on Windows and Linux. Until 2026-11-21 (release .21.06) this line was Windows-only, so
       //  .21.05's Linux default reached only a split model's other GPUs: one A750 stayed unbatched, hakangit, #72)
       // (only from GPU 0's own engine: a layer split's stage on another kind reads its own sg8 here)
-      if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) zrt::dev0.batch_def = sg8 && have0 && !(p0.flags & 1u) ? 64 : 0;
+      if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) zrt::dev0.batch_def = have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8) : 0;
     }
     {  // CL_DEVICE_EXTENSIONS: DPAS from OpenCL C (Engine::xmx_check decides whether it is used); ARC_NO_XMX=1: off
       std::string ext(16384, '\0');
@@ -1876,6 +2208,18 @@ struct ClRt {
   static int& split_gpus() {
     static int n = 1;
     return n;
+  }
+  // Whether this run wants Level Zero Sysman (ZES_ENABLE_SYSMAN): only a layer split's auto VRAM shares read it (the
+  // cross-process free VRAM through zesMemoryGetState, issue #163), so runz and the server ask for it there alone;
+  // a user's own ZES_ENABLE_SYSMAN is never touched
+  static bool& use_sysman() {
+    static bool on = false;
+    return on;
+  }
+  // the env var before the process's first zeInit (Sysman cannot be turned on after it): ze_start's, or the server's
+  // earlier NPU zeInit(0)
+  static void enable_sysman() {
+    if (use_sysman() && !getenv("ZES_ENABLE_SYSMAN")) plat::set_env("ZES_ENABLE_SYSMAN", "1");
   }
   // A split's GPU order from the GPUs' host links (issue #113; the ranking and its cache: src/gpu_order.h). Only the
   // first n GPUs of the driver's list (the ones the split takes, or those ZE_AFFINITY_MASK leaves) are ordered, never
@@ -1975,6 +2319,7 @@ struct ClRt {
     //  on the card that hung included: a call that blocks there ends the process with code 3, as the marker would have)
     if (!gpufail::pending_probe.empty()) probe_watchdog(true);
     if (!ze_load()) { zlog::eprintf("cannot load ze_loader.dll (Level Zero)\n"); return false; }
+    enable_sysman();  // (Sysman on before zeInit, only where it is wanted: enable_sysman)
     ZE_CHECK(zeInit(1));
     // the first driver whose device is a GPU (zeInit(1) lists GPU drivers only; after a zeInit(0) of the NPU
     // experiment, ARC_NPU=1, the NPU's driver is listed too and could come first)
@@ -2258,7 +2603,13 @@ struct ClRt {
   }
 
   // The native binary for (source, options): from the shared kernel cache, else compiled by OpenCL and saved there.
-  cl_program build(const std::string& src, const std::string& opts) {
+  // grf_raw: opts' register file as given (ARC_GRF's per-kernel builds, kernel()); else ARC_GRF's all= applies.
+  // soft_in: a failure throws (as soft_fail), for the rebuild on spill, whose failure keeps the build it had
+  cl_program build(const std::string& src, const std::string& opts_in, bool grf_raw = false, bool soft_in = false) {
+    const bool soft = soft_in || soft_fail;
+    const zrt::GrfSpec& grf = zrt::grf_spec();
+    const std::string opts = !grf_raw && grf.all && zrt::grf_of(opts_in) != grf.all && (grf.all == 128 || zrt::grf_256_ok())
+                                 ? zrt::grf_set(opts_in, grf.all) : opts_in;
     // (a sign of life for a split model's waits, as an expert read is: its start and its end counted (zero/io_beat.h),
     //  so a shard compiling a program, the first pass after an update, is slow, not hung. 4 Pro B60s' first runz after
     //  an update gave up at the first chunk, "no sum completed for 120 s", while the shards compiled; PR #100)
@@ -2293,7 +2644,7 @@ struct ClRt {
         std::string log(ln, 0);
         zrt::rcl::getProgramBuildInfo(prog, cldev, 0x1183, ln, log.data(), nullptr);
         zrt::rcl::releaseProgram(prog);
-        if (soft_fail) throw std::runtime_error("kernel build failed: " + log.substr(0, 200));
+        if (soft) throw std::runtime_error("kernel build failed: " + log.substr(0, 200));
         zlog::eprintf("build log:\n%s\n", log.c_str());
         CL_CHECK(err);
       }
@@ -2308,6 +2659,7 @@ struct ClRt {
       uint8_t* bp = bin.data();
       zrt::rcl::getProgramInfo(prog, 0x1166, sizeof(bp), &bp, nullptr);
       zrt::rcl::releaseProgram(prog);
+      loadp::kernel_compiled();  // (the server's warm-up counts them in its progress line, src/load_progress.h)
       if (!path.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(cache_dir, ec);
@@ -2333,6 +2685,18 @@ struct ClRt {
     p->bin_bytes = bin.size();
     p->indirect = opts.find("-DXCACHE") != std::string::npos;
     p->opts = opts;
+    if (!grf.by_name.empty()) p->src = src;  // (ARC_GRF's per-kernel list: built again at the other register file)
+    if (opts != opts_in) {  // (ARC_GRF=all= changed the register file: the engine's own build made if a launch is refused)
+      p->src = src;
+      p->own_opts = opts_in;
+      p->grf_rt = this;
+      p->grf_rebuild = [](void* rt, ZProg* q) -> ZProg* { return ((ClRt*)rt)->build(q->src, q->own_opts, true); };
+    }
+    // (the rebuild on spill: the source kept for a 128-register program and for one with a narrower form; ARC_GRF=all=
+    //  decides the register file alone)
+    if (zrt::spill_rebuild_on() && !grf.all && p->src.empty() &&
+        ((zrt::grf_of(opts) == 128 && !zrt::grf_xe_lp()) || zrt::narrow_form("", opts)))
+      p->src_keep = src_keep(src);
     ze_module_build_log_handle_t log = nullptr;
     const ze_result_t r = zeModuleCreate(zrt::C(), zrt::D().dev, &md, &p->m, &log);
     if (r != ZE_RESULT_SUCCESS && cached) {  // a damaged cache file: compiled again from the source
@@ -2351,7 +2715,7 @@ struct ClRt {
       zeModuleBuildLogGetString(log, &ln, s.data());
       if (log) zeModuleBuildLogDestroy(log);  // (before the throw: it was left behind on a soft failure)
       delete p;
-      if (soft_fail) throw std::runtime_error("zeModuleCreate failed: " + s.substr(0, 200));
+      if (soft) throw std::runtime_error("zeModuleCreate failed: " + s.substr(0, 200));
       zlog::eprintf("zeModuleCreate failed 0x%x: %s\n", r, s.c_str());
       fflush(stderr);
       _Exit(1);
@@ -2359,7 +2723,129 @@ struct ClRt {
     if (log) zeModuleBuildLogDestroy(log);
     return p;
   }
-  cl_kernel kernel(cl_program prog, const char* name) {
+  // The rebuild on spill (zrt::spill_rebuild_on): k, just made from prog at 128 registers, spills with this driver: its
+  // program built again at 256 (once a program, from the source it kept; the kernel cache holds that build under its
+  // own options, so a cached 128 build is still checked here every run), and k made from it, with the 128 build kept
+  // as k->alt for a launch the 256 build cannot take (ARC_GRF's failsafe, zrt::grf_refuse). Kept only if the 256 build
+  // spills less. Then, where it still spills, its narrower form if it has one (zrt::narrow_form): built once a program,
+  // used if it spills less, at the register file the kernel ended with. Said once a kernel and options
+  void spill_rebuild(ZKernel* k, ZProg* prog) {
+    if (!prog->src_keep && prog->src.empty()) return;  // (no source kept: the rule off, or nothing to do: build())
+    // (ARC_GRF decides this one: its name, or all=)
+    if (k->grf_ovr || k->grf_own || zrt::grf_spec().all || !zrt::spill_rebuild_on()) return;
+    const std::string& src = prog->src.empty() ? *prog->src_keep : prog->src;
+    const auto props = [](ze_kernel_handle_t h, ze_kernel_properties_t& p) {
+      p = ze_kernel_properties_t{};
+      p.stype = ZE_STYPE_KERNEL_PROPERTIES;
+      return zeKernelGetProperties(h, &p) == ZE_RESULT_SUCCESS;
+    };
+    const auto make = [&](ZProg* q, ze_kernel_handle_t& nk, ze_kernel_properties_t& np) {
+      ze_kernel_desc_t kd{ZE_STYPE_KERNEL_DESC, nullptr, 0, k->name.c_str()};
+      nk = nullptr;
+      if (zeKernelCreate(q->m, &kd, &nk) != ZE_RESULT_SUCCESS) return false;
+      if (!props(nk, np)) { zeKernelDestroy(nk); return false; }
+      return true;
+    };
+    static std::mutex mu, smu;
+    static std::set<std::string> said;
+    const auto say_once = [&](const std::string& key) {
+      std::lock_guard<std::mutex> g(smu);
+      return said.insert(key + "|" + device_id).second;
+    };
+    ze_kernel_properties_t kp{};
+    const bool test = zrt::spill_rebuild_test();
+    if (!props(k->k, kp) || (!kp.spillMemSize && !test)) return;
+    uint32_t sp = kp.spillMemSize ? kp.spillMemSize : 1;  // (the test mode's 1 for a kernel that does not spill)
+    // (a build is kept if it spills less; in the test mode if it spills no more)
+    const auto better = [&](uint32_t s) { return test ? s <= kp.spillMemSize : s < sp; };
+    ZProg* cur = prog;
+    // 1. at 128 registers: the build at 256
+    if (zrt::grf_of(prog->opts) == 128 && !zrt::grf_xe_lp()) {
+      ZProg* a = nullptr;
+      {
+        std::lock_guard<std::mutex> g(mu);
+        ZProg*& a256 = prog->grf_alt[1];
+        if (!a256) {
+          try {
+            a256 = build(src, zrt::grf_set(prog->opts, 256), true, true);
+          } catch (const std::exception& e) {
+            LOG_WRN("inferzero: kernel %s spills %u bytes per thread at 128 registers; its build at 256 failed (%s), "
+                    "kept at 128\n", k->name.c_str(), kp.spillMemSize, e.what());
+          }
+        }
+        a = a256;
+      }
+      ze_kernel_handle_t nk = nullptr;
+      ze_kernel_properties_t np{};
+      if (a && make(a, nk, np)) {
+        if (!better(np.spillMemSize)) {
+          zeKernelDestroy(nk);  // (no better at 256: the 128 build stays)
+        } else {
+          if (a->indirect) zeKernelSetIndirectAccess(nk, 7);
+          k->alt = k->k;
+          k->k = nk;
+          k->grf_ovr = 256;
+          k->grf_max = np.maxNumSubgroups * (np.requiredSubgroupSize ? np.requiredSubgroupSize : np.maxSubgroupSize);
+          k->spill_rb = true;
+          k->opts = a->opts;
+          if (say_once(k->name + "|" + prog->opts))
+            LOG_INF("inferzero: kernel %s spills %u bytes per thread at 128 registers with this driver: rebuilt at 256 "
+                    "(%u there; build options: %s)\n", k->name.c_str(), sp, np.spillMemSize, prog->opts.c_str());
+          sp = np.spillMemSize ? np.spillMemSize : test ? 1 : 0;
+          cur = a;
+        }
+      }
+    }
+    // 2. still spilling: the narrower form, at the register file the kernel ended with
+    const char* nd = zrt::narrow_form(k->name, cur->opts);
+    if (!sp || !nd) return;
+    ZProg* n = nullptr;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      if (!cur->narrow) {
+        try {
+          cur->narrow = build(src, cur->opts + " " + nd, true, true);
+        } catch (const std::exception& e) {
+          LOG_WRN("inferzero: kernel %s spills %u bytes per thread; its narrower form (%s) failed to build (%s)\n",
+                  k->name.c_str(), sp, nd, e.what());
+        }
+      }
+      n = cur->narrow;
+    }
+    ze_kernel_handle_t nk = nullptr;
+    ze_kernel_properties_t np{};
+    if (!n || !make(n, nk, np)) return;
+    if (!better(np.spillMemSize)) {
+      zeKernelDestroy(nk);  // (no better: the kernel stays, and its spill is said below as before)
+      return;
+    }
+    if (n->indirect) zeKernelSetIndirectAccess(nk, 7);
+    zeKernelDestroy(k->k);  // (the build it replaces; k->alt, a 128 build kept for ARC_GRF's failsafe, stays)
+    k->k = nk;
+    if (k->spill_rb)
+      k->grf_max = np.maxNumSubgroups * (np.requiredSubgroupSize ? np.requiredSubgroupSize : np.maxSubgroupSize);
+    k->opts = n->opts;
+    if (say_once(k->name + "|" + cur->opts + "|narrow"))
+      LOG_INF("inferzero: kernel %s spills %u bytes per thread with this driver: its narrower form %s used (%u there, "
+              "the same results; build options: %s)\n", k->name.c_str(), sp, nd, np.spillMemSize, cur->opts.c_str());
+  }
+  cl_kernel kernel(cl_program prog0, const char* name) {
+    // (ARC_GRF's per-kernel list: this kernel from its program built again at the register file named, and the
+    //  program's own build kept as k->alt, zrt::grf_spec)
+    cl_program prog = prog0;
+    int grf_want = 0;
+    if (!prog0->src.empty()) {
+      const auto& bn = zrt::grf_spec().by_name;
+      const auto it = bn.find(name);
+      if (it != bn.end() && it->second != zrt::grf_of(prog0->opts) && (it->second == 128 || zrt::grf_256_ok())) {
+        static std::mutex mu;
+        std::lock_guard<std::mutex> g(mu);
+        ZProg*& a = prog0->grf_alt[it->second == 256 ? 1 : 0];
+        if (!a) a = build(prog0->src, zrt::grf_set(prog0->opts, it->second), true);
+        prog = a;
+        grf_want = it->second;
+      }
+    }
     ZKernel* k = new ZKernel{};
     k->name = name;
     k->opts = prog->opts;
@@ -2371,11 +2857,28 @@ struct ClRt {
       zlog::eprintf("zeKernelCreate(%s) failed 0x%x\n", name, r);
       exit(1);
     }
+    if (grf_want) {
+      if (zeKernelCreate(prog0->m, &kd, &k->alt) != ZE_RESULT_SUCCESS) k->alt = nullptr;
+      if (k->alt && prog0->indirect) zeKernelSetIndirectAccess(k->alt, 7);
+      ze_kernel_properties_t kp{};
+      kp.stype = ZE_STYPE_KERNEL_PROPERTIES;
+      if (zeKernelGetProperties(k->k, &kp) == ZE_RESULT_SUCCESS)
+        k->grf_max = kp.maxNumSubgroups * (kp.requiredSubgroupSize ? kp.requiredSubgroupSize : kp.maxSubgroupSize);
+      k->grf_ovr = grf_want;
+    } else if (!prog->own_opts.empty()) {  // (ARC_GRF=all=: the same failsafe, its own build made only if needed)
+      ze_kernel_properties_t kp{};
+      kp.stype = ZE_STYPE_KERNEL_PROPERTIES;
+      if (zeKernelGetProperties(k->k, &kp) == ZE_RESULT_SUCCESS)
+        k->grf_max = kp.maxNumSubgroups * (kp.requiredSubgroupSize ? kp.requiredSubgroupSize : kp.maxSubgroupSize);
+      k->grf_ovr = zrt::grf_of(prog->opts);
+      k->grf_own = prog;
+    }
     // The expert kernels (-DXCACHE) reach memory that is not one of their arguments (each expert's address comes from
     // a table): with indirect access the driver keeps every allocation resident for them; without it an expert in a
     // piece of the cache that Windows had paged out was a page fault ("device lost" now and then, in the server).
     // Only for them: on every kernel it made the driver touch every allocation per launch (27B: slower).
     if (prog->indirect) zeKernelSetIndirectAccess(k->k, 7 /* device | host | shared */);
+    spill_rebuild(k, prog);
     // (ARC_ZE_KPROPS=1: every kernel's private and spill memory. Since 2026-11-24 a spill is said by default, one warning
     //  a kernel and build options, so every contributor's log shows one without being asked (the user: "make sure no
     //  register spills"; the laptop builds nothing now, so the users' own compilers are the check); ARC_ZE_KPROPS=0

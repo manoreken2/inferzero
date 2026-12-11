@@ -3,9 +3,11 @@
 
   void alloc_buffers() {
     const size_t M = max_chunk;
+    // (GPU 0 of a split with --mtp: the MTP layer runs on the model's whole head / FFN counts, so its scratch is that large)
+    const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
     const int maxK = aq_max_k();
-    const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : hp.n_head * hp.head_dim * 2 + 2 * hp.n_head_kv * hp.head_dim;
-    const int big_w = std::max({hp.conv_dim(), 2 * hp.n_ff, ldq});
+    const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
+    const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
     x_ = buf(M * hp.hce() * 4);
     aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
@@ -15,7 +17,7 @@
       hc_gate_ = buf(M * hp.hce() * 4);
       hc_lo_ = buf(M * (size_t)std::max(layers_[0].hc_down[0].N, out_hc_down_.N) * 4);
       hco_ = buf(M * hp.n_embd * 4);
-      if (hp.ple_layer >= 0) {
+      if (has_ple()) {
         ple_emb_ = buf(M * hp.n_embd * 4);
         hc_bak_ = buf(conv_bytes() - ple_hist_off());
         ple_sv_ = buf((size_t)(1 + kMaxDrafts) * hp.hce() * 4);
@@ -23,8 +25,8 @@
         if (!opt.dry) {  // the PLE conv history inside the PLE layer's recurrent state (see conv_bytes)
           cl_buffer_region r{ple_hist_off(), (size_t)ple_hist() * hp.hce() * 4};
           cl_int err;
-          ple_hist_ = clCreateSubBuffer(layers_[hp.ple_layer].conv_state, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION,
-                                        &r, &err);
+          ple_hist_ = clCreateSubBuffer(layers_[ple_local()].conv_state, CL_MEM_READ_WRITE,
+                                        CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
           CL_CHECK(err);
           mems_.push_back(ple_hist_);
         }
@@ -32,11 +34,12 @@
     }
     // (QSA: Flash Next's and the QSA 27B's indexer buffers. Inside the Flash Next block before 2026-11-21, so a dense
     //  model's indexer GEMM wrote through a buffer never made: the QSA 27B's KL 3.26 with every block selected)
-    if (hp.n_qsa) {
+    if (stage_qsa_count() > 0) {
       qsa_ixo_ = buf(M * (size_t)(1 + hp.qsa_heads) * hp.qsa_dim * 4);
       qsa_qx_ = buf(M * (size_t)hp.qsa_heads * hp.qsa_dim * 4);
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
+      if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
       if (hp.qsa_own) qsa_bak_ = buf(conv_bytes() - qsa_tail_off(0));  // (the QSA 27B's tails, see qsa_spec_save)
     }
     asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
@@ -47,7 +50,7 @@
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time
     // (Qwen3.6 35B, 2048-token chunks: 167 MB, ~18K tokens of context)
     const size_t z_bytes = std::max<size_t>(M * hp.ssm_d_inner * 4, 64);
-    const int nhd = hp.ds41 ? 16 : hp.n_head * hp.head_dim;  // (DeepSeek-V4.1: no Qwen attention buffers)
+    const int nhd = hp.ds41 ? 16 : nh_a * hp.head_dim;  // (DeepSeek-V4.1: no Qwen attention buffers)
     const size_t cv_bytes = (std::max<size_t>(M * hp.conv_dim() * 4, 64) + 4095) / 4096 * 4096,
                  o_bytes = (M * std::max(hp.ssm_d_inner, nhd) * 4 + 4095) / 4096 * 4096,
                  qr_bytes = M * nhd * 4;
@@ -96,16 +99,16 @@
     }
     gb_ = buf(std::max<size_t>(M * 2 * hp.ssm_nv * 4, 64));
     qi_ = buf(M * nhd);
-    if (frows_) qf_ = buf(M * hp.n_head * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
-    qsc_ = buf(M * hp.n_head * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
-    if (hp.hc && !opt.attn_int8) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (hp.head_dim + 2) * 4);
+    if (frows_) qf_ = buf(M * nh_a * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
+    qsc_ = buf(M * nh_a * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
+    if (hp.hc && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
     if (hp.swa_rings) {  // (RoPE tables per layer type: sliding / global)
       rope_tab_[0] = buf(M * (hp.hd_swa / 2) * 8);
       rope_tab_[1] = buf(M * (hp.hd_full / 2) * 8);
     }
     if (hp.qwen3) rope_tab_[1] = buf(M * (hp.head_dim / 2) * 8);  // (Qwen3 dense: attn_prep_g with the table)
     // decode key-split partials: up to 4 rows x splits (small splits only while splits * sub-groups < 512)
-    apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4);
+    apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4);
     // rows of a speculative verification pass or a batched pass over the slots
     // (DFlash2's head writes block - 1 draft rows whatever the drafts kept)
     batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1}));
@@ -145,6 +148,10 @@
         q2m_hq_ = S * F;
         q2m_sc_ = S * (F / 32) * 4;
         mh2_ = buf(S * F * 4);
+        // (the per-16 sums of ARC_MOE_Q2_DOWN, S x F / 8 bytes: 4 MiB at 4,096-token chunks of 8 experts and F 512;
+        //  only where that path can run, the switch or the kind's default on: no VRAM for it otherwise)
+        const char* q2dn_e = getenv("ARC_MOE_Q2_DOWN");
+        if (q2dn_e ? atoi(q2dn_e) != 0 : gemm_defaults().moe_q2_down) msum_ = buf(S * (F / 16) * 2 * 2);
       }
       // (the shared expert's output; Inkling 2 has none and sums its experts into ink_mo_ (engine_moe.h): 64 bytes,
       //  not ~9 KB a chunk token, 2026-12-02)
@@ -155,6 +162,12 @@
         gmoe_ = buf(M * hp.n_embd * 4);
       }
       mtstart_ = buf((NE + 1) * 4);
+      // (moe_rg's XMX form in tiles of 32 / 64 slots, ARC_MOE_RG_TM: their own tile list from moe_scan -DTM2; only then,
+      //  (1 + 3 x (S / 32 + NE)) x 4 bytes: ~6 KiB at 16K slots)
+      if (hp.moe_std && moe_rg_tm_want() != 16) {
+        mtiles2_ = buf((1 + 3 * (S / moe_rg_tm_want() + NE)) * 4);
+        mtstart2_ = buf((NE + 1) * 4);
+      }
       fill(mcount_, NE * 4);
       if (moe_gemm_ok()) {
         static const int g_env = getenv("ARC_MOE_G") ? atoi(getenv("ARC_MOE_G")) : 64;
@@ -221,7 +234,7 @@
       lm_seg_ = lm_seg_for(ctx);
       const size_t rows = (size_t)lm_seg_ + max_chunk;
       x_all_ = buf(rows * hp.hce() * 4);
-      cl_mem ple_all = hp.ple_layer >= 0 ? buf(rows * hp.n_embd * 4) : nullptr;
+      cl_mem ple_all = has_ple() ? buf(rows * hp.n_embd * 4) : nullptr;
       for (size_t r0 = 0; r0 + max_chunk <= rows; r0 += max_chunk) {
         cl_buffer_region reg{r0 * hp.hce() * 4, (size_t)max_chunk * hp.hce() * 4};
         cl_int err;
@@ -239,7 +252,7 @@
     }
     fill(x_, M * hp.hce() * 4);
     logits_host_.resize(n_logits());
-    if (has_mtp) spec_logits_host_.resize((size_t)hp.n_vocab * (1 + max_drafts()));
+    if (has_mtp || copy_on() || opt.mtp) spec_logits_host_.resize((size_t)n_logits() * (1 + max_drafts()));
     x_host_.resize(M * hp.hce());
   }
   // the layer-major residual stream (x_all_) is made: a model whose prompts can go layer by layer (engine.h forward).

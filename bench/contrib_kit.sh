@@ -277,7 +277,7 @@ if [ $SELFTEST = 1 ]; then
   check "Driver D jo on DESKTOP-AB1" "Driver D jo on <host>"
   # (step S's sets by the launcher's rules, as the .ps1's self-test: the function is further down, read from this file)
   eval "$(sed -n '/^spill_sets() {/,/^}/p' "$0")"
-  for case in "igpu-xe-lpg|dense mtp h8|a 125H's 4B|8|13" "b-series|moe moe_std|a B60's 35B|9|15"; do
+  for case in "igpu-xe-lpg|dense mtp h8|a 125H's 4B|9|13" "b-series|moe moe_std|a B60's 35B|9|15"; do
     IFS='|' read -r cp cw cn cs ck <<< "$case"
     all=$(FULL=0 spill_sets "$cp" "$cw")
     ns=$(printf '%s\n' "$all" | grep -v '^#skip' | awk -F'\t' '!seen[$1]++' | grep -c .)
@@ -481,6 +481,9 @@ proof() {  # MODEL
 # is a line "#skip<TAB>NAME<TAB>why"
 spill_sets() {  # PC_WORDS MODEL_WORDS: one line a set, NAME<TAB>ENV (k=v ..., or - for the defaults)
   printf 'defaults\t-\n'
+  # (a model with MTP: the defaults with --mtp too, so the drafter's own forms are scanned: the scan loads the MTP head
+  #  only with --mtp, and a 140T owner's only spill warnings came from serverz --mtp; #127, #131 item 6)
+  case " $2 " in *" mtp "*) printf 'defaults --mtp\t-\n' ;; esac
   awk -F'\t' -v pc=" $1 " -v mw=" $2 " '
     function or_join(arr, k,   s, i) { s = arr[1]; for (i = 2; i <= k; i++) s = s (i == k ? " or " : ", ") arr[i]; return s }
     function opt_def(d) { sub(/^ +/, "", d); if (d ~ /^off([^A-Za-z0-9_]|$)/) return "off"; if (d ~ /^on([^A-Za-z0-9_]|$)/ && d !~ /^on *:/) return "on"; return "auto" }
@@ -590,7 +593,10 @@ spill_scan() {  # MODEL
     echo "  [step S, set $si of $n: $name]"
     # (the depth pass, the forms past 16K, with the defaults only: a switch set's run is the load and the short passes.
     #  The other sets --spill-dry: their passes' kernels made, not run)
+    #  The --mtp set runs its passes, without the depth pass (the defaults' run has those forms): the drafting passes
+    #  read the drafts back, so they are not made dry)
     if [ "$name" = defaults ]; then sa=(--spill-scan); sa2=(--spill-scan --spill-depth 0 --spill-no-batch)
+    elif [ "$name" = "defaults --mtp" ]; then sa=(--spill-scan --spill-depth 0 --mtp); sa2=(--spill-scan --spill-depth 0 --spill-no-batch --mtp)
     else sa=(--spill-scan --spill-depth 0 --spill-dry); sa2=(--spill-scan --spill-depth 0 --spill-no-batch --spill-dry); fi
     if [ "$envs" = - ]; then
       o=$(bash "$GUARD" --timeout "$STEP_LIMIT" -- "$RUNZ" "$m" "${sa[@]}" 2>&1); code=$?

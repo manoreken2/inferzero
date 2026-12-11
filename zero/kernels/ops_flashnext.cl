@@ -657,6 +657,47 @@ __kernel void qsa_q(__global const float* ixo, int ldx, int pos0, __global const
 #pragma unroll
   for (int j = 0; j < QJ; ++j) qx[((size_t)m * QH + hh) * QD + lane + 16 * j] = v[j];
 }
+#ifndef QSA_PRE
+// qsa_q and qsa_tail in one launch (step 2 of the decode attention, 2026-12-09): groups 0 .. QH - 1 of each row as
+// qsa_q; group QH of row 0 keeps the tail as qsa_tail (copies only without -DQSA_PRE: the same values), a lane's dims
+// d = lane + 16 j. The other rows' group QH returns. grid (16 * (QH + 1), T), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global const float* qn, float eps, float theta_scale,
+                     int n_rot, __global float* qx, int rope_shift, __global const int* rpos, int use_rpos, int4 sect,
+                     int T, __global float* tail) {
+  const int m = get_global_id(1), hh = get_group_id(0), lane = get_sub_group_local_id();
+  if (hh == QH) {
+    if (m != 0) return;
+    const int t0 = pos0 / QR * QR, n0 = (pos0 + T) / QR * QR;
+    if (lane == 0 && n0 >= pos0 && n0 < pos0 + T) {  // (qsa_pool read the old ones in an earlier launch)
+      const int3 rp = qsa_row_pos(pos0, n0 - pos0, rope_shift, rpos, use_rpos);
+      __global int* td = QSA_TAIL_POS(tail);
+      td[0] = rp.x - n0;
+      td[1] = rp.y - n0;
+      td[2] = rp.z - n0;
+    }
+    float h[QR][QJ];
+    for (int i = 0; i < QR - 1; ++i) {
+      const int p = n0 + i;
+#pragma unroll
+      for (int j = 0; j < QJ; ++j) {
+        const int d = lane + 16 * j;
+        h[i][j] = p >= pos0 + T ? 0.0f : p >= pos0 ? ixo[(size_t)(p - pos0) * ldx + d] : tail[(p - t0) * QD + d];
+      }
+    }
+    for (int i = 0; i < QR - 1; ++i)
+#pragma unroll
+      for (int j = 0; j < QJ; ++j) tail[i * QD + lane + 16 * j] = h[i][j];
+    return;
+  }
+  float v[QJ];
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) v[j] = ixo[(size_t)m * ldx + QD + hh * QD + lane + 16 * j];
+  qsa_norm_rope(v, qn, eps, qsa_row_pos(pos0, m, rope_shift, rpos, use_rpos), theta_scale, n_rot, sect);
+#pragma unroll
+  for (int j = 0; j < QJ; ++j) qx[((size_t)m * QH + hh) * QD + lane + 16 * j] = v[j];
+}
+#endif
 // scores of rows r0 .. r0 + R - 1 against the blocks they see (else -1). grid (blocks rounded to 64, R), local (64, 1).
 __kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc, int lds) {
   const int b = get_global_id(0), i = get_global_id(1), m = r0 + i, nv = (pos0 + m + 1) / QR;
@@ -730,7 +771,18 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
 // the mask of row r0 + i: its top `ntop` visible blocks (ties: the lower blocks), all of them when it sees no more.
 // Exact selection by a radix select on the score bits (scores >= 0, so their bits sort as the values). mask
 // [M][qmw] words, bit b = block b. grid (256, R), local (256, 1).
-__kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw) {
+// -DQSA_LIST (up to 8 rows, the attention plan's qsl, 2026-12-09): also the row's tiles of 16 keys that hold a key
+// the attention sees, in order, for attn_fa -DFA_QLIST's split: tl[row * tls] the count, then the tile indices. The
+// complete blocks' tiles from the mask bits this work-group writes, then every tile of the incomplete tail (always
+// seen; a tile across the last complete block's end counts as the tail's). The mask is written as before
+#ifndef QSA_LW
+#define QSA_LW 8  // (a thread's mask words at most: 256 x 8 x 32 blocks)
+#endif
+__kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw
+#ifdef QSA_LIST
+                         , __global int* tl, int tls
+#endif
+                         ) {
   const int i = get_group_id(1), m = r0 + i, lid = get_local_id(0), nv = (pos0 + m + 1) / QR;
   __global const uint* su = (__global const uint*)(sc + (size_t)i * lds);
   __local uint hist[256];
@@ -768,7 +820,20 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
   if (!all)
     for (int b = w0 * 32; b < min(nv, w1 * 32); ++b) eq += su[b] == prefix;
   uint before = work_group_scan_exclusive_add(eq);
+#ifdef QSA_LIST
+  // (each word's seen tiles as a bit mask, QSA_TPW tiles of QSA_BPT blocks a word, built as the word is: counted by
+  //  popcount, written by ctz. Step 2, 2026-12-09: step 1 scanned each tile's blocks twice, and qsa_select took
+  //  46 -> 59 ms / 64 tokens on the 125H at 4K with the list; the same list)
+#define QSA_BPT (16 / QR)
+#define QSA_TPW (32 / QSA_BPT)
+  uint tmk[QSA_LW];
+  const int pos = pos0 + m, tb = (nv * QR + (nv * QR > pos ? 15 : 0)) / 16;  // (the tail's first tile, see below)
+  int cnt = 0;
+  for (int jw = 0; jw < w1 - w0; ++jw) {  // (w1 - w0 <= QSA_LW: the host's rule)
+    const int w = w0 + jw;
+#else
   for (int w = w0; w < w1; ++w) {
+#endif
     uint bits = 0;
     for (int j = 0; j < 32; ++j) {
       const int b = w * 32 + j;
@@ -787,7 +852,41 @@ __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, in
       bits |= (take ? 1u : 0u) << j;
     }
     mask[(size_t)m * qmw + w] = bits;
+#ifdef QSA_LIST
+    {
+      // (a word holds 32 blocks, 32 x QR keys, a multiple of 16: a tile never crosses two threads' words. Bits past
+      //  nv are 0, so a tile's blocks past the last whole block add nothing)
+      uint t = 0;
+#pragma unroll
+      for (int q = 0; q < QSA_TPW; ++q) t |= ((bits >> (q * QSA_BPT)) & ((1u << QSA_BPT) - 1u)) != 0u ? 1u << q : 0u;
+      // (tiles from tb on: the tail's, each holding a key past the last whole block, listed below. Where the row's
+      //  keys end on a block boundary (nv x QR = pos + 1) there is no such key: the last tile's blocks are all in the
+      //  mask, so it is listed only if one of them is selected; the qsl check found it listed always, 2026-12-09)
+      const int tw = w * QSA_TPW;
+      if (tb <= tw) t = 0;
+      else if (tb - tw < QSA_TPW) t &= (1u << (tb - tw)) - 1u;
+      tmk[jw] = t;
+      cnt += popcount(t);
+    }
+#endif
   }
+#ifdef QSA_LIST
+  {
+    int at = work_group_scan_exclusive_add(cnt);
+    const int total = work_group_reduce_add(cnt), ntail = pos / 16 + 1 - tb;
+    __global int* row = tl + (size_t)m * tls;
+    for (int jw = 0; jw < w1 - w0; ++jw) {
+      uint t = tmk[jw];
+      const int tw = (w0 + jw) * QSA_TPW;
+      while (t) {
+        row[1 + at++] = tw + (int)ctz(t);
+        t &= t - 1u;
+      }
+    }
+    for (int j = lid; j < ntail; j += 256) row[1 + total + j] = tb + j;
+    if (lid == 0) row[0] = total + ntail;
+  }
+#endif
 }
 
 

@@ -21,14 +21,20 @@
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	426	161	538	-	2 3 1 8 7	7119680	3740218176	1860
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	426	161	538	-	2 3 1 8 7	9081344	4945033728	1810
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	837	321	1522	-	2 3 1 8 7	22700544	17458740864	4010
-Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	632	241	1232	-	2 3 1 4 6 8 7	4492544	1989357824	2200
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	592	241	1232	-	2 3 1 4 6 8 7	4492544	1989357824	2200
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1387	385	2341	-	1 2 3 4 6 8 7	3977216	1763462944	5830
 # Qwen4-35B-A3B: measured 2026-12-04 on step 0's path (c39c52ac, the reference port; Flash Next's floor rule: 10 a layer,
 # 2 for the per-layer embeddings, 1 for the head). Its activation bytes since 2026-12-05 count its f32 / BF16 products
 # too (the f32 strategy: the PLE key / value, the f32 router, gemm_ab, the HC mixers' hc_gemm_f32).
 # 2026-12-08: 892 -> 852 a token, ARC_HC_CFUSE on by default (the combine after the attention block inside the FFN
 # mixer: one launch fewer a layer, 40 layers); the 512 chunk unchanged (CFUSE takes single tokens only).
+# 2026-12-09: 852 -> 814 a token, ARC_HC_LFUSE on by default (the combine after the FFN block inside the next layer's
+# attention mixer: one launch fewer a layer but the last and the one before the PLE layer, 38); the 512 chunk unchanged.
 # 2026-12-08: the 512 chunk 1,688 -> 1,888, ARC_MOE_RG_KQ on by default on Xe-LPG (the UD file's Q4_K down sends every
 # layer through moe_rg instead of the per-tile kernels: 5 launches more a layer, and the prompt +23 % faster on this
 # laptop, pp4096 precise A B B A). The Researcher's decision at the merge of feat/kq-default.
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	852	403	1888	-	2 3 1 4 6 8 7	9093632	7887806976	3520
+# 2026-12-08: the 512 chunk 1,888 -> 2,128 and its activation bytes 7,887,806,976 -> 6,005,613,056, ARC_HC_W8 on by
+# default on Xe-LPG (the HC mixers as int8 GEMMs in two passes with their quantizers: 6 launches more a layer, and no
+# f32 activations for them; with ARC_HC_W8=0 the chunk is 1,888 / 7,887,806,976 as before). The prompt +10 % precise,
+# +7.6 % fast at pp4096 on this laptop despite the launches (fix/q4-laptop).
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	774	403	2128	-	2 3 1 4 6 8 7	9093632	6005613056	3520

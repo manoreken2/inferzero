@@ -389,6 +389,121 @@ int main() {
       }
     }
   }
+  // attn_fa's value rows as block reads (2026-12-08): on by default where the kind's entry says (Meteor Lake, the 140T,
+  // the B390, the B-series since 2026-12-08 / 09); vb=0 / 1 by hand on any GPU. Each kind against its entry, not a list
+  for (const Hw& hw : hws) {
+    gemm::AttnIn in;
+    in.kind = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8), in.dpas = false, in.integrated = hw.igpu;
+    in.hpg = 4, in.hd = 256, in.fx_hd = 256;
+    const bool def = gemm::plan_attention(in, env_of(Sw{})).fa_vb;
+    Sw on, off;
+    on.plan = "vb=1", off.plan = "vb=0";
+    std::string notes;
+    const bool hon = gemm::plan_attention(in, env_of(on), &notes).fa_vb, hoff = gemm::plan_attention(in, env_of(off), &notes).fa_vb;
+    check(def == gemm::kind_entry(in.kind).attn.fa_vb && hon && !hoff && notes.empty(),
+          std::string("attn_fa's vb, ") + hw.what + ": default " + std::to_string(def) + ", vb=1 " + std::to_string(hon) +
+              ", vb=0 " + std::to_string(hoff) + " (notes: " + notes + ")");
+  }
+  // QSA's decode split (2026-12-09): over the seen tiles by default on every kind; qsl=0 the earlier split, 2 the check
+  for (const Hw& hw : hws) {
+    gemm::AttnIn in;
+    in.kind = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8), in.integrated = hw.igpu, in.hpg = 8;
+    const int def = gemm::plan_attention(in, env_of(Sw{})).qsl;
+    int got[3];
+    const char* plans[3] = {"qsl=0", "qsl=1", "qsl=2"};
+    for (int v = 0; v < 3; ++v) {
+      Sw s;
+      s.plan = plans[v];
+      got[v] = gemm::plan_attention(in, env_of(s)).qsl;
+    }
+    check(def == 1 && got[0] == 0 && got[1] == 1 && got[2] == 2,
+          std::string("QSA's decode split, ") + hw.what + ": default " + std::to_string(def));
+    // (a tensor shard's own target, 2026-12-10: off by default, qsh=N taken within 0..512)
+    Sw a, b, c;
+    a.plan = "qsh=128", b.plan = "qsh=9999", c.plan = "qsh=-3";
+    const int q0 = gemm::plan_attention(in, env_of(Sw{})).qsh, qa = gemm::plan_attention(in, env_of(a)).qsh,
+              qb = gemm::plan_attention(in, env_of(b)).qsh, qc = gemm::plan_attention(in, env_of(c)).qsh;
+    check(q0 == 0 && qa == 128 && qb == 512 && qc == 0, std::string("QSA's shard target qsh, ") + hw.what + ": " +
+                                                         std::to_string(q0) + " / " + std::to_string(qa) + " / " +
+                                                         std::to_string(qb) + " / " + std::to_string(qc));
+    // (attn_fa's sub-groups a work-group, 2026-12-11: the kind's default (1 on Xe-LPG and Alchemist since
+    //  2026-12-11, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note)
+    const int fz0 = gemm::plan_attention(in, env_of(Sw{})).fa_fz;
+    const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG;
+    bool fz_ok = fz0 == gemm::kind_entry(in.kind).attn.fa_fz && fz0 == (fz1 ? 1 : 16);
+    for (int v : {1, 2, 4, 8, 16}) {
+      Sw s;
+      const std::string pl = "fz=" + std::to_string(v);
+      s.plan = pl.c_str();
+      std::string notes;
+      fz_ok = fz_ok && gemm::plan_attention(in, env_of(s), &notes).fa_fz == v && notes.empty();
+    }
+    for (int v : {0, 3, 32}) {
+      Sw s;
+      const std::string pl = "fz=" + std::to_string(v);
+      s.plan = pl.c_str();
+      std::string notes;
+      fz_ok = fz_ok && gemm::plan_attention(in, env_of(s), &notes).fa_fz == fz0 &&
+              notes.find("fz=" + std::to_string(v) + " left out") != std::string::npos;
+    }
+    check(fz_ok, std::string("attn_fa's fz, ") + hw.what + ": default " + std::to_string(fz0));
+    // (attn_fa's split combined by its last split, 1b: off by default on every kind; fcomb=0 / 1 taken, 2 left out)
+    const bool fc0 = gemm::plan_attention(in, env_of(Sw{})).fa_fcomb;
+    bool fc_ok = fc0 == gemm::kind_entry(in.kind).attn.fa_fcomb && !fc0;
+    for (int v : {0, 1, 2}) {
+      Sw s;
+      const std::string pl = "fcomb=" + std::to_string(v);
+      s.plan = pl.c_str();
+      std::string notes;
+      const bool got = gemm::plan_attention(in, env_of(s), &notes).fa_fcomb;
+      fc_ok = fc_ok && (v < 2 ? got == (v == 1) && notes.empty()
+                              : got == fc0 && notes.find("fcomb=2 left out") != std::string::npos);
+    }
+    check(fc_ok, std::string("attn_fa's fcomb, ") + hw.what);
+    // (attn_gate_quant's work in attn_fa, 1c: off by default on every kind; fgate=0 / 1 taken, 2 left out)
+    const bool fg0 = gemm::plan_attention(in, env_of(Sw{})).fa_fgate;
+    bool fg_ok = fg0 == gemm::kind_entry(in.kind).attn.fa_fgate && !fg0;
+    for (int v : {0, 1, 2}) {
+      Sw s;
+      const std::string pl = "fgate=" + std::to_string(v);
+      s.plan = pl.c_str();
+      std::string notes;
+      const bool got = gemm::plan_attention(in, env_of(s), &notes).fa_fgate;
+      fg_ok = fg_ok && (v < 2 ? got == (v == 1) && notes.empty()
+                              : got == fg0 && notes.find("fgate=2 left out") != std::string::npos);
+    }
+    check(fg_ok, std::string("attn_fa's fgate, ") + hw.what);
+  }
+  // attn_fa's loops one row at a time (2026-12-08): on wherever its q heads a sub-group pass 6 (Alchemist: 2; the B-series' Linux gq 8
+  // spilled), off below; u1=0 / 1 by hand on any GPU
+  for (const Hw& hw : hws)
+    for (int lin = 0; lin < 2; ++lin)
+      for (int hpg : {8, 6, 4, 2}) {
+        gemm::AttnIn in;
+        in.kind = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8), in.dpas = true, in.integrated = hw.igpu;
+        in.hpg = hpg, in.hd = 256, in.fx_hd = 256, in.os_linux = lin != 0;
+        const gemm::AttnPlan d = gemm::plan_attention(in, env_of(Sw{}));
+        Sw on, off, g8;
+        on.plan = "u1=1", off.plan = "u1=0", g8.plan = "gq=8";
+        const bool hon = gemm::plan_attention(in, env_of(on)).fa_u1, hoff = gemm::plan_attention(in, env_of(off)).fa_u1;
+        const gemm::AttnPlan h8 = gemm::plan_attention(in, env_of(g8));
+        const int from = in.kind == gemm::Kind::XeHPG ? 2 : 6;  // (Alchemist from 3 q heads, 2026-12-10, #125)
+        check(d.fa_u1 == (d.fa_gq > from) && hon && !hoff && h8.fa_u1 == (h8.fa_gq > from) && (hpg != 8 || h8.fa_u1),
+              std::string("attn_fa's u1, ") + hw.what + (lin ? " Linux" : " Windows") + ", " + std::to_string(hpg) +
+                  " q heads a kv head: gq " + std::to_string(d.fa_gq) + " u1 " + std::to_string(d.fa_u1));
+      }
+  // attn_fa's q heads a sub-group at most 4 on Alchemist, whatever is asked (2026-12-10: above 4 it spills even with
+  // u1); other kinds take gq=8
+  for (const Hw& hw : hws) {
+    gemm::AttnIn in;
+    in.kind = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8), in.dpas = true, in.integrated = hw.igpu;
+    in.hpg = 8, in.hd = 256, in.fx_hd = 256, in.os_linux = true;
+    Sw g8;
+    g8.plan = "gq=8";
+    const int got = gemm::plan_attention(in, env_of(g8)).fa_gq;
+    check(got == (in.kind == gemm::Kind::XeHPG ? 4 : 8), std::string("attn_fa's gq=8 by hand, ") + hw.what + ": gq " +
+                                                            std::to_string(got));
+  }
   printf("%d cases, %d failed\n", cases, fails);
   if (fails == 0) printf("ALL OK\n");
   return fails ? 1 : 0;

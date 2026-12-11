@@ -6,30 +6,54 @@
 // Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's attention
 // (engine_gemma.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's own rule.
 
-mutable std::once_flag attn_once_;
+// (built again when the q heads per kv head change: load_hparams' shape check reads it before a split's tp_setup, and
+//  ARC_TP_ATT_QSPLIT=1 gives a shard fewer q heads per kv head than the model's: Qwen4 over 3, 4 of its 8. Planned for
+//  8, attn_fa's 8 q heads a sub-group left that shard's 4 heads with no sub-group at all (4 / 8 = 0 launched), and
+//  the attention output was never written: KL 0.26 against one GPU. One plan an engine otherwise, as before)
+mutable std::mutex attn_mu_;
+mutable std::atomic<int> attn_hpg_{-1};
 mutable gemm::AttnPlan attn_plan_;
 const gemm::AttnPlan& attn_plan() const {
-  std::call_once(attn_once_, [this] {
+  const int hpg = hp.n_head_kv > 0 ? hp.n_head / hp.n_head_kv : 1;
+  if (attn_hpg_.load(std::memory_order_acquire) == hpg) return attn_plan_;
+  std::lock_guard<std::mutex> lock(attn_mu_);
+  if (attn_hpg_.load(std::memory_order_relaxed) == hpg) return attn_plan_;
+  {
     gemm::AttnIn in;
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
-    in.hpg = hp.n_head_kv > 0 ? hp.n_head / hp.n_head_kv : 1;
+    in.hpg = hpg;
     in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma;
     const gemm::AttnEnv env = gemm::attn_env_read();
     std::string notes;
     attn_plan_ = gemm::plan_attention(in, env, &notes);
-    // (said once a process: the engines of a split read the same switches)
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true)) {
+    // (the plan's line said once a process for each q heads per kv head: the engines of a split read the same switches,
+    //  but a shard of ARC_TP_ATT_QSPLIT=1 may plan for fewer q heads than the model, and its notes differ; the first
+    //  line as before, a later ratio's with it)
+    static std::mutex said_mu;
+    static std::vector<int> said_hpg;
+    bool first = false, again = false;
+    {
+      std::lock_guard<std::mutex> said_lock(said_mu);
+      if (std::find(said_hpg.begin(), said_hpg.end(), hpg) == said_hpg.end()) {
+        first = said_hpg.empty(), again = !first;
+        said_hpg.push_back(hpg);
+      }
+    }
+    if (first || again) {
+      const std::string at = again ? " (a shard of " + std::to_string(hpg) + " q heads a kv head)" : "";
       if (!env.plan.empty())
-        zlog::eprintf("inferzero: ARC_ATTN_PLAN=%s%s%s\n", env.plan.c_str(), notes.empty() ? "" : ": ", notes.c_str());
+        zlog::eprintf("inferzero: ARC_ATTN_PLAN=%s%s%s%s\n", env.plan.c_str(), at.c_str(), notes.empty() ? "" : ": ", notes.c_str());
       else if (!notes.empty())
-        zlog::eprintf("inferzero: attention plan: %s\n", notes.c_str());
+        zlog::eprintf("inferzero: attention plan%s: %s\n", at.c_str(), notes.c_str());
+    }
+    if (first) {
       // (the older switches, aliases of ARC_ATTN_PLAN's keys: one line each, they keep working)
       if (env.qwen_ps_set) zlog::eprintf("inferzero: ARC_QWEN_PS is an alias of ARC_ATTN_PLAN's ps keys (ps,pns=,phg=,ptt=,ptpw=,from=)\n");
       if (env.fx_wg_set) zlog::eprintf("inferzero: ARC_ATTN_FX_WG is an alias of ARC_ATTN_PLAN's keys nt=,nh=\n");
       if (env.fa_gq_set) zlog::eprintf("inferzero: ARC_ATTN_FA_GQ is an alias of ARC_ATTN_PLAN's key gq=\n");
     }
-  });
+  }
+  attn_hpg_.store(hpg, std::memory_order_release);
   return attn_plan_;
 }
 // attn_q8's work-group: 16 x its sub-groups a token x its tokens (512 by default; attn_tpw, attn_nsp: Gemma's too)
@@ -75,7 +99,7 @@ cl_kernel attn_ps_kernel(int hd) {
   cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
                                   " -DHS=" + std::to_string(attn_hs()) + " -DTPW=" + std::to_string(ap.ps_tpw) +
                                   " -DPNS=" + std::to_string(ap.ps_pns) + " -DPHG=" + std::to_string(ap.ps_phg) +
-                                  " -DPTT=" + std::to_string(ap.ps_ptt) + sb_opt(hd), "attn_ps");
+                                  " -DPTT=" + std::to_string(ap.ps_ptt) + sb_opt(hd) + v4r_opt(), "attn_ps");
   uint32_t lim = 0;
   if (kernel_group_fits(k, (uint32_t)lsz, &lim)) return k;
   attn_wg_drop("the ps keys", "attn_ps", lsz, lim);

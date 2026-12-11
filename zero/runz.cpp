@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include <map>
 #include <sstream>
 #ifdef _WIN32
 #include <tlhelp32.h>
@@ -93,6 +94,10 @@ static std::vector<float> read_kl_ref(const std::string& path, size_t V) {
 //  kl_flip tallies it for every position, kl_ties() prints it and starts again)
 struct KlTies { size_t n = 0, ok = 0; };
 static KlTies g_kl_ties;
+// (the decode path's second half apart, positions from g_kl_tail_from: a change that acts on the last keys only, as
+//  ARC_KV_V4R_WIN's window, covers every key of the early positions; 2026-12-10)
+static KlTies g_kl_tail;
+static size_t g_kl_tail_from = (size_t)-1;
 static double kl_tie_margin() {
   static const double m = getenv("ARC_KL_TIE") ? atof(getenv("ARC_KL_TIE")) : 0.08;
   return m;
@@ -113,6 +118,10 @@ static void kl_flip(size_t pos, const float* l, const float* rr, size_t V) {
   if ((double)rr[t1] - rr[t2] >= kl_tie_margin()) {
     ++g_kl_ties.n;
     g_kl_ties.ok += te == t1 ? 1 : 0;
+    if (pos >= g_kl_tail_from) {
+      ++g_kl_tail.n;
+      g_kl_tail.ok += te == t1 ? 1 : 0;
+    }
   }
   if (!on || te == t1) return;
   printf("flip pos %zu: ref top %zu (p %.4f), 2nd %zu (p %.4f), margin %.4f | inferzero top %zu (ref p %.4f)\n", pos, t1,
@@ -197,22 +206,38 @@ static std::pair<double, double> peak_tops(Engine& eng) {
   eng.profile = prof;
   return known[&eng] = v;
 }
-// whether some kernel of the profile counted int8 operations (a generation profile has none: no probe then)
-static bool prof_has_ops(Engine& eng) {
-  for (auto& [n, o] : eng.prof_ops) if (o > 0) return true;
-  for (auto& [n, o] : eng.prof_ops_x) if (o > 0) return true;
+// this engine's GPU's f32 peak in TFLOPS (Engine::f32_tflops: measured once per device in a process), 0 where not
+static double peak_f32(Engine& eng) {
+  static std::map<const Engine*, double> known;
+  auto it = known.find(&eng);
+  if (it != known.end()) return it->second;
+  double v = 0;
+  const bool prof = eng.profile;
+  eng.profile = false;  // (its own launches are no kernel of the model's)
+  try { v = eng.f32_tflops(); } catch (const std::exception&) { v = 0; }
+  eng.profile = prof;
+  return known[&eng] = v;
+}
+// whether some kernel of the profile counted operations of a kind (no probe for a kind nothing counted)
+static bool prof_any(const std::map<std::string, double>& m) {
+  for (auto& [n, o] : m) if (o > 0) return true;
   return false;
 }
-// the profile header's " and their share of this GPU's measured int8 TOPS (D on DP4a[, X on XMX])", or nothing when
-// no row has operations or the peak was not measured
+static bool prof_has_ops(Engine& eng) { return prof_any(eng.prof_ops) || prof_any(eng.prof_ops_x) || prof_any(eng.prof_ops_h); }
+// the profile header's " and their share of this GPU's measured int8 TOPS (D on DP4a[, X on XMX])[, f32 TFLOPS]", or
+// nothing when no row has operations or the peaks were not measured
+// (2026-12-08, docs/kernel-limits.md: f32 for the float kernels, f16 on XMX against half the XMX int8 peak)
 static std::string tops_note(Engine& eng) {
-  if (!prof_has_ops(eng)) return "";
-  const auto [dp4a, xmx] = peak_tops(eng);
-  if (dp4a <= 0) return "";
-  char s[256];  // (the fixed text is ~120 characters: 128 cut the XMX figure off, audit 2026-12-01)
-  int k = snprintf(s, sizeof s, " (the products as launched, tokens padded to the tile) and their share of this GPU's measured "
-                   "int8 TOPS: %.1f on DP4a", dp4a);
-  if (xmx > 0) snprintf(s + k, sizeof s - k, ", %.1f on XMX", xmx);
+  const bool i8 = prof_has_ops(eng), f = prof_any(eng.prof_ops_f);
+  if (!i8 && !f) return "";
+  const auto [dp4a, xmx] = i8 ? peak_tops(eng) : std::pair<double, double>{0, 0};
+  const double f32 = f ? peak_f32(eng) : 0;
+  if (dp4a <= 0 && f32 <= 0) return "";
+  char s[320];  // (the fixed text is ~120 characters: 128 cut the XMX figure off, audit 2026-12-01)
+  int k = snprintf(s, sizeof s, " (the products as launched, tokens padded to the tile) and their share of this GPU's measured peaks:");
+  if (dp4a > 0) k += snprintf(s + k, sizeof s - k, " int8 %.1f TOPS on DP4a", dp4a);
+  if (xmx > 0) k += snprintf(s + k, sizeof s - k, ", %.1f on XMX (f16 on XMX: half)", xmx);
+  if (f32 > 0) snprintf(s + k, sizeof s - k, "%s f32 %.2f TFLOPS", dp4a > 0 ? "," : "", f32);
   return s;
 }
 // the profile header's read bandwidth: "measured N GB/s", or "read bandwidth (not measured)" when the probe could not run
@@ -242,22 +267,41 @@ static std::string prof_bw(Engine& e, const std::string& n, double ms) {
   if (nb == 0) return "  -";
   if (nb != nn) return "  (bytes for " + std::to_string(nb) + " of " + std::to_string(nn) + " launches)";
   const double bytes = e.prof_bytes[n], od = e.prof_ops[n], ox = e.prof_ops_x[n], s = ms / 1000.0, peak = peak_gbs(e);
-  char b[160];
+  const double of = e.prof_ops_f[n], oh = e.prof_ops_h[n];  // (float on the vector engines; f16 on XMX)
+  char b[200];
   int k = snprintf(b, sizeof b, "  %8.3f MB a call  %7.1f GB/s", bytes / nb / 1e6, s > 0 ? bytes / s / 1e9 : 0.0);
   if (peak > 0 && s > 0) k += snprintf(b + k, sizeof b - k, "  %4.0f %%", bytes / s / 1e9 / peak * 100);
-  if (od + ox > 0 && s > 0) {
-    k += snprintf(b + k, sizeof b - k, "  %6.2f TOPS%s", (od + ox) / s / 1e12, ox > 0 ? (od > 0 ? " DP4a+XMX" : " XMX") : "");
+  if (od + ox + of + oh > 0 && s > 0) {
+    // (the kinds: int8 on DP4a / XMX, f32 for float on the vector engines, f16 XMX)
+    std::string kinds;
+    for (const auto& [o, nm] : {std::pair<double, const char*>{od, "DP4a"}, {ox, "XMX"}, {of, "f32"}, {oh, "f16 XMX"}})
+      if (o > 0) kinds += (kinds.empty() ? " " : "+") + std::string(nm);
+    if (kinds == " DP4a") kinds.clear();  // (int8 on DP4a alone: as before)
+    k += snprintf(b + k, sizeof b - k, "  %6.2f TOPS%s", (od + ox + of + oh) / s / 1e12, kinds.c_str());
     // (the share: the time the operations need at their engines' peaks over the time they took; launches on DP4a
-    //  against its peak, on XMX against XMX's, so a kernel whose launches took either is measured right)
-    const auto [pd, px] = peak_tops(e);
-    if ((od == 0 || pd > 0) && (ox == 0 || px > 0)) {
-      const double need = (od > 0 ? od / (pd * 1e12) : 0.0) + (ox > 0 ? ox / (px * 1e12) : 0.0);
+    //  against its peak, on XMX against XMX's, so a kernel whose launches took either is measured right; float
+    //  against the f32 peak, f16 on XMX against half of XMX's int8 peak)
+    const auto [pd, px] = od + ox + oh > 0 ? peak_tops(e) : std::pair<double, double>{0, 0};
+    const double pf = of > 0 ? peak_f32(e) : 0;
+    if ((od == 0 || pd > 0) && (ox + oh == 0 || px > 0) && (of == 0 || pf > 0)) {
+      const double need = (od > 0 ? od / (pd * 1e12) : 0.0) + (ox > 0 ? ox / (px * 1e12) : 0.0) +
+                          (oh > 0 ? oh / (px / 2 * 1e12) : 0.0) + (of > 0 ? of / (pf * 1e12) : 0.0);
       snprintf(b + k, sizeof b - k, "  %4.0f %%", need / s * 100);
     }
   }
   return b;
 }
 
+// With ARC_GRF set (the register-file sweep, bench/gpu_sweep -Grf): each profile row's kernels by their build names,
+// the names ARC_GRF's list takes ("grf-names <row>: <kernel> ..."; not a table row)
+static void print_grf_names(Engine& e, const std::vector<std::pair<double, std::string>>& rows) {
+  if (!getenv("ARC_GRF") || !*getenv("ARC_GRF")) return;
+  for (auto& [ms, n] : rows) {
+    std::string ks;
+    for (const std::string& k : e.prof_kn[n]) ks += " " + k;
+    printf("grf-names %s:%s\n", n.c_str(), ks.c_str());
+  }
+}
 // ARC_LAUNCH_STATS: the generated tokens' host waits and the immediate list's cuts by cause, per token (zrt::Why,
 // zero/clrt.h; docs/design-step-waits.md step 0). Segments per token: the cuts, each ending a run of kernels
 static void print_step_waits(const std::vector<zrt::WhySnap>& before, int n) {
@@ -290,13 +334,55 @@ static void print_split_prof(Engine& e, const char* what, int r) {
   for (auto& [ms, n] : rows)
     printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, total > 0 ? 100 * ms / total : 0.0, e.prof_n[n],
            prof_bw(e, n, ms).c_str());
+  print_grf_names(e, rows);
   e.prof_clear();
 }
+// `tp_weight_share` maps each block tensor's GGUF size to the exact per-rank shard. Whole tensors are counted for
+// every GPU. A MoE model's routed experts count the GPU's expert range, all of it, not the experts a token selects.
+static void print_tp_block_bytes(TpEngine& tp, int gpus) {
+  Engine& e = tp.shard(0);
+  struct Totals { std::vector<double> per_gpu, replicated; };
+  std::map<std::string, Totals> totals;
+  std::map<std::string, int> counts;
+  for (int il = 0; il < e.hp.n_layer; ++il) {
+    std::string kind = e.hp.ssm_nv > 0 && e.hp.recurrent(il) ? "recurrent" : "attention";
+    if (il < (int)e.hp.qsa_ratio.size() && e.hp.qsa_ratio[il] > 0) kind = "QSA attention";
+    if (e.hp.moe) kind = "MoE " + kind;
+    ++counts[kind];
+  }
+  for (const GgufTensor& t : e.gguf().tensors) {
+    if (t.name.rfind("blk.", 0) != 0) continue;
+    const size_t dot = t.name.find('.', 4);
+    if (dot == std::string::npos) continue;
+    char* end = nullptr;
+    const long il = strtol(t.name.c_str() + 4, &end, 10);
+    if (end != t.name.c_str() + dot || il < 0 || il >= e.hp.n_layer) continue;
+    std::string kind = e.hp.ssm_nv > 0 && e.hp.recurrent((int)il) ? "recurrent" : "attention";
+    if (il < (long)e.hp.qsa_ratio.size() && e.hp.qsa_ratio[il] > 0) kind = "QSA attention";
+    if (e.hp.moe) kind = "MoE " + kind;
+    auto [it, inserted] = totals.try_emplace(kind);
+    if (inserted) { it->second.per_gpu.resize(gpus); it->second.replicated.resize(gpus); }
+    for (int r = 0; r < gpus; ++r) {
+      const double share = tp.shard(r).tp_weight_share_for(t.name, r);
+      it->second.per_gpu[r] += (double)t.nbytes * share;
+      if (share >= 1.0 - 1e-12) it->second.replicated[r] += (double)t.nbytes;
+    }
+  }
+  printf("Block weight bytes per token (static GGUF weights; MoE experts: each GPU's whole expert range, not the routed ones):\n");
+  for (const auto& [kind, b] : totals) {
+    printf("  %-20s %2d blocks: per GPU [", kind.c_str(), counts[kind]);
+    for (int r = 0; r < gpus; ++r) printf("%s%d:%.3f", r ? ", " : "", r, b.per_gpu[r] / 1e6);
+    printf("] MB; read whole on every GPU [");
+    for (int r = 0; r < gpus; ++r) printf("%s%d:%.3f", r ? ", " : "", r, b.replicated[r] / 1e6);
+    printf("] MB/token\n");
+  }
+}
+
 // --gpus N --split layer: the model's layers over N GPUs (zero/mgpu/engine_pp.h): the prompt (or --bench-pp N), then
 // greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers
 static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<double>& shares,
                   const std::vector<int>& toks, int n_gen, int bench_pp, const std::string& dump_logits, bool show,
-                  bool prof = false, bool prof_gen = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
   PpEngine pp(model, eo, gpus, shares);
   Engine& el = pp.last();
   Vocab vocab(el.gguf());
@@ -304,6 +390,12 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
          el.hp.n_vocab);
   for (int r = 0; r < gpus; ++r) printf(" %.2f", pp.gpu_bytes(r) / 1073741824.0);
   printf(" GiB | chunk %d | ctx %d\n", el.max_chunk, el.ctx);
+  fflush(stdout);
+  {  // (as one GPU's check: a line per stage that does not fit; --must-fit exits with code 6 then)
+    const std::vector<std::string> fw = pp.fit_warnings();
+    for (const std::string& w : fw) zlog::eprintf("inferzero: %s\n", w.c_str());
+    if (must_fit && !fw.empty()) return 6;
+  }
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };
@@ -386,15 +478,148 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
 }
 
 // --gpus N: the model split over N GPUs (zero/engine_tp.h): the prompt (or --bench-pp N), then greedy generation
+// --spill-scan's report (docs/spills.md), one GPU or a split model: every kernel form recorded, worst first, then the
+// summary line and what the scan could not reach. bench/contrib_kit reads these lines: their form is the same for both
+static void spill_report(double s, int max_chunk, int ctx, const std::vector<int>& Ts, bool dry, bool drafting,
+                         bool batched, int depth, const std::vector<std::string>& not_reached) {
+  std::vector<zrt::SpillScanRow> rows;
+  {
+    std::lock_guard<std::mutex> g(zrt::spill_scan_mu);
+    rows = zrt::spill_scan_rows;
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const zrt::SpillScanRow& a, const zrt::SpillScanRow& b) {
+    return a.spill != b.spill ? a.spill > b.spill : a.name < b.name;
+  });
+  int nspill = 0;
+  // (a row a write: to a pipe or a file stdout goes in blocks that can end inside a row, and the kit reads stdout and
+  //  stderr merged (gpu_guard, 2>&1), so a message between the two halves cut the row and lost its form)
+  fflush(stdout);
+  for (const zrt::SpillScanRow& r : rows) {
+    nspill += r.spill > 0;
+    printf("spill-scan: %s | spill %u | private %u | %s | %s\n", r.name.c_str(), r.spill, r.priv,
+           r.phase ? "forward" : "load", r.opts.c_str());
+    fflush(stdout);
+  }
+  printf("spill-scan: %zu kernel forms (chunk %d; passes of", rows.size(), max_chunk);
+  for (int T : Ts)
+    if (T <= max_chunk && T + 2 <= ctx) printf(" %d", T);
+  printf(" rows%s%s%s%s, %.1f s): %d of them spill\n", dry ? ", not run (--spill-dry)" : "", drafting ? ", drafting" : "",
+         batched ? ", 2 slots batched" : "", depth > 0 ? (", from position " + std::to_string(depth)).c_str() : "", s,
+         nspill);
+  for (const std::string& n : not_reached) printf("spill-scan: not reached: %s\n", n.c_str());
+}
+
+// --spill-scan on a tensor split (--gpus N): the one-GPU scan's passes through the TpEngine, so every shard builds the
+// forms it takes (each shard's share of the rows, the kv-head split's attention) and the sums' kernels (tp.cl). The
+// forms are recorded by name and build options, so the shards' identical ones are one row. Not here: --spill-dry (the
+// sums run between the shards' kernels; a dry pass would read sums no kernel wrote). Drafting runs when GPU 0 placed
+// the MTP layer (--mtp): one step through every shard, TpEngine::draft_step. #131 item 5
+static int run_tp_spill_scan(const std::string& model, const EngineOptions& eo, int gpus, int spill_depth,
+                             bool scan_slots, bool spill_dry, std::vector<std::string> not_reached) {
+  TpEngine tp(model, eo, gpus);
+  Engine& e0 = tp.shard(0);
+  printf("loaded: %d GPUs, %d layers, n_embd %d, vocab %d | GPU buffers %.2f GiB per GPU | W8 %s | chunk %d | ctx %d | load %.0f ms (GPU 0)\n",
+         gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), e0.gpu_bytes / 1073741824.0,
+         e0.w8_resident ? "resident" : "just-in-time", e0.max_chunk, e0.ctx, e0.load_ms);
+  zrt::spill_scan_phase = 1;
+  if (spill_dry) printf("spill-scan: passes run (--spill-dry: not on a split model, its sums run between the kernels)\n");
+  const int vmax = std::min(e0.hp.n_vocab, 50000);
+  auto ids = [&](int T) {
+    std::vector<int> t(T);
+    for (int i = 0; i < T; ++i) t[i] = 1000 % vmax + (i * 7919) % std::max(1, vmax - 1000 % vmax);
+    return t;
+  };
+  std::vector<int> Ts = {1, 2, 4, 8, 9, 16, 512, e0.max_chunk};
+  std::sort(Ts.begin(), Ts.end());
+  Ts.erase(std::unique(Ts.begin(), Ts.end()), Ts.end());
+  const auto t0 = std::chrono::steady_clock::now();
+  int last = 0;
+  for (int T : Ts) {
+    if (T > e0.max_chunk || T + 2 > e0.ctx) {
+      not_reached.push_back("a pass of " + std::to_string(T) + " rows (chunk " + std::to_string(e0.max_chunk) +
+                            ", ctx " + std::to_string(e0.ctx) + ")");
+      continue;
+    }
+    const std::vector<int> t = ids(T);
+    tp.reset();
+    tp.forward(t.data(), T);
+    last = T;
+  }
+  const int tok = 1000 % vmax;
+  if (last > 1) tp.forward(&tok, 1);  // (one token after the longest pass: generation's attention over that context)
+  tp.reset();
+  bool drafted = false;
+  if (tp.mtp_drafting()) {  // (GPU 0 placed the MTP layer: one drafting step through every shard, then its verification pass)
+    try {
+      const int nd = tp.draft_step(tok, std::max(1, e0.opt.mtp_drafts));
+      drafted = nd > 0;
+      if (!drafted) not_reached.push_back("drafting (the step made no drafts)");
+    } catch (const std::exception& e) {
+      not_reached.push_back(std::string("drafting (") + e.what() + ")");
+    }
+    tp.reset();
+  } else {
+    not_reached.push_back(eo.mtp ? "drafting (MTP is off on this split: the MTP layer did not fit on GPU 0, or this model has no usable MTP block)"
+                                 : "drafting (MTP is off on this split: run with --mtp)");
+  }
+  bool batched = false;
+  if (scan_slots) try {  // (two slots in one batched pass: the server's batched forms)
+    if (tp.batch_ok() && tp.slot_count() >= 2) {
+      const std::vector<int> t = ids(16);
+      for (int s = 0; s < 2; ++s) {
+        tp.bind(s);
+        tp.reset();
+        tp.forward(t.data(), 16);
+      }
+      tp.forward_batch({0, 1}, {tok, tok});
+      batched = true;
+    } else {
+      not_reached.push_back("batched slots (no batched pass for this model or these options)");
+    }
+    tp.bind(0);
+  } catch (const std::exception& e) {
+    not_reached.push_back(std::string("batched slots (") + e.what() + ")");
+    tp.bind(0);
+  }
+  int depth = 0;
+  if (spill_depth > 0 && spill_depth + e0.max_chunk + 2 <= e0.ctx) {
+    try {  // (the chunk and a token from position spill_depth: every shard's caches zeroed first, so values are finite)
+      const std::vector<int> t = ids(e0.max_chunk);
+      tp.at_position(spill_depth);
+      tp.forward(t.data(), e0.max_chunk);
+      const std::vector<float>& lg = tp.forward(&tok, 1);
+      size_t bad = 0;
+      for (float v : lg) bad += !std::isfinite(v);
+      if (bad) printf("spill-scan: depth pass: non-finite values (%zu of the last token's %zu logits)\n", bad, lg.size());
+      depth = spill_depth;
+    } catch (const std::exception& e) {
+      not_reached.push_back("position " + std::to_string(spill_depth) + " (" + e.what() + ")");
+    }
+    tp.reset();
+  } else if (spill_depth > 0) {
+    not_reached.push_back("position " + std::to_string(spill_depth) + " (ctx " + std::to_string(e0.ctx) + ")");
+  }
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  spill_report(s, e0.max_chunk, e0.ctx, Ts, false, drafted, batched, depth, not_reached);
+  return 0;
+}
+
 static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<int>& toks, int n_gen,
                   int bench_pp, const std::string& dump_logits, bool show, const std::string& kl_ref, int bench_batch,
-                  bool prof = false, bool prof_gen = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
   TpEngine tp(model, eo, gpus);
   Engine& e0 = tp.shard(0);
   Vocab vocab(e0.gguf());
   printf("loaded: %d GPUs, %d layers, n_embd %d, vocab %d | GPU buffers %.2f GiB per GPU | W8 %s | chunk %d | ctx %d | load %.0f ms (GPU 0)\n",
          gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), e0.gpu_bytes / 1073741824.0,
          e0.w8_resident ? "resident" : "just-in-time", e0.max_chunk, e0.ctx, e0.load_ms);
+  print_tp_block_bytes(tp, gpus);
+  fflush(stdout);
+  {  // (as one GPU's check: a line per GPU that does not fit; --must-fit exits with code 6 then)
+    const std::vector<std::string> fw = tp.fit_warnings();
+    for (const std::string& w : fw) zlog::eprintf("inferzero: %s\n", w.c_str());
+    if (must_fit && !fw.empty()) return 6;
+  }
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };
@@ -506,6 +731,11 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
       sum = mxk = 0;
       agree = 0;
     }
+    const size_t half = prompt.size() / 2;
+    double sum_t = 0, mxk_t = 0;
+    int agree_t = 0;
+    g_kl_tail_from = half;
+    g_kl_tail = KlTies();
     for (size_t r = 0; r < prompt.size(); ++r) {
       const auto& l = tp.forward(&prompt[r], 1);
       const double mx = *std::max_element(l.begin(), l.end());
@@ -518,13 +748,34 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
       kl += kl_tail(l.data(), rr);  // (a compact reference's rest, read_kl_ref)
       sum += kl;
       mxk = std::max(mxk, kl);
-      agree += (std::max_element(l.begin(), l.end()) - l.begin()) == (std::max_element(rr, rr + V) - rr); kl_flip(r, l.data(), rr, V);
+      const bool same = (std::max_element(l.begin(), l.end()) - l.begin()) == (std::max_element(rr, rr + V) - rr);
+      agree += same;
+      kl_flip(r, l.data(), rr, V);
+      if (r >= half) {
+        sum_t += kl;
+        mxk_t = std::max(mxk_t, kl);
+        agree_t += same;
+      }
     }
     printf("KL decode path (ref || inferzero) = %.5f (mean over %zu positions, max %.5f), top-1 agreement %d/%zu%s\n",
            sum / prompt.size(), prompt.size(), mxk, agree, prompt.size(), kl_ties().c_str());
+    if (prompt.size() > half)
+      printf("KL decode tail, positions %zu-%zu = %.5f (max %.5f), top-1 agreement %d/%zu, without near-ties: %zu / %zu (%.1f %%)\n",
+             half, prompt.size() - 1, sum_t / (double)(prompt.size() - half), mxk_t, agree_t, prompt.size() - half,
+             g_kl_tail.ok, g_kl_tail.n, g_kl_tail.n ? 100.0 * (double)g_kl_tail.ok / (double)g_kl_tail.n : 0.0);
+    g_kl_tail_from = (size_t)-1;
     return 0;
   }
   tp.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
+  // (the one-token kernels too, untimed, as the one-GPU path's warm_up_once: the pass above builds only the prompt
+  //  path, so each shard built its generation kernels on the first timed step: a 27B's first tg128 12.6 tok/s, the
+  //  rerun 36.5; #131. Reset before it, as the one-GPU path (a short prompt's context has no room past it, #125);
+  //  every prompt run below resets, so the logits are unchanged)
+  if (n_gen > 0) {
+    const int t = prompt[0];
+    tp.reset();
+    tp.forward(&t, 1);
+  }
   const int runs = bench_pp > 0 ? 3 : 1;
   std::vector<float> lg;
   // (--prof / --prof-gen on the tensor split: each shard's events, collected on its own GPU)
@@ -568,6 +819,50 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   const uint64_t b0 = read_bytes();
   const auto [w0, n0] = syncs();
   const auto t1 = std::chrono::steady_clock::now();
+  if (eo.mtp && tp.mtp_drafting() && bench_pp <= 0) {
+    // speculative decoding with GPU 0's MTP block, as the one-GPU loop (run_main): drafts verified by one pass of every
+    // shard, greedy acceptance on the host, the dump's rows the same as the plain loop's
+    const size_t V = (size_t)tp.vocab();
+    auto argmax_row = [&](const std::vector<float>& l, int r) {
+      return (int)(std::max_element(l.begin() + r * V, l.begin() + (r + 1) * V) - (l.begin() + r * V));
+    };
+    std::vector<int> hist(prompt.begin(), prompt.end());
+    int steps = 0, accepted = 0, drafted = 0;
+    double draft_ms = 0, done_ms = 0;
+    const int nd = std::max(1, tp.shard(0).opt.mtp_drafts);  // (--mtp-drafts, or the count GPU 0 chose for the model)
+    while ((int)gen.size() < n_gen) {
+      gen.push_back(tok);
+      if (tok == vocab.eos || (int)gen.size() >= n_gen) break;
+      hist.resize(prompt.size());
+      hist.insert(hist.end(), gen.begin(), gen.end() - 1);
+      std::vector<int> drafts;
+      bool copied = false;
+      const auto c0 = std::chrono::steady_clock::now();
+      const std::vector<float>& lv = tp.draft_verify(tok, nd, &hist, drafts, copied);
+      draft_ms += ms_since(c0);
+      int acc = 0, next = argmax_row(lv, 0);
+      if (dl) fwrite(lv.data(), sizeof(float), V, dl);
+      bool stop = false;
+      while (acc < (int)drafts.size() && next == drafts[acc]) {
+        gen.push_back(next);
+        ++acc;
+        if (next == vocab.eos || (int)gen.size() >= n_gen) { stop = true; break; }
+        next = argmax_row(lv, acc);
+        if (dl) fwrite(lv.data() + acc * V, sizeof(float), V, dl);
+      }
+      const auto c3 = std::chrono::steady_clock::now();
+      tp.verify_done_all(acc);
+      done_ms += ms_since(c3);
+      ++steps;
+      drafted += (int)drafts.size();
+      accepted += acc;
+      if (stop) break;
+      tok = next;
+    }
+    if (steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n", drafted, accepted,
+                      drafted ? 100.0 * accepted / drafted : 0.0, (double)(steps + accepted) / steps, steps);
+    if (steps) printf("MTP time: drafting and verification %.1f ms, verify_done %.1f ms\n", draft_ms, done_ms);
+  } else
   for (int i = 0; i < n_gen; ++i) {
     gen.push_back(tok);
     if (bench_pp <= 0 && tok == vocab.eos) break;
@@ -608,11 +903,19 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
 static int run_main(int argc, char** argv);
 int main(int argc, char** argv) {
   full_speed_process();
+  // (a split model that gave up on a GPU: no destructors or exit handlers, which could wait on the threads it left
+  //  running; code 5, gpufail's Other; engine_tp.h tp_gave_up_exit)
+  auto leave = [](int code) {
+    if (!tp_gave_up().load()) return code;
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(gpufail::Other);
+  };
   try {
-    return run_main(argc, argv);
+    return leave(run_main(argc, argv));
   } catch (const std::exception& e) {
     zlog::eprintf("error: %s\n", e.what());
-    return 1;
+    return leave(1);
   }
 }
 
@@ -688,8 +991,9 @@ static int run_main(int argc, char** argv) {
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
             "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5)\n"
-            "  --copy-draft          with --mtp: where the last tokens appeared earlier in the context, draft what followed\n"
-            "                        them there (copy drafting; the same output, verified as any drafts)\n"
+            "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
+            "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
+            "                        block drafts where nothing repeats\n"
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
@@ -733,7 +1037,8 @@ static int run_main(int argc, char** argv) {
             "                        leaves out the depth pass and the second slot where they do not fit (said);\n"
             "                        --spill-no-batch leaves the second slot out; --spill-dry: the passes' kernels made\n"
             "                        (their forms recorded) but not run, seconds instead of a minute on a big model;\n"
-            "                        not with a MoE model, whose routing the host reads (said, the passes run)\n"
+            "                        not with a MoE model, whose routing the host reads (said, the passes run).\n"
+            "                        With --gpus N (the tensor split): every shard's forms and the sums' (tp.cl)\n"
             "  --slots-check        two conversations (the prompt's halves) alone, then held at once in slots 0 and 1\n"
             "                        with their steps interleaved and batched: every logit must be bit for bit the same\n"
             "  --sample-check       the logits compacted on the GPU (docs/design-step-waits.md step 5) against the full\n"
@@ -889,6 +1194,10 @@ static int run_main(int argc, char** argv) {
   }
   std::vector<int> toks = parse_ids(tokens_arg);
   ClRt::split_gpus() = gpus;  // (a split's GPUs ordered by their host links when the runtime starts, issue #113)
+  // (a layer split without --tensor-split sizes its stages by the GPUs' free VRAM through Sysman: asked for here,
+  //  before the runtime starts, and only there)
+  ClRt::use_sysman() = gpus > 1 && split_mode == "layer" && split_shares.empty() &&
+                       !(getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0);
   // (a model that expects BOS, Gemma, gets it first, like llama.cpp's tokenizer: without it the KL against ref_forward
   //  measured an off-distribution prompt, Gemma 26B 0.093 instead of 0.004. Every text prompt since 2026-11-23: it was
   //  added for --dump-ids only, so a run of the same text went without it (mejoudeh's 140T, #84: "prompt: 19529
@@ -927,7 +1236,25 @@ static int run_main(int argc, char** argv) {
   std::vector<std::string> scan_dropped;  // (--spill-scan: what the memory plan left out, said as "not reached")
   bool scan_slots = false;
   if (spill_scan) {
-    if (gpus > 1) { zlog::eprintf("--spill-scan: one GPU for now (a split model's own kernels, tp.cl, not scanned yet)\n"); return 1; }
+    // (a tensor split: run_tp_spill_scan, below. No dry probe there: each shard holds a share of the weights and of
+    //  the context, so the one-GPU plan's sizes do not apply; a load that does not fit says so, and the kit's retry
+    //  without the second slot (--spill-no-batch) is the same as on one GPU)
+    if (gpus > 1 && split_mode == "layer") {
+      zlog::eprintf("--spill-scan: the tensor split only for now (--split layer's stages not scanned yet)\n");
+      return 1;
+    }
+    if (gpus > 1) {
+      if (!spill_batch) scan_dropped.push_back("batched slots (--spill-no-batch)");
+      scan_slots = spill_batch;
+      eo.slots = std::max(eo.slots, scan_slots ? 2 : 1);
+      zrt::spill_scan_on = true;
+    }
+  }
+  if (spill_scan && gpus > 1) {
+    warn_gpu_neighbours();
+    return run_tp_spill_scan(model, eo, gpus, spill_depth, scan_slots, spill_dry, scan_dropped);
+  }
+  if (spill_scan) {
     // (the memory plan first, a dry load as --ctx auto's: a 16 GB card with the 27B or Inkling may not hold the depth
     //  pass's context and a second slot, and a scan that fails to load loses that card's whole scan (the Researcher's
     //  review). So the depth pass, then the second slot, then both are left out until it fits, each said as "not
@@ -998,11 +1325,12 @@ static int run_main(int argc, char** argv) {
   warn_gpu_neighbours();
   if (gpus > 1 && split_mode == "layer") {
     if (eo.mtp) { zlog::eprintf("--split layer: no --mtp yet (drafting over the stages: QUEUE)\n"); return 1; }
-    return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen);
+    return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
+                  must_fit);
   }
   if (gpus > 1) {
     if (bench_batch > 1) eo.slots = std::min(bench_batch, Engine::kMaxSlots);  // (a split model's slots: made at load)
-    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen);
+    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit);
   }
   // (--bench-batch on one GPU: the engine sized for its slots at load, as the split model's above, so forward_batch's
   //  rows are not capped at 1 + drafts; add_slots below then finds them made. hibagus, #48, 2026-11-22)
@@ -1099,6 +1427,18 @@ static int run_main(int argc, char** argv) {
     }
   }
 
+  // ARC_PP_MARKS=1 (a test): the prompt's progress as serverz takes it (Engine::progress, a mark after each layer,
+  // zrt::mark_add), counted, so --dump-logits compares the logits and --bench-pp the speed with the marks and without
+  if (getenv("ARC_PP_MARKS") && atoi(getenv("ARC_PP_MARKS")) != 0)
+    eng.progress = [calls = 0, last = 0, back = 0](int d, int total) mutable {
+      back += d < last || d > total;
+      ++calls;
+      last = d;
+      if (d < total) return;
+      zlog::eprintf("ARC_PP_MARKS: %d counts, the last %d of %d, %d out of order\n", calls, d, total, back);
+      calls = last = back = 0;
+    };
+
   // --spill-scan (docs/spills.md): the kernel forms this model takes on this GPU, each with the driver's spill bytes.
   // The load's are recorded already (its start and self-checks included); then short passes of each row class the
   // engine tells apart: 1 (generation), 2, 4, 8 (the 2-8-row GEMVs and expert forms), 9, 16 (the smallest GEMM and
@@ -1192,32 +1532,9 @@ static int run_main(int argc, char** argv) {
       not_reached.push_back("position " + std::to_string(spill_depth) + " (ctx " + std::to_string(eng.ctx) + ")");
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::vector<zrt::SpillScanRow> rows;
-    {
-      std::lock_guard<std::mutex> g(zrt::spill_scan_mu);
-      rows = zrt::spill_scan_rows;
-    }
-    std::stable_sort(rows.begin(), rows.end(), [](const zrt::SpillScanRow& a, const zrt::SpillScanRow& b) {
-      return a.spill != b.spill ? a.spill > b.spill : a.name < b.name;
-    });
-    int nspill = 0;
-    // (a row a write: to a pipe or a file stdout goes in blocks that can end inside a row, and the kit reads stdout and
-    //  stderr merged (gpu_guard, 2>&1), so a message between the two halves cut the row and lost its form)
-    fflush(stdout);
-    for (const zrt::SpillScanRow& r : rows) {
-      nspill += r.spill > 0;
-      printf("spill-scan: %s | spill %u | private %u | %s | %s\n", r.name.c_str(), r.spill, r.priv,
-             r.phase ? "forward" : "load", r.opts.c_str());
-      fflush(stdout);
-    }
-    printf("spill-scan: %zu kernel forms (chunk %d; passes of", rows.size(), eng.max_chunk);
-    for (int T : Ts)
-      if (T <= eng.max_chunk && T + 2 <= eng.ctx) printf(" %d", T);
     zrt::launch_dry = false;
-    printf(" rows%s%s%s%s, %.1f s): %d of them spill\n", dry ? ", not run (--spill-dry)" : "", eng.has_mtp ? ", drafting" : "",
-           scan_slots && eng.batch_ok() ? ", 2 slots batched" : "", spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx
-               ? (", from position " + std::to_string(spill_depth)).c_str() : "", s, nspill);
-    for (const std::string& n : not_reached) printf("spill-scan: not reached: %s\n", n.c_str());
+    spill_report(s, eng.max_chunk, eng.ctx, Ts, dry, eng.has_mtp, scan_slots && eng.batch_ok(),
+                 spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx ? spill_depth : 0, not_reached);
     return 0;
   }
   // --ring-snap-test (Gemma): the prompt to a, a snapshot, 6,000 more tokens (the sliding-window rings move on, so
@@ -2191,8 +2508,11 @@ static int run_main(int argc, char** argv) {
       //  in as a prompt, the rest one by one)
       const size_t from = getenv("ARC_KL_FROM") ? std::min<size_t>(atoi(getenv("ARC_KL_FROM")), toks.size() - 1) : 0;
       if (got != ref.size() || ref.size() != V * (toks.size() - from)) { zlog::eprintf("reference must hold every position\n"); return 1; }
-      double sum = 0, mxk = 0;
-      int agree = 0;
+      double sum = 0, mxk = 0, sum_t = 0, mxk_t = 0;
+      int agree = 0, agree_t = 0;
+      const size_t half = from + (toks.size() - from) / 2;  // (the second half apart, as run_tp's)
+      g_kl_tail_from = half;
+      g_kl_tail = KlTies();
       if (from > 0) eng.forward(toks.data(), (int)from);
       for (size_t r = from; r < toks.size(); ++r) {
         const auto& l = eng.forward(&toks[r], 1);
@@ -2205,13 +2525,31 @@ static int run_main(int argc, char** argv) {
           if (rr[i] > -1e30f) kl += std::exp((double)rr[i]) * (rr[i] - (l[i] - mx - std::log(z)));
         kl += kl_tail(l.data(), rr);  // (a compact reference's rest, read_kl_ref)
         sum += kl;
-        if (getenv("ARC_KL_SHOW") && kl > atof(getenv("ARC_KL_SHOW"))) printf("pos %zu KL %.3f\n", r, kl);  // (ARC_KL_SHOW=x: positions above x)
+        if (getenv("ARC_KL_SHOW") && kl > atof(getenv("ARC_KL_SHOW"))) {  // (ARC_KL_SHOW=x: positions above x, with the
+          const size_t t1 = std::max_element(rr, rr + V) - rr;              //  reference's top-2 margin in nats)
+          float s2 = -INFINITY;
+          for (size_t i = 0; i < V; ++i)
+            if (i != t1) s2 = std::max(s2, rr[i]);
+          printf("pos %zu KL %.3f, ref top-2 margin %.4f\n", r, kl, (double)rr[t1] - s2);
+        }
         mxk = std::max(mxk, kl);
-        agree += (std::max_element(l.begin(), l.end()) - l.begin()) == (std::max_element(rr, rr + V) - rr); kl_flip(r, l.data(), rr, V);
+        const bool same = (std::max_element(l.begin(), l.end()) - l.begin()) == (std::max_element(rr, rr + V) - rr);
+        agree += same;
+        kl_flip(r, l.data(), rr, V);
+        if (r >= half) {
+          sum_t += kl;
+          mxk_t = std::max(mxk_t, kl);
+          agree_t += same;
+        }
       }
       const size_t n = toks.size() - from;
       printf("KL decode path (ref || inferzero) = %.5f (mean over %zu positions, max %.5f), top-1 agreement %d/%zu%s\n",
              sum / n, n, mxk, agree, n, kl_ties().c_str());
+      if (toks.size() > half)
+        printf("KL decode tail, positions %zu-%zu = %.5f (max %.5f), top-1 agreement %d/%zu, without near-ties: %zu / %zu (%.1f %%)\n",
+               half, toks.size() - 1, sum_t / (double)(toks.size() - half), mxk_t, agree_t, toks.size() - half,
+               g_kl_tail.ok, g_kl_tail.n, g_kl_tail.n ? 100.0 * (double)g_kl_tail.ok / (double)g_kl_tail.n : 0.0);
+      g_kl_tail_from = (size_t)-1;
       return 0;
     }
     // warm-up so kernel compilation is not counted in the time to first token
@@ -2340,6 +2678,8 @@ static int run_main(int argc, char** argv) {
     std::vector<int> gen;
     int tok = tk[0].first;
     const uint64_t rb0 = eng.rd_bytes;
+    const uint64_t g_ln0 = zrt::launch_n, g_lt0 = zrt::launch_ns, g_sa0 = zrt::setarg_ns, g_sy0 = zrt::sync_n;  // (ARC_LAUNCH_STATS)
+    const std::vector<zrt::WhySnap> g_why0 = zrt::why_snap();
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0, accepted = 0, drafted = 0, copy_steps = 0, copy_drafted = 0, copy_accepted = 0;
     double mtp_draft_ms = 0, mtp_verify_ms = 0, mtp_done_ms = 0;  // (where an MTP step's time goes, 2026-11-18)
@@ -2404,6 +2744,16 @@ static int run_main(int argc, char** argv) {
     printf("\ngreedy:");
     for (int id : gen) printf(" %d", id);
     printf("\ngeneration: %zu tokens in %.1f ms (%.2f t/s)\n", gen.size(), gms, gen.size() / gms * 1000.0);
+    // (ARC_LAUNCH_STATS=1: the same lines as --bench-pp's tg, per generated token; plain generation printed none,
+    //  2026-12-10. With --mtp a step makes more than one token: per token still)
+    if (zrt::launch_stats && !gen.empty()) {
+      const double ng = (double)gen.size();
+      printf("launches: %.0f per token, host waits %.1f; host %.2f ms appending + %.2f ms setting arguments per token (%.1f us per launch)\n",
+             (double)(zrt::launch_n - g_ln0) / ng, (double)(zrt::sync_n - g_sy0) / ng, (zrt::launch_ns - g_lt0) / 1e6 / ng,
+             (zrt::setarg_ns - g_sa0) / 1e6 / ng,
+             (zrt::launch_ns - g_lt0 + zrt::setarg_ns - g_sa0) / 1e3 / std::max<uint64_t>(1, zrt::launch_n - g_ln0));
+      print_step_waits(g_why0, (int)gen.size());
+    }
     if (!eng.expert_stats().empty()) printf("%s\n", eng.expert_stats().c_str());
     {
       const double gb = (eng.rd_bytes - rb0) / 1e9;
@@ -2440,6 +2790,7 @@ static int run_main(int argc, char** argv) {
     for (auto& [ms, n] : rows)
       printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, 100 * ms / total, eng.prof_n[n],
              prof_bw(eng, n, ms).c_str());
+    print_grf_names(eng, rows);
   }
   return 0;
 }

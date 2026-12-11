@@ -360,6 +360,36 @@
   // int8 attention scale blocks per row: Gemma 4 one per 64 dims (its V rows have a few large dims, which a single
   // row scale lets swamp the others: measured against an f32 reference), Qwen one per row (as accurate there, faster)
   std::string sb_opt(int hd) const { return " -DSB=" + std::to_string(hp.swa_rings ? hd / 64 : 1); }
+  // ARC_KV_V4R=1 (opt-in, KL-checked): the int8 cache's V rotated per head (a fixed sign per dim, then Walsh-Hadamard)
+  // and stored in 4 bits, half its bytes (kernels/ops_attn.cl -DV4R): K / V 520 -> 392 bytes a position and kv head.
+  // Only where V is the int8 cache of the Qwen attention with one scale a row and 256-dim heads: Qwen3.5 / 3.6 / 3.8
+  // and Qwen4's fast mode; not Qwen4's precise mode (f16 rows), Qwen3 dense, Gemma 4, DeepSeek-V4.1 or Inkling 2,
+  // whose caches are their own. Every program builds the same choice (the switch read once, the rest from the model),
+  // the shards of a split model included. With it unset every build option and buffer is as before
+  bool kv_v4r() const {
+    static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
+    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
+           hp.head_dim == 256;
+  }
+  std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
+  // ARC_KV_V4R_WIN=N (opt-in, with ARC_KV_V4R=1; N keys, rounded up to whole 64-key steps): the last N keys of the
+  // cache also kept as int8 V (rotated as the 4-bit copy, one scale a row), read in place of their 4-bit blocks by the
+  // decode attention (attn_decode, attn_dsplit, attn_split, QSA's attn_decode); older keys stay 4-bit. A ring of
+  // kv_v4w() 16-key blocks a kv head in a buffer of its own a layer (Layer::vwin, ops_attn.cl V4W), each block tagged
+  // with the cache block it holds; a reader takes the int8 copy only where the tag matches, so a reader that does not
+  // know the window, a restored state (its tags cleared) or a rewind reads the 4-bit blocks, which are always written.
+  // Not saved with a state: the saved layout is the 4-bit one (state_flags' bit 128)
+  int kv_v4w() const {
+    static const int keys = getenv("ARC_KV_V4R_WIN") ? std::max(0, atoi(getenv("ARC_KV_V4R_WIN"))) : 0;
+    return kv_v4r() && keys > 0 ? (keys + 63) / 64 * 4 : 0;
+  }
+  std::string v4w_opt() const { return kv_v4w() ? " -DV4W=" + std::to_string(kv_v4w()) : ""; }
+  // bytes of a layer's window (kernels/ops_attn.cl V4W_CH a kv head: the int8 blocks, their scales, the tags)
+  size_t v4w_bytes() const { return (size_t)hp.n_head_kv * kv_v4w() * (hp.head_dim * 16 + 68); }
+  // the window as the last argument of attn_prep and the decode attention kernels built with v4r_opt (V4W_ARG)
+  void v4w_arg(cl_kernel k, const Layer& L) const {
+    if (kv_v4w()) set_last_arg(k, L.vwin);
+  }
 
   int gq() const { return gq_div(hp.n_head / hp.n_head_kv, 4); }
   // (ARC_ATTN_FA_DEFS: further -D options for attn_fa's test forms, -DFA_U1 (kernels/ops_attn.cl, docs/spills.md);
@@ -373,6 +403,12 @@
   //  ARC_ATTN_FA_GQ=n); each head's arithmetic unchanged, so the same results bit for bit. The attention plan's since
   //  2026-12-05, zero/gemm/attn_plan.h)
   int fa_gq() const { return attn_plan().fa_gq; }
+  // (attn_fa's value rows as sub-group block reads, the plan's vb: -DFA_VB, every build but the QSA decode's key split)
+  std::string fa_vb_def() const { return attn_plan().fa_vb ? " -DFA_VB" : ""; }
+  // (its loops one row at a time, the plan's u1: -DFA_U1, every build)
+  std::string fa_u1_def() const { return attn_plan().fa_u1 ? " -DFA_U1" : ""; }
+  // (QSA's list split, both modes: its target of sub-groups in flight; a tensor shard's own with the plan's qsh)
+  int qsa_dec_sg() const { return opt.tp_size > 1 && attn_plan().qsh > 0 ? attn_plan().qsh : attn_plan().dec_sg; }
   // the largest number of q heads <= cap that divides hpg: a sub-group of the attention kernels holds GQ consecutive
   // q heads and reads the kv head of the first (hpg 5 with GQ 4 gave heads 5-7 kv head 0)
   static int gq_div(int hpg, int cap) {
@@ -484,6 +520,10 @@
       xw8_src_ = read_file(opt.kernel_dir + "/gemm_xw8.cl");
       if (xw8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm_xw8.cl");
     }
+    if (which == "mxw8" && mxw8_src_.empty()) {  // (the MoE expert tiles on 8-lane XMX, wide: ARC_MOE_XW8, expert.h)
+      mxw8_src_ = read_file(opt.kernel_dir + "/moe_xw8.cl");
+      if (mxw8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/moe_xw8.cl");
+    }
     if (which == "x8" && x8_src_.empty()) {  // (the XMX prompt GEMM of GPUs with 8-lane sub-groups, gemm_kernel)
       x8_src_ = read_file(opt.kernel_dir + "/gemm_x8.cl");
       if (x8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm_x8.cl");
@@ -523,6 +563,7 @@
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
                              : which == "asr" ? asr_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ :which == "attnx" ? attnx_src_ : which == "attnfx" ? attnfx_src_ : which == "attnfx16" ? attnfx16_src_ : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
+                             : which == "mxw8" ? mxw8_src_
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
     //  ops.cl's rmsnorm_h8r)
@@ -563,12 +604,25 @@
     static const int t = getenv("ARC_XMX_TRY") ? atoi(getenv("ARC_XMX_TRY")) : 0;
     return t == 2 ? " -DTP=8" : t == 3 ? " -DTP=8 -DDBG_NOBCAST" : " -DXMX -DTP=8";
   }
+  // The 140T preset's XMX form (gemm_x8.cl, 32 tokens, 2 column groups): its register file per layout, 1 = 128, 0 =
+  // 256. 128 only for H8R (111), the layout its 2026-11-08 sweep measured at 128 (docs/xe2-tuning.md: the other
+  // layouts spilled there at 32 tokens). ocloc 26.40 arl-h / dg2-g10, 2026-12-09, scratch messages at 128 / 256: 111
+  // 0 / 0; 110 297 / 0; 100-103 133-677 / 0, with or without -DACT32, the same or fewer instructions at 256 (a 140T's
+  // driver 26.44 printed the same forms spilling 1,568-9,984 bytes a thread: tof06, #127). Bit for bit either way
+  static int p140_g128(int qtype) { return qtype == 111 ? 1 : 0; }
   // (xe2_gemm_grf / moe_grf / cg: zero/xe2/engine_xe2.h, the defaults on GPUs without XMX)
   // tm: tokens per sub-group (0: gemm_tm()); g128: 1 the default register file, 0 256 registers, -1 xe2_gemm_grf()
   // (the 140T preset, zero/xe2/engine_xe2.h p140_, picks both per GEMM)
   cl_kernel gemm_kernel(int qtype, bool act32, int xmx = -1, int cg = 1, int tm = 0, int g128 = -1) {
     const int tmv = tm ? tm : gemm_tm();
-    const std::string grf = g128 < 0 ? xe2_gemm_grf() : g128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
+    std::string grf = g128 < 0 ? xe2_gemm_grf() : g128 ? std::string() : std::string("-cl-intel-256-GRF-per-thread ");
+    // (the 16-lane XMX form at the default 128 where it spills there: 256, xmx_fits128 in zero/gemm/layer.h.
+    //  ARC_GEMM_GRF=128 asked for keeps 128; an ARC_GRF entry for gemm still decides over both, zero/clrt.h)
+    {
+      static const bool ask128 = getenv("ARC_GEMM_GRF") && std::string(getenv("ARC_GEMM_GRF")) == "128";
+      if (g128 < 0 && grf.empty() && !ask128 && !cl_.sg8 && (xmx < 0 ? xmx_ : xmx != 0) && !xmx_fits128(qtype, act32))
+        grf = "-cl-intel-256-GRF-per-thread ";
+    }
     // (a GPU with 8-lane sub-groups, Arrow Lake H: its DPAS needs a kernel of its own, for the W8 and H8 layouts; the
     //  native types stay on DP4a there. ARC_XMX_TRY=2 / 3: the same kernel with DP4a for DPAS, right and wrong)
     if (cl_.sg8) {
@@ -586,8 +640,17 @@
     //  103, 102 -DACT32 and 103 -DACT32 spilled with it, ocloc 26.40 bmg-g21 / bmg-g31 / lnl-m 29-73 scratch messages
     //  (MaineTim's B60, #121: 1,024 / 1,920 / 2,176 bytes a thread), and 0 without it; 2026-12-08)
     const bool tp_keep = (qtype == 102 || qtype == 103) && gemm_defaults().w8min_tp_keep && !grf.empty();
+    // (101 without -DACT32 on DP4a at 16 tokens, on the GPUs with 32-byte registers (8-lane sub-groups: Xe-LPG, the 140T,
+    //  Alchemist): 8 tokens a step instead of gemm.cl's 16. At TP 16 it spills 15 scratch messages at 256 registers,
+    //  ocloc 26.40 mtl-h / arl-h / dg2-g10 (a 140T's driver 26.44: 288 bytes a thread, tof06, #127), at TP 8 none, with
+    //  the same instructions (1,793 / 1,792). Each token's sums keep their terms and order: bit for bit. The laptop's
+    //  driver (32.0.101.9175) does not spill it at 16, and TP 8 is faster there too: the 27B --act256 (101 without
+    //  -DACT32) pp4096 A B B A (TP 16 / 8 / 8 / 16) 111.5 / 137.6 / 127.0 / 109.4 tok/s, gate + up + down 23.7 / 17.8 /
+    //  19.8 / 23.9 s. 2026-12-09)
+    const bool tp8 = cl_.sg8 && qtype == 101 && !act32 && tmv == 16 && !(xmx < 0 ? xmx_ : xmx != 0);
     return kernel("gemm", grf + "-DQTYPE=" + std::to_string(qtype) + (act32 ? " -DACT32" : "") +
                               (tmv != 16 ? " -DTM=" + std::to_string(tmv) : std::string()) +
+                              (tp8 ? " -DTP=8" : "") +
                               (tp_keep ? " -DW8M_TP_KEEP" : "") + xe2_cg_defs(cg) + gemm_extra() +
                               ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
                   "gemm");
@@ -615,6 +678,24 @@
     return on;
   }
   bool moe_x8_ok_ = true;
+  // ARC_MOE_XW8=1 (2026-12-08, opt-in until an A770 / a 140T measures it, #125 / #127): the MoE expert tiles on 8-lane
+  // XMX with a wider tile (zero/kernels/moe_xw8.cl: a 16-slot tile x 32 columns a sub-group for per-32 scales, x 16 for
+  // per-16, against gemm_x8's x 8), for the W8 layouts 100 / 101. Takes precedence over ARC_MOE_X8. Checked at start
+  // against the DP4a tile kernel bit for bit (xmx_check); a difference keeps the tiles off it (moe_xw8_ok_)
+  // (its value: 1 or 32 the widest spill-free form (32 columns for 101, 16 for 100); 16 the 16-column form for both,
+  //  for the owners' A B; NC 4, 64 columns, spills 653 bytes and is not built)
+  static int moe_xw8_cols() {
+    static const int v = getenv("ARC_MOE_XW8") ? atoi(getenv("ARC_MOE_XW8")) : 0;
+    return v;
+  }
+  static bool moe_xw8_env() { return moe_xw8_cols() != 0; }
+  // (ARC_MOE_XW8_TEST=2 / 3: engine.h's experts-alone path on an 8-lane iGPU without XMX, DPAS emulated right / wrong)
+  static int moe_xw8_test() {
+    static const int v = getenv("ARC_MOE_XW8_TEST") ? atoi(getenv("ARC_MOE_XW8_TEST")) : 0;
+    return v == 2 || v == 3 ? v : 0;
+  }
+  bool moe_xw8_ok_ = true;
+  bool moe_xw8_solo_ = false;  // (its tiles on XMX by themselves, XMX off for the rest: an 8-lane iGPU, engine.h)
   // (16 lanes: the native Q8_0 form's MoE tile (QTYPE 8) passed xmx_check on XMX. False until it has, so XMX forced on
   //  without the check (ARC_XMX_FORCE) keeps those tiles on DP4a; engine_moe.h)
   bool moe_q8_xmx_ok_ = false;
@@ -725,6 +806,10 @@
             " against the CPU): answers will be wrong. Install Intel's current Arc / Core Ultra graphics driver.";
     }();
   }
+  // (the check's MoE tile cases (100 / 101 / 8 "moe"), only for a model with experts: a dense model never launches
+  //  those kernels, yet built them at start-up, QTYPE 8's tile among them, which spills on a B580 (cbetti's log,
+  //  2026-12-09). engine.h keys the cached result by it, so a MoE model after a dense one in a server checks them)
+  bool xmx_check_moe() const { return hp.moe || hp.n_expert > 0; }
   bool xmx_check(int mode = 0) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     // (M: 4 tiles of tm tokens, so every work-group shape below covers at least one; 64 with the default tm 16)
@@ -789,6 +874,7 @@
       for (int q : {101, 100, 103, 102, 8, 12, 13, 14, 110, 111})  // (110, 111: H8, zero/engine_h8.h, never per-32 activations)
         for (int a32 = q >= 110 ? 0 : 1; a32 >= 0; --a32) {
           // (only when asked for: an H8 kernel that fails its check must not take XMX away from everything else)
+          if (mode == 2) continue;  // (mode 2: moe_xw8's tiles alone, below)
           if (mode == 0 ? q >= 110 : (q < 110 || !(h8_ && (!p140_ || h8_env()) && q == h8_qtype()))) continue;  // (H8: mode 1 only)
           if (cl_.sg8 && q < 100) continue;  // (the native types stay on DP4a on 8-lane GPUs: nothing to compare)
           const std::string nm = std::to_string(q) + (a32 ? "/act32" : "");
@@ -817,7 +903,7 @@
       try {
       for (int q : {100, 101})  // (the tile kernel has no layouts with mins)
         for (int acc : {0, 2}) {
-          if ((cl_.sg8 && !moe_x8_env()) || mode != 0) continue;  // (DP4a on 8-lane GPUs: moe_gemm_kernel)
+          if ((cl_.sg8 && !moe_x8_env()) || mode != 0 || !xmx_check_moe()) continue;  // (DP4a on 8-lane GPUs: moe_gemm_kernel)
           auto make = [&](int x) { return moe_gemm_kernel(q, x); };
           check(std::to_string(q) + "/moe" + (acc ? "/swiglu" : ""), make, [&](cl_kernel k) {
             int MM = M, NN = N, KK = K, ldc = N, ac = acc, e0 = 0, e1 = 2, um = acc ? 1 : 0, us = acc ? 0 : 1;
@@ -841,7 +927,7 @@
       //  Q5_0, IQ4_NL, and NVFP4 with ARC_NVFP4_FOLD=1), checked as 100 / 101 are. A difference or a build failure keeps
       //  DP4a for those tiles alone (moe_q8_xmx_ok_) and XMX for the rest. 2026-12-02, the Researcher: it ran on XMX
       //  unchecked. 8 lanes: the native types never reach XMX (engine_moe.h), nothing to compare)
-      if (!cl_.sg8 && mode == 0) {
+      if (!cl_.sg8 && mode == 0 && xmx_check_moe()) {
         const std::string bad_before_q8 = bad;
         try {
           for (int acc : {0, 2}) {
@@ -876,8 +962,42 @@
                                  : ("DIFFER from DP4a (" + bad.substr(bad_before_moe.size()) + " ): DP4a kept for them (please report)").c_str());
         bad = bad_before_moe;  // (the dense kernels keep XMX)
       }
-      // (the Arc 140T preset, zero/xe2/engine_xe2.h p140_: its own kernels, XMX at 32 tokens, 2 column groups and 128
-      //  registers, against the DP4a default (16 tokens, 256 registers) bit for bit: the W8 layouts with and without
+      // (ARC_MOE_XW8: moe_xw8's tiles against the DP4a tile kernel, in the shape the engine launches (N 64: two column
+      //  groups a sub-group for 101, two column sub-groups a work-group) and with one column sub-group, a tile left to
+      //  loop in each; a difference or a build failure keeps them off, moe_xw8_ok_, and XMX for the rest)
+      // (mode 2, the experts alone: an 8-lane iGPU whose dense GEMMs stay on DP4a (XMX off there, engine.h), the
+      //  Researcher's review of 365ef767: ARC_MOE_XW8=1 alone is enough on a 140T)
+      if (cl_.sg8 && moe_xw8_env() && (mode == 0 || mode == 2)) {
+        const std::string bad_before_xw8 = bad;
+        try {
+          for (int q : {100, 101})
+            for (int acc : {0, 2})
+              for (int one : {0, 1}) {
+                int nc = 0, wgx = 0, which = 0;
+                if (!moe_xw8_shape(q, N, nc, wgx, 1)) continue;
+                if (one) wgx = 1;
+                auto make = [&](int x) { which = x; return x ? moe_xw8_kernel(q, nc, wgx) : moe_gemm_kernel(q, 0); };
+                check(std::to_string(q) + "/xw8-" + std::to_string(16 * nc) + "x" + std::to_string(wgx) + (acc ? "/swiglu" : ""),
+                      make, [&](cl_kernel k) {
+                        int MM = M, NN = N, KK = K, ldc = N, ac = acc, e0 = 0, e1 = 2, um = acc ? 1 : 0, us = acc ? 0 : 1;
+                        set_args(k, 0, bq, bh, ba, bs, bb, bc, MM, NN, KK, ldc, ac, bt, bts, e0, e1, bm, um, bw, us);
+                        size_t gws[2] = {(size_t)N, one ? 2u : 3u}, lws[2] = {16, one ? 2u : 1u};
+                        if (which) gws[0] = (size_t)N / (16 * nc) * 8, lws[0] = 8 * (size_t)wgx;
+                        run("xmx_check", k, 2, gws, lws);
+                      });
+              }
+        } catch (const std::exception& e) {
+          bad += std::string(" moe-xw8 does not build (") + e.what() + ")";
+        }
+        moe_xw8_ok_ = bad == bad_before_xw8;
+        zlog::eprintf("inferzero: the MoE expert GEMMs on 8-lane XMX, wide tiles (moe_xw8, ARC_MOE_XW8=1%s): %s\n",
+                      mode == 2 ? "; alone, the dense GEMMs stay on DP4a" : "",
+                      moe_xw8_ok_ ? "the same results as DP4a bit for bit"
+                                  : ("DIFFER from DP4a (" + bad.substr(bad_before_xw8.size()) + " ): not used (please report)").c_str());
+        bad = bad_before_xw8;  // (the dense kernels keep XMX)
+      }
+      // (the Arc 140T preset, zero/xe2/engine_xe2.h p140_: its own kernels, XMX at 32 tokens, 2 column groups and its
+      //  register file (p140_g128), against the DP4a default (16 tokens, 256 registers) bit for bit: the W8 layouts with and without
       //  per-32 activation scales and H8R, stored, in two split-K pieces and with the fused SwiGLU)
       if (mode == 1 && p140_ && bad.empty()) {
         const int wgy = 2;
@@ -888,7 +1008,7 @@
               std::vector<float> out[2];
               for (int x = 0; x < 2; ++x) {
                 const int tmx = x ? 32 : 16, cgx = x ? 2 : 1;
-                cl_kernel k = x ? gemm_kernel(q, a32 != 0, 1, 2, 32, 1) : gemm_kernel(q, a32 != 0, 0, 1, 16, 0);
+                cl_kernel k = x ? gemm_kernel(q, a32 != 0, 1, 2, 32, p140_g128(q)) : gemm_kernel(q, a32 != 0, 0, 1, 16, 0);
                 CL_CHECK(clEnqueueWriteBuffer(cl_.queue, bc, CL_TRUE, 0, c0.size() * 4, c0.data(), 0, nullptr, nullptr));
                 size_t gws[2] = {(size_t)N * (M / tmx / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cgx, (size_t)wgy};
                 for (int sp = 0; sp < pieces; ++sp) {

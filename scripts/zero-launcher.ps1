@@ -366,7 +366,7 @@ $gpuOrderBox = New-Text 90  # (-GpuOrder: ARC_GPU_ORDER, #120; empty: measured f
 $tsplitBox = New-Text 90    # (-TensorSplit: each GPU's share of the layers, with Split by layers)
 $npuBox = New-Combo @("off", "on") 60
 $noStreamChk = New-Check "every expert on the GPU (no SSD reads, smaller context)"
-$preciseChk = New-Check "precise mode (Flash Next, on by default; off: the fast mode, prompts ~1.7x as fast, less exact; AutoRound: always)"
+$preciseChk = New-Check "precise mode (Flash Next, on by default; off: the fast mode, prompts ~1.7x as fast, less exact)"
 $keepThinkChk = New-Check "earlier turns keep their reasoning"
 $whisperBox = New-EditCombo @("off", "auto") 170
 $asrBox = New-EditCombo @("auto", "off") 170
@@ -816,7 +816,7 @@ function Get-SwState {
   $words = @()
   if ($g) { foreach ($e in $g.entries) { if ($e.opts) { $words += @($e.opts.PSObject.Properties | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Name }) } } }
   $ch = @{}; foreach ($k in $script:optChoice.Keys) { if ($k -ne "fn_precise") { $ch[$k] = $script:optChoice[$k] } }
-  $ch["fn_precise"] = $(if (($m -and $m.precise_only) -or (Test-Precise)) { "on" } else { "off" })
+  $ch["fn_precise"] = $(if (Test-Precise) { "on" } else { "off" })
   $gp = $(if ($script:over.ContainsKey("gpus")) { [int]$script:over["gpus"] } else { 1 })
   return @{ words = @($words | Select-Object -Unique); pc = $script:pcKinds; gpus = $gp; drafting = [bool]($g -and $g.draft -ne "off"); choice = $ch }
 }
@@ -875,7 +875,6 @@ function Update-Switches {
     foreach ($id in $script:swRows.Keys) {
       $r = $script:swRows[$id]; $o = $r.row; $cb = $r.box
       $why = Get-SwReason $script:catalog $o $st
-      if ($id -eq "fn_precise" -and $m -and $m.precise_only) { $why = "always on for this model" }
       if ($id -eq "fn_precise") { $cb.CheckState = $(if ($st.choice["fn_precise"] -eq "on") { "Checked" } else { "Unchecked" }) }
       elseif ($script:optChoice.ContainsKey($id)) { $cb.CheckState = $(if ($script:optChoice[$id] -eq "off") { "Unchecked" } else { "Checked" }) }
       elseif ($r.auto) { $cb.CheckState = "Indeterminate" }
@@ -1762,7 +1761,7 @@ function Get-StartArgs([switch]$Speech) {
         }
       }
       "npu" { $a += @("-Npu", $v) }  # (off too: a running server's on is kept otherwise)
-      "precise" { if ($m.opts.flashnext -and -not $m.precise_only) { $a += $(if ($v) { "-Precise" } else { "-Fast" }) } }  # (on too, as -Npu: a running server keeps -Fast otherwise; Flash Next only)
+      "precise" { if ($m.opts.flashnext) { $a += $(if ($v) { "-Precise" } else { "-Fast" }) } }  # (on too, as -Npu: a running server keeps -Fast otherwise; Flash Next only)
       "no_stream" { if ($v -and $m.moe) { $a += "-NoStream" } }
       "preserve_think" { if ($v) { $a += "-PreserveThinking" } }
       "whisper" { if ($v) { $a += @("-Whisper", $(if ($v -in "auto", "off") { $v } else { "`"$v`"" })) } }
@@ -2278,7 +2277,10 @@ function Show-LoadBar {
       $msg.Text = "Loading: $($Matches[2])  ($pct %, $secs s)"
     } else {
       $loadBar.Style = "Marquee"
-      $msg.Text = "Loading: $($Matches[2])  ($secs s)"
+      $step = $Matches[2]
+      # (kernels really being compiled: a phase of its own, "Compiling kernels: N so far", not "Loading")
+      $phase = $(if ($step -like "compiling kernels*") { "C" + $step.Substring(1) } else { "Loading: $step" })
+      $msg.Text = "$phase  ($secs s)"
     }
   } else {
     $loadBar.Style = "Marquee"

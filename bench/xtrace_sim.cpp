@@ -17,6 +17,7 @@
 #include <list>
 #include <memory>
 #include <queue>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -165,12 +166,19 @@ struct Slru : Lru {
 // tier holds is no SSD read. old: what the SSD reads goes into the tier while it has room, and stays (the engine before
 // ARC_XTIER_COMP). comp: ARC_XTIER_COMP's complement: the SSD's reads stay out; an expert the cache drops goes in if it
 // is not there and there is room; one the cache takes from the tier leaves it. evict: the complement whose full tier
-// drops its least recently demoted expert for the new one (an exclusive two-level LRU)
+// drops its least recently demoted expert for the new one (an exclusive two-level LRU). Prompt chunks (#123, 2026-12-09:
+// a chunk sweeps the layers in order and touches nearly every expert, so oldest-first evicts exactly what the next
+// chunk needs): scan keeps a full tier as it is (the demotion dropped), mru evicts the newest record instead
+// epoch (2026-12-09): scan's rule per prompt pass. Each record carries the pass that demoted it; a full tier on a
+// prompt chunk evicts its oldest record of an earlier pass, and drops the demotion only when every record is of this
+// pass (a repeated or new prompt refreshes the tier; a pass does not evict what it demoted itself)
 struct Tier {
-  bool comp = false, evict = false;
+  bool comp = false, evict = false, scan = false, mru = false, epoch = false;
+  int ep = 0;                              // (the pass: +1 at each prompt call after a generation call or a run start)
+  std::unordered_map<int, int> ep_of;      // (the pass that demoted each record)
   size_t cap = 0;
   Od in;  // (front: the least recently demoted)
-  int64_t ssd = 0, hits = 0, lost = 0, ssd_late = 0, reread = 0;
+  int64_t ssd = 0, hits = 0, lost = 0, ssd_late = 0, reread = 0, ssd_prompt = 0;
   KeySet seen;  // (experts read or held before: an SSD read of one is a re-read, not a first touch)
   const bool* late = nullptr;  // (the second half of the trace's generation calls)
 };
@@ -191,6 +199,7 @@ struct LruT : Lru {
         if (t->comp) t->in.del(k);
       } else {
         ++t->ssd;
+        if (prompt) ++t->ssd_prompt;
         if (t->late && *t->late) ++t->ssd_late;
         if (!t->seen.insert(k).second) ++t->reread;
         if (!t->comp && t->in.size() < t->cap) t->in.add(k);
@@ -199,8 +208,13 @@ struct LruT : Lru {
         const int v = victim(cur);
         od.del(v);
         if (t->comp && !t->in.has(v)) {
-          if (t->in.size() >= t->cap && t->evict && t->cap > 0) t->in.pop_front(), ++t->lost;
-          if (t->in.size() < t->cap) t->in.add(v); else ++t->lost;
+          const bool older = t->epoch && t->in.size() > 0 && t->ep_of[t->in.order.front()] < t->ep;
+          if (t->in.size() >= t->cap && t->evict && t->cap > 0 && !(prompt && (t->scan || (t->epoch && !older)))) {
+            if (prompt && t->mru) t->in.del(t->in.order.back());
+            else t->in.pop_front();
+            ++t->lost;
+          }
+          if (t->in.size() < t->cap) t->in.add(v), t->ep_of[v] = t->ep; else ++t->lost;
         }
       }
       od.add(k);
@@ -242,6 +256,7 @@ static size_t pool_index(const Hdr& h, int l) {
 }
 
 static bool g_late = false;  // (set by run(): in the second half of the generation calls; --tier counts SSD reads there)
+static Tier* g_tier = nullptr;  // (the tier run() advances the pass of, --tier)
 static void run(const Hdr& h, const std::vector<Call>& calls, const Make& make, Cnt* counts, int64_t& gen_miss,
                 int64_t& prompt_read) {
   std::vector<std::unique_ptr<Policy>> P;
@@ -250,8 +265,11 @@ static void run(const Hdr& h, const std::vector<Call>& calls, const Make& make, 
   int64_t gen_calls = 0, gen_all = 0, gen_seen = 0;
   for (auto& c : calls) gen_all += !c.run_start && !c.prompt;
   g_late = false;
+  bool was_prompt = false;
   for (auto& c : calls) {
-    if (c.run_start) continue;
+    if (c.run_start) { was_prompt = false; continue; }
+    if (c.prompt && !was_prompt && g_tier) ++g_tier->ep;  // (a new prompt pass: epoch's rule)
+    was_prompt = c.prompt;
     if (!c.prompt) g_late = ++gen_seen > gen_all / 2;
     std::vector<int> keys;
     for (int e : c.ids) keys.push_back(c.l * h.NE + e);
@@ -342,14 +360,21 @@ int main(int argc, char** argv) {
            "  --tier: a RAM tier of f x every expert beside the trace's cache, its SSD reads under the old policy and\n"
            "          ARC_XTIER_COMP's complement (issue #133)\n"
            "  --cache f: each pool's slots set to f x its layers' experts instead of the trace's (the trace's keys\n"
-           "          first, the rest empty)\n");
+           "          first, the rest empty)\n"
+           "  --repeat N: the trace's requests N times in one process; --relabel: each repeat with every layer's\n"
+           "          experts permuted (a different prompt with the same statistics)\n");
     return argc < 2 ? 2 : 0;
   }
   const char* path = argv[1];
   std::vector<double> tiers;
   double cache_f = 0;
+  int repeat = 1;
+  bool relabel = false;
+  for (int a = 2; a < argc; ++a)
+    if (!strcmp(argv[a], "--relabel")) relabel = true;
   for (int a = 2; a + 1 < argc; ++a)
     if (!strcmp(argv[a], "--cache")) cache_f = atof(argv[a + 1]);
+    else if (!strcmp(argv[a], "--repeat")) repeat = std::max(1, atoi(argv[a + 1]));
     else if (!strcmp(argv[a], "--tier")) {
       std::string s = argv[a + 1];
       for (size_t p = 0; p <= s.size();) {
@@ -366,6 +391,26 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     fprintf(stderr, "xtrace_sim: %s: %s\n", path, e.what());
     return 1;
+  }
+  // (--repeat N: the trace's requests N times in one process, as a server meets them; --relabel: each repeat after the
+  //  first with every layer's experts permuted (fixed seed), a different prompt with the same statistics. The tier
+  //  rules on repeated or changing prompts, 2026-12-09)
+  if (repeat > 1) {
+    std::vector<Call> one;
+    for (auto& c : calls)
+      if (!c.run_start) one.push_back(c);
+    std::mt19937 rng(12345);
+    for (int r = 1; r < repeat; ++r) {
+      std::vector<std::vector<int>> perm(h.NL, std::vector<int>(h.NE));
+      for (auto& p : perm) {
+        for (int e = 0; e < h.NE; ++e) p[e] = e;
+        if (relabel) std::shuffle(p.begin(), p.end(), rng);
+      }
+      for (Call c : one) {
+        for (int& e : c.ids) e = perm[c.l][e];
+        calls.push_back(std::move(c));
+      }
+    }
   }
   if (cache_f > 0) {
     std::vector<int> nl(h.pools.size(), 0);
@@ -414,17 +459,18 @@ int main(int argc, char** argv) {
     for (double f : tiers) {
       printf("  tier %.2f (%lld records), cache + tier %.0f %% of the experts:\n", f, (long long)(f * h.NL * h.NE),
              100.0 * (cached + f * h.NL * h.NE) / ((double)h.NL * h.NE));
-      const char* names[3] = {"old", "complement", "complement+evict"};
-      for (int m = 0; m < 3; ++m) {
+      const char* names[6] = {"old", "complement", "complement+evict", "+evict, scan", "+evict, mru", "+evict, epoch"};
+      for (int m = 0; m < 6; ++m) {
         Tier t;
-        t.comp = m >= 1, t.evict = m == 2;
+        t.comp = m >= 1, t.evict = m >= 2, t.scan = m == 3, t.mru = m == 4, t.epoch = m == 5;
+        g_tier = &t;
         t.cap = (size_t)(f * h.NL * h.NE);
         t.late = &g_late;
         int64_t gm, pr;
         run(h, calls, [&t](int n, const std::vector<int>& k) -> Policy* { return new LruT(n, k, &t); }, nullptr, gm, pr);
-        printf("    %-17s SSD %8lld, second half %7lld, re-reads %7lld | tier %8lld | %s %lld\n", names[m],
-               (long long)t.ssd, (long long)t.ssd_late, (long long)t.reread, (long long)t.hits,
-               m == 2 ? "evicted" : "dropped (full)", (long long)t.lost);
+        printf("    %-17s SSD %8lld (prompt %8lld), second half %7lld, re-reads %7lld | tier %8lld | %s %lld\n",
+               names[m], (long long)t.ssd, (long long)t.ssd_prompt, (long long)t.ssd_late, (long long)t.reread,
+               (long long)t.hits, m >= 2 ? "evicted / dropped" : "dropped (full)", (long long)t.lost);
       }
     }
     return 0;

@@ -544,6 +544,7 @@
   // rows from `hsrc` (main-model hidden states after the output norm, one position earlier), then eh_proj, one
   // gated-attention layer and the FFN (own KV cache). With `logits`, the shared head on the last row -> logits_.
   void mtp_rows(const int* toks, cl_mem hsrc, int n, int p0, bool logits, cl_mem hout = nullptr) {
+    MtpDims mtp_dims(*this);  // (a split: GPU 0's whole-shape layer; see engine_tp_shard.h)
     if (hp.hc) return mtp_rows_hc(toks, hsrc, n, p0, logits, hout);
     const int E = hp.n_embd;
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
@@ -720,11 +721,16 @@
     return ids;
   }
   // (from load_head: the head's raw rows on the host, the type they were uploaded in)
-  void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes) {
-    const int want = mtp_vocab_env(), V = lm_head_.N;
-    if (!want || !opt.mtp || opt.tp_size > 1 || hp.gemma || V <= 0) return;
+  void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
+    if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
+    int want = mtp_vocab_env();
+    const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
+    if (tp_on() && !want) {
+      want = draft_vocab_file(V).empty() ? V : 32768;
+      if (want == V) zlog::eprintf("inferzero: tensor split MTP drafts from the full %d-token head (no reduced-vocabulary list)\n", V);
+    }
+    if (!opt.mtp || hp.gemma || V <= 0 || draft_head_on()) return;
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
-    if (N >= V) return;
     std::vector<char> in(V, 0);
     std::vector<int> ids;
     auto take = [&](int id) {
@@ -812,12 +818,79 @@
   }
   bool copy_used_ = false;
   bool last_draft_copy() const { return copy_used_; }  // the drafts of the last mtp_draft were copied (R1)
+  // Split draft step (--gpus N --mtp). GPU 0 alone holds the MTP layer: it runs it over the pending rows and `tok`, and
+  // publishes the layer's last output row (n_embd floats, before the head's norm) in TpComm::mtp_row. Every shard then
+  // runs the head's norm and its own vocabulary slice over that row, and mtp_global_argmax picks one token, the same
+  // on every shard. The next draft repeats with that token. A second draft is made only above opt.mtp_min_p: each shard
+  // publishes its slice's max and sum of exponentials, GPU 0 combines them (the global softmax of the chosen token) and
+  // publishes stop or continue, so no shard decides alone.
+  std::vector<float> mtp_row_scratch_;
+  static bool mtp_trace_on() {  // (ARC_MTP_TRACE=1: the split drafter's placement and draft-id lines)
+    static const bool e = getenv("ARC_MTP_TRACE") && atoi(getenv("ARC_MTP_TRACE")) != 0;
+    return e;
+  }
+  std::vector<int> mtp_draft_split(int tok, int max_drafts) {
+    const int r = opt.tp_rank, E = hp.n_embd;
+    const size_t E4 = (size_t)E * 4;
+    std::vector<int> toks;
+    int np = 0;
+    if (r == 0) {  // (the pending accepted drafts' rows and tok's, as the one-GPU path)
+      toks = pend_toks_;
+      np = (int)toks.size();
+      if (np) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hpend_, hfin_, 0, 0, np * E4, 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * E4, E4, 0, nullptr, nullptr));
+      toks.push_back(tok);
+      pend_toks_.clear();
+    }
+    max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, kMaxDrafts));
+    if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
+    std::vector<int> drafts;
+    const size_t nl = (size_t)n_logits();
+    mtp_logits_host_.resize(nl);
+    mtp_row_scratch_.resize((size_t)E);
+    for (int k = 0;; ++k) {
+      if (r == 0) {
+        if (k == 0) mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, mtp_h_);
+        else mtp_rows(&drafts.back(), mtp_h_, 1, pos + 1 + (k - 1), true, mtp_h_);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtp_x_, CL_TRUE, (size_t)(k == 0 ? np : 0) * E4, E4, mtp_row_scratch_.data(), 0, nullptr, nullptr));
+      }
+      mtp_row_exchange(r == 0);  // (GPU 0's row to every shard, a barrier each side)
+      if (r != 0) {
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, E4, mtp_row_scratch_.data(), 0, nullptr, nullptr));
+        head_rows(0, 1, shnorm_, nullptr);
+      }
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
+      const auto first = mtp_logits_host_.begin(), last = first + nl;
+      auto mx = first;
+      for (auto it = first + 1; it != last; ++it)
+        if (*it > *mx) mx = it;  // (the first of equal values: the lowest id in this slice)
+      const int d = mtp_global_argmax(*mx, (int)(mx - first), false);
+      drafts.push_back(d);
+      if ((int)drafts.size() >= max_drafts) break;
+      if (mtp_stop_agree(*mx, softmax_den(&*first, nl, *mx))) break;  // (not confident: one draft only)
+    }
+    collect_profile();
+    if (mtp_trace_on()) {
+      static int mtp_debug_trace_steps = 0;
+      if (mtp_debug_trace_steps < 300) {
+        std::string ids;
+        for (int id : drafts) {
+          if (!ids.empty()) ids += ',';
+          ids += std::to_string(id);
+        }
+        zlog::eprintf("MTP_DRAFT_IDS rank=%d step=%d ids=%s\n", opt.tp_rank, mtp_debug_trace_steps, ids.c_str());
+      }
+      ++mtp_debug_trace_steps;
+    }
+    return drafts;
+  }
   // `tok` is the next token (sampled, not yet processed; it goes to position pos). Returns up to `max_drafts` greedy
   // drafts of the MTP block for the tokens after it: the second one is chained on the block's own output and only
   // made when the first has probability >= opt.mtp_min_p.
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+    TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
@@ -826,10 +899,15 @@
       if (!cd.empty()) {
         dfl_used_ = false;
         copy_used_ = true;
-        if (mtp_block_) mtp_sync_rows(tok);  // (the block's KV rows of the pending tokens and `tok`, as its drafts would)
+        // Each shard syncs its own MTP rows before a later MTP draft.
+        if (mtp_block_) mtp_sync_rows(tok);
         return cd;
       }
     }
+    // No drafter loaded (--copy-draft without --mtp: copy drafting alone; it fell through to the MTP block's null buffers,
+    // a crash at the first request, issue #127, 2026-12-10): no drafts, the caller decodes the token alone. Not on a
+    // split: GPUs 1.. have no MTP layer (has_mtp false) and must reach mtp_draft_split with GPU 0 (its collectives)
+    if (!has_mtp && !tp_on()) return {};
     dfl_used_ = dfl_ && (!mtp_block_ || dfl_pick());
     if (dfl_used_) {
       if (mtp_block_) mtp_sync_rows(tok);
@@ -841,6 +919,10 @@
       max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, this->max_drafts()));
       if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
       return gemma_draft(tok, max_drafts);
+    }
+    if (tp_on() && tp_) {  // (a split: the MTP layer is on GPU 0 or MTP is off; copy drafting above is the same on every shard)
+      if (!mtp_split_on_) return {};
+      return mtp_draft_split(tok, max_drafts);
     }
     const size_t E4 = mtp_hw() * 4;  // (h rows: Flash Next hc * E)
     std::vector<int> toks = pend_toks_;
@@ -859,21 +941,44 @@
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       const auto first = mtp_logits_host_.begin(), last = first + nl;
-      const auto mx = std::max_element(first, last);
-      const int d = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+      auto mx = first;
+      for (auto it = first + 1; it != last; ++it) {
+        const int id = draft_head_on() ? draft_ids_[(size_t)(it - first)] : (int)(it - first);
+        const int best_id = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+        if (*it > *mx || (*it == *mx && id < best_id)) mx = it;
+      }
+      const int local_id = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+      const int d = tp_on() ? mtp_global_argmax(*mx, local_id, draft_head_on()) : local_id;
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = softmax_den(&*first, nl, *mx);
-      if (1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
+      // A vocab-sharded head has only a local softmax denominator; making this decision
+      // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
+      if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
+    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
+    // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
+    if (tp_on() && mtp_trace_on()) {
+      static int mtp_debug_trace_steps = 0;
+      if (mtp_debug_trace_steps < 300) {
+        std::string ids;
+        for (int id : drafts) {
+          if (!ids.empty()) ids += ',';
+          ids += std::to_string(id);
+        }
+        zlog::eprintf("MTP_DRAFT_IDS rank=%d step=%d ids=%s\n", opt.tp_rank, mtp_debug_trace_steps, ids.c_str());
+      }
+      ++mtp_debug_trace_steps;
+    }
     return drafts;
   }
   // Main-model pass over [tok, drafts...] at positions pos, pos+1, ... Returns the logits of every row (row i
   // predicts the token after row i's token). The DeltaNet states after each draft-free prefix are kept so that
   // verify_done() can drop rejected drafts.
   const std::vector<float>& verify(int tok, const std::vector<int>& drafts) {
+    TP_MIRROR(verify(tok, drafts), TpMirror::kSpecLogits, 1 + (int)drafts.size());
     deferred_ = false;  // (engine_compact.h)
     if (dsp_) return dsp_verify(tok, drafts);
     const int T = 1 + (int)drafts.size();
@@ -894,9 +999,9 @@
     fail_point();
     spec_ = false;
     pos += T;
-    head_rows(0, T, out_norm_, hver_);
+    head_rows(0, T, out_norm_, has_mtp ? hver_ : nullptr);
     if (!skip_logits_read())  // (engine_compact.h)
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * T * 4, spec_logits_host_.data(),
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * T * 4, spec_logits_host_.data(),
                                    0, nullptr, nullptr));
     if (pos > written_hi_) written_hi_ = pos;
     collect_profile();
@@ -904,6 +1009,7 @@
   }
   // The first `accepted` drafts of the last verify() turned out right; the rest are dropped.
   void verify_done(int accepted) {
+    TP_MIRROR(verify_done(accepted), TpMirror::kNone, 0);
     if (dsp_) return dsp_verify_done(accepted);
     const size_t E4 = mtp_hw() * 4;  // (h rows: Flash Next hc * E)
     const cl_mem dfl_src = vrows_ ? dfl_vrows_ : nullptr;  // (a batched pass: the slot's own copy of its rows)
@@ -930,6 +1036,10 @@
     if (hp.hc && hp.ple_layer >= 0 && accepted < nd) hc_rollback(accepted + 1);
     else if (hp.qsa_own && accepted < nd) qsa_rollback(accepted + 1);
     if (accepted < nd) pos -= nd - accepted;
+    if (!has_mtp) {
+      last_drafts_.clear();
+      return;
+    }
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hver_, hlast_, accepted * E4, 0, E4, 0, nullptr, nullptr));
     if (gemma_mtp_) {  // the drafter keeps no state of its own
       last_drafts_.clear();

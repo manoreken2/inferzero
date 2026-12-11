@@ -28,10 +28,34 @@ const gemm::GpuDefaults& gemm_defaults() const {
 // The prompt GEMMs' and the 2-8-row GEMVs' register file: 128 a thread by default where this is true, else 256
 // (gemv_mt_grf256, xe2_gemm_grf; moved from zero/xe2/engine_xe2.h, 2026-12-05)
 // (128 registers only where a register is 64 bytes: on a GPU with 8-lane sub-groups, 32-byte registers, ocloc shows
-//  the XMX GEMM spilling with 128. The kinds with 16-lane sub-groups only, their entry's grf128: zero/gemm/kind_defaults.h)
+//  the XMX GEMM spilling with 128. The kinds with 16-lane sub-groups only, their entry's grf128: zero/gemm/kind_defaults.h.
+//  Even there not every XMX form fits: xmx_fits128 below says which do; the others build at 256)
 bool gemm_grf128() const {
   static const bool xmx_try = getenv("ARC_XMX_TRY") != nullptr;  // (read once: on the verification GEMVs' path)
   return xe2_ && (gemm_defaults().grf128 || xmx_try);
+}
+// Whether the 16-lane XMX prompt GEMM (gemm.cl -DXMX -DTP=8, with and without -DX2D) of a weight layout spills nothing
+// at 128 registers on this GPU kind; tiles: the expert form (-DACT32 -DMOE_TILES, moe_gemm_grf). ocloc 26.40,
+// 2026-12-09, scratch messages at 128 (none at 256 for any of them):
+//   bmg-g21 / bmg-g31 / lnl-m: QTYPE 102 83-107, 102 -DACT32 144-156, 14 (Q6_K) 48-66, 100 36-61; the tiles 14 61,
+//     100 36. A Pro B60's and a B580's drivers (26.40) printed the same forms spilling, 768-4,288 bytes a thread (#121,
+//     #123), and their 27B prompt was faster with those kernels at 256: pp4096 2,015 -> 2,064 and 1,995 -> 2,032
+//   ptl-h: only the tiles, 14 54 and 100 65
+//   pvc (the Max): the B-series' forms, 102 96-146, 102 -DACT32 156-201, 14 25-62, 100 17-58; the tiles 14 101, 100 94
+// Fit at 128 on all five: 8, 12, 13, 101, 103, 110, 111, and with -DACT32 14 and 100 too; the tiles 8 and 101 (the
+// tiles of the layouts with mins are DP4a only). A layout not checked, or a kind not listed: false, so 256.
+// But the B-series' Q8_0 tiles: a Pro B60's Windows driver (manoreken2, #121, .10.01, --spill-scan) spilled
+// -DACT32 -DMOE_TILES -DQTYPE=8 -DXMX -DTP=8 4,544 bytes a thread at 128, while ocloc 26.40 bmg-g21 gives 0: at 256
+// there since 2026-12-10 (the rebuild on spill already took it to 256 outside the scan)
+bool xmx_fits128(int qtype, bool act32, bool tiles = false) const {
+  const auto in = [qtype](std::initializer_list<int> l) { for (int u : l) if (u == qtype) return true; return false; };
+  switch (gemm_kind()) {
+    case gemm::Kind::Xe2HPG: case gemm::Kind::Xe2LPG: case gemm::Kind::Xe3LPG: case gemm::Kind::XeHPC:
+      if (tiles) return gemm_kind() == gemm::Kind::Xe2HPG ? in({101}) : in({GGML_Q8_0, 101});
+      if (gemm_kind() == gemm::Kind::Xe3LPG) return in({GGML_Q8_0, 12, 13, 14, 100, 101, 102, 103, 110, 111});
+      return in({GGML_Q8_0, 12, 13, 101, 103, 110, 111}) || (act32 && in({14, 100}));
+    default: return false;
+  }
 }
 // the route of the product running now, set by the branches of today's code as the layer takes them over (gemm_op.h)
 gemm::Route gemm_route_ = gemm::Route::None;
@@ -254,8 +278,9 @@ static std::string plan_params_text(const gemm::Plan& p) {
       if (!p.why || strcmp(p.why, "plan_experts") != 0) return "-";
       const gemm::ExpertParams& x = p.ex;
       if (p.route == gemm::Route::ExpertRg)
-        snprintf(b, sizeof b, "tm %d ny %d%s%s%s", x.tm, x.rg_ny, x.rgx ? " rgx" : "",
-                 x.q2g ? " two-pass" : "", x.rg_imul ? " imul" : "");
+        snprintf(b, sizeof b, "tm %d ny %d%s%s%s%s", x.tm, x.rg_ny, x.rgx ? " rgx" : "",
+                 x.q2g ? " two-pass" : "", x.rg_imul ? " imul" : "",
+                 x.rg_tm != 16 ? (x.rg_tm == 32 ? " xmx-tm 32" : " xmx-tm 64") : "");  // (ARC_MOE_RG_TM)
       else if (p.route == gemm::Route::ExpertGemm) {
         // (moe_gemm takes the planned CG only for a matrix whose rows it divides: N % (16 x CG) == 0, else CG 1; the
         //  line says so rather than print a CG a matrix may not run, the Researcher's review)

@@ -88,5 +88,7 @@ void hc_gemm_f32(cl_mem in, int ld_in, int K, int lo_in, cl_mem w, int wtype, in
   set_args(k, 0, in, ldi, kk, li, lr, hc, w, nn, C, lc, mm);
   const size_t nwi = (size_t)(N + hcf_nb - 1) / hcf_nb;  // (work-items: hcf_nb columns each)
   size_t gws[2] = {(size_t)256 * ((nwi + 255) / 256), (size_t)(Mp + hcf_rows - 1) / hcf_rows}, lws[2] = {256, 1};
+  // (--prof: the weight rows read once, the input rows and the f32 outputs; 2 x Mp x N x K floating-point operations)
+  launch_flops((uint64_t)N * K * (wtype == (int)kHcQ8S ? 320 : gguf_sb_bytes(wtype)) / 256 + (uint64_t)Mp * K * 4 + (uint64_t)Mp * N * 4, 2ull * Mp * N * K);
   run("hc_gemm_f32", k, 2, gws, lws);
 }

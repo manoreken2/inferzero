@@ -99,7 +99,15 @@
       const Json& rf = body["response_format"];
       const std::string ty = rf["type"].str();
       if (ty == "json_object") jc = std::make_unique<jcon::Checker>(Json::object(), true);
-      else if (ty == "json_schema") jc = std::make_unique<jcon::Checker>(rf["json_schema"]["schema"].is_object() ? rf["json_schema"]["schema"] : Json::object(), false);
+      else if (ty == "json_schema") {
+        // (a keyword the answer could not be held to is refused, named with its path, not passed over: #144)
+        const Json& sch = rf["json_schema"]["schema"];
+        if (sch.is_object()) {
+          const std::string why = jcon::unsupported(sch);
+          if (!why.empty()) return rs.send(400, "application/json", err("response_format json_schema: " + why).dump());
+        }
+        jc = std::make_unique<jcon::Checker>(sch.is_object() ? sch : Json::object(), false);
+      }
       if (jc) tools = Json();  // (structured answers, no tool calls)
     }
     // tool calls (Gemma 4 and Qwen formats): while a call is open, only tokens that keep it well formed and fitting
@@ -111,6 +119,21 @@
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(tools);
         else if (!ink_ && !ds_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2 and DeepSeek-V4.1: no constraint yet)
         if (tcc && tcc->empty()) tcc.reset();
+      }
+      // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
+      //  refused, but named once a request in the log, #144)
+      if (tcc) {
+        std::string skipped;
+        int n = 0;
+        for (const Json& t : tools.items()) {
+          const Json& f = t["function"].is_object() ? t["function"] : t;
+          if (!f["parameters"].is_object()) continue;
+          std::vector<std::string> all;
+          jcon::unsupported(f["parameters"], &all);
+          for (const std::string& m : all)
+            if (n++ < 8) skipped += (skipped.empty() ? "" : "; ") + f["name"].str() + ": " + m;
+        }
+        if (n) LOG_WRN("tool schemas: %d keyword(s) not enforced in the calls' arguments: %s%s\n", n, skipped.c_str(), n > 8 ? "; ..." : "");
       }
     }
     ChatOptions co;
@@ -403,14 +426,25 @@
     // the blocks it completed, so a request that continues the prompt goes on from there.
     bool gone = false;
     auto client_gone = [&] { return gone || (gone = rs.client_gone()); };
+    size_t reported = 0;  // (the count only grows, up to the prompt's size)
     auto report = [&](size_t d) {
+      d = reported = std::min(std::max(d, reported), P.size());
       if (stream && !gone && !rs.sse_comment("prefill " + std::to_string(d) + "/" + std::to_string(P.size()))) gone = true;
+    };
+    // (from inside a piece, a layer at a time: at most ~7 a second)
+    auto report_t = std::chrono::steady_clock::now();
+    auto report_in = [&](size_t d) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - report_t < std::chrono::milliseconds(150)) return;
+      report_t = now;
+      report(d);
     };
     struct Unhook {  // the engine's callbacks refer to this request
       Engine& e;
       ~Unhook() { e.cancel = nullptr; e.progress = nullptr; }
     } unhook{eng_};
     eng_.cancel = client_gone;
+    report(done);  // (the total and the cached part at once: the first piece takes ~22 s on a 125H)
     // --slots: before each piece of the prompt, a waiting request in another slot may take a step (then the engine is
     // bound to this slot and its callbacks set again)
     auto prompt_turn = [&] {
@@ -427,7 +461,7 @@
           while (done < upto) {
             prompt_turn();
             const size_t base = done, to = std::min(upto, done + piece);
-            eng_.progress = [&](int d, int) { report(base + d); };
+            eng_.progress = [&](int d, int) { report_in(base + d); };
             logits = eng_.forward(P.data() + done, (int)(to - done));
             eng_.progress = nullptr;
             cached_.insert(cached_.end(), P.begin() + done, P.begin() + to);
@@ -440,7 +474,10 @@
           if (client_gone()) return false;
           prompt_turn();
           const size_t n = std::min<size_t>(upto - done, eng_.max_chunk);
+          const size_t base = done;
+          eng_.progress = [&](int d, int) { report_in(base + d); };
           logits = eng_.forward(P.data() + done, (int)n);
+          eng_.progress = nullptr;
           cached_.insert(cached_.end(), P.begin() + done, P.begin() + done + n);
           done += n;
           report(done);
@@ -541,6 +578,41 @@
       if (ok && !rings_) eng_.snapshot_host();  // (ring models resume anywhere in their cache: rewind())
       if (ok) save_prefix(P, sys_cut, folder);
     }
+    // prompt checkpoints (#147): a DeltaNet hybrid resumes only where its recurrent states were kept, so a request
+    // that shares a long start with an earlier one past the system prompt (a classifier's conversation that changes
+    // at its end; an agent's growing user message) took the whole tail again. Host snapshots at the chunk boundaries
+    // after the system prompt, up to the next stage's cut, let it resume at the last one before it diverges
+    // (prepare_prefix). Under ARC_PROMPT_CKPT_GB of host RAM (default 1, split among the slots; 0: none): when the
+    // next would pass it, the one whose neighbours are closest goes, so they thin out evenly over a long prompt.
+    // The boundaries are the chunks' own (sys_cut + k * step, step a multiple of max_chunk): the prompt is processed
+    // in the same pieces as without them. Not with media (the token path only) or just-in-time weights (each piece
+    // would read every matrix again)
+    if (ok && !client_gone() && !rings_ && spans.empty() && eng_.w8_resident && eng_.ckpt_cap() > 0) {
+      size_t lim = P.size();
+      if (turn_cut > done && turn_cut < gen_cut) lim = turn_cut;
+      else if (gen_cut > done && gen_cut < P.size()) lim = gen_cut;
+      const size_t mc = (size_t)std::max(1, eng_.max_chunk);
+      const size_t step = (std::max<size_t>(mc, 2048) + mc - 1) / mc * mc;
+      const size_t base = std::min(sys_cut, done);
+      const size_t budget = eng_.ckpt_cap() / std::max<size_t>(1, slots_.size());
+      for (size_t c = base + step; ok && c < lim && !client_gone(); c += step) {
+        if (c <= done) continue;
+        ok = feed(c);
+        if (!ok || done != c) break;
+        eng_.ckpt_take();
+        while (eng_.ckpt_count() > 1 && eng_.ckpt_bytes() > budget) {
+          int drop = 0;  // (the last one stays: the deepest)
+          size_t gap = SIZE_MAX;
+          for (int i = 0; i + 1 < eng_.ckpt_count(); ++i) {
+            const size_t lo = i > 0 ? (size_t)eng_.ckpt_pos(i - 1) : base;
+            const size_t g = (size_t)eng_.ckpt_pos(i + 1) - lo;
+            if (g < gap) { gap = g; drop = i; }
+          }
+          eng_.ckpt_drop(drop);
+        }
+        if (eng_.ckpt_bytes() > budget) eng_.ckpt_drop(0);  // (one alone over the budget)
+      }
+    }
     if (ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
       ok = feed(turn_cut);
       if (ok) eng_.snapshot(2);
@@ -554,6 +626,9 @@
     if (ok && done == P.size()) eng_.snapshot(1);
     eng_.cancel = nullptr;  // (generation: see Engine::cancel)
     last_gen_cut_ = (int)gen_cut;
+    // (the prompt checkpoints this slot holds, for the request's log line: read now, while the slot is bound)
+    const int ckpt_n = eng_.ckpt_count();
+    const double ckpt_mib = eng_.ckpt_bytes() / 1048576.0;
     const double prompt_ms = ms_since(t_prompt);
     if (!ok || client_gone()) {
       zlog::eprintf("[%s] cancelled by the client after %.1f s: prompt %zu tok (cached %zu), processed up to %zu\n",
@@ -699,12 +774,18 @@
         LOG_INF("DSpark drafts for greedy requests (temperature 0) only: a sampled request decodes without drafts "
                 "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
     }
-    const bool spec = eng_.has_mtp && !dsp_off;
+    const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
     const size_t V = eng_.hp.n_vocab;
     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
     size_t acc = 0;           // how many of them matched so far
     std::vector<float> vrows; // logits of the verification rows
     int n_drafts = 0, n_accepted = 0;
+    // (the last step's start, the tokens generated before it, whether it drafted / was batched: its time per token for
+    //  the slot's DraftGuard, taken when the next step starts; n_plain_auto: steps DraftGuard ran plain, for the log)
+    bool dg_have = false, dg_drafted = false;
+    clk::time_point dg_t0;
+    size_t dg_g0 = 0;
+    int n_plain_auto = 0;
     // (per drafter for the log: [0] the MTP block / Gemma drafter, [1] DFlash2; steps, drafts, accepted)
     int dr_steps[2] = {0, 0}, dr_drafts[2] = {0, 0}, dr_acc[2] = {0, 0}, dr_cur = 0;
     size_t call_from = std::string::npos;  // where the open tool call's text starts (after <|tool_call>)
@@ -738,6 +819,10 @@
           if (nt >= 0 && (size_t)nt < logits.size()) logits[(size_t)nt] = -1e30f;
       }
       return logits;
+    };
+    // (constrained output's full row, read only when sample_first needs it: tools/sampler.h, #151)
+    const std::function<const std::vector<float>&()> full_cons = [&]() -> const std::vector<float>& {
+      return full_logits("constrained output");
     };
     ++gen_active_;
     struct GenLeave {  // (requests waiting for this one to lead their steps run them themselves)
@@ -775,21 +860,28 @@
           t = forced.front();
           forced.erase(forced.begin());
         } else if (tcc && call_from != std::string::npos && (gemma_ || answering)) {  // (Qwen calls only after reasoning)
-          // inside a tool call: the most likely tokens that keep the call valid (a refused first choice is counted)
+          // inside a tool call: a token that keeps the call valid. As the JSON output (#145, 2026-12-10, llama.cpp's
+          // order): the whole chain's draw, then one test of the drawn token; the allowed tokens' draw only when it
+          // is refused (tools/sampler.h sample_first). The first token tested is the drawn one, so the counter is the
+          // drawn tokens refused. ARC_JSON_FIRST=0: the allowed tokens' draw every step, as before (its first token
+          // tested then the most likely one)
           const std::string call = text.substr(call_from);
           bool first = true;
-          int refused = -1;  // (the first choice, when it was refused)
+          int refused = -1;  // (the drawn token, when it was refused)
           // (the step's candidates share the call so far: tools/tool_constraint.h Step; ARC_TOOL_PREFIX=0: every
           //  candidate parsed from the call's start, as before)
           static const bool tool_memo = !getenv("ARC_TOOL_PREFIX") || atoi(getenv("ARC_TOOL_PREFIX")) != 0;
+          static const bool tool_first = !getenv("ARC_JSON_FIRST") || atoi(getenv("ARC_JSON_FIRST")) != 0;
           tcon::Step step(*tcc, call, tool_memo);
-          t = sampler.sample_allowed(full_logits("constrained output"), gen, [&](int tok) {
+          auto call_ok = [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;
-          });
+          };
+          t = tool_first ? sampler.sample_first(crow >= 0 ? &sp_row : nullptr, full_cons, gen, call_ok)
+                         : sampler.sample_allowed(full_logits("constrained output"), gen, call_ok);
           // ARC_DEBUG_TOOLFIX=1: each refused first choice in the log, with the call's last characters and the token
           // taken instead (to see what the constraint refuses)
           static const bool dbg_fix = getenv("ARC_DEBUG_TOOLFIX") != nullptr;
@@ -835,9 +927,45 @@
               buf.append(p, n);
               return jc->check(buf) != jcon::FAIL;
             };
-            t = sampler.sample_allowed(full_logits("constrained output"), gen, [&](int tok) {
+            // (#145, 2026-12-08: inside a string value no rule limits, a token of plain characters always fits,
+            //  json_constraint.h free_string_after; its verdict without a parse. With top_k 0 the sampler tests most
+            //  of the vocabulary there: 2 tok/s on a B580. The same verdicts, so the same tokens. ARC_JSON_FREE=0:
+            //  every candidate parsed)
+            // (2026-12-10, #145 again: a string under minLength / maxLength alone keeps the verdict without a parse for
+            //  a whole plain token whose code points fit maxLength's rest, json_constraint.h free_room_after; each
+            //  token's count made once. A piece's rest after a plain start is parsed there, its verdict length-bound.
+            //  The same verdicts, so the same tokens)
+            static const bool free_on = !getenv("ARC_JSON_FREE") || atoi(getenv("ARC_JSON_FREE")) != 0;
+            const int64_t room = free_on ? jc->free_room_after(ans) : -1;
+            const bool free_now = room == jcon::Checker::kNoBound, room_now = room > 0;
+            if (room_now && plain_tok_.size() != (size_t)eng_.hp.n_vocab) plain_tok_.assign((size_t)eng_.hp.n_vocab, -1);
+            std::unordered_map<std::string, bool> tails;  // (the step's verdicts on pieces' rests after a plain start)
+            // (#145, 2026-12-10: llama.cpp's order, the whole chain's draw and one test; the allowed tokens' draw only
+            //  when it is refused (tools/sampler.h sample_first). ARC_JSON_FIRST=0: the allowed tokens' draw every step,
+            //  as before)
+            static const bool first_on = !getenv("ARC_JSON_FIRST") || atoi(getenv("ARC_JSON_FIRST")) != 0;
+            auto allowed = [&](int tok) {
               if (tok_.is_special(tok)) return false;  // (control tokens are never part of the JSON text)
               const std::string& pc = tok_.piece(tok);
+              if (room_now && (size_t)tok < plain_tok_.size()) {
+                int16_t& pl = plain_tok_[(size_t)tok];  // (-1 not counted yet, 0 not plain, else its code points)
+                if (pl < 0) pl = jcon::Checker::plain_piece(pc) ? (int16_t)std::min<int64_t>(jcon::count_cps(pc), 32767) : 0;
+                if (pl > 0 && pl <= room) {
+                  if (first < 0) first = tok;  // (first_ok stays true)
+                  return true;
+                }
+              }
+              if (free_now && (size_t)tok < plain_tok_.size()) {
+                // (a plain start, then a quote / backslash / control byte: the rest's verdict, parsed once a step)
+                const size_t k = jcon::Checker::plain_prefix(pc);
+                if (k > 0) {
+                  const std::string rest = pc.substr(k);
+                  auto it = tails.find(rest);
+                  if (it == tails.end()) it = tails.emplace(rest, fits(rest.data(), rest.size())).first;
+                  if (first < 0) { first = tok; first_ok = it->second; }
+                  return it->second;
+                }
+              }
               bool ok = !pc.empty();
               static const bool prefix_on = !getenv("ARC_JSON_PREFIX") || atoi(getenv("ARC_JSON_PREFIX")) != 0;
               if (ok && prefix_on && ++tried > 8) {  // (ARC_JSON_PREFIX=0: every candidate parsed, as before)
@@ -858,7 +986,9 @@
               ok = ok && fits(pc.data(), pc.size());
               if (first < 0) { first = tok; first_ok = ok; }
               return ok;
-            });
+            };
+            t = first_on ? sampler.sample_first(crow >= 0 ? &sp_row : nullptr, full_cons, gen, allowed)
+                         : sampler.sample_allowed(full_logits("constrained output"), gen, allowed);
             if (dbg_json && first >= 0 && !first_ok)
               LOG_DBG("json: ...%s | [%s] refused, [%s] taken\n", ans.substr(ans.size() > 40 ? ans.size() - 40 : 0).c_str(),
                       tok_.piece(first).c_str(), t >= 0 ? tok_.piece(t).c_str() : "-");
@@ -946,12 +1076,31 @@
         else logits.assign(vrows.begin() + acc * V, vrows.begin() + (acc + 1) * V);
         continue;
       }
+      const clk::time_point dg_t1 = clk::now();  // (the last step's tokens are out: its end, before any wait for turns)
       take_turns(lock, my_slot);  // (--slots; the drafts are settled here)
       eng_.cancel = nullptr;      // (another request's prompt may have set its own)
       GenStep st;
       st.slot = my_slot;
       st.tok = t;
       st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens ? std::min(eng_.opt.mtp_drafts, max_tokens - i - 1) : 0;
+      DraftGuard& dg = slots_[my_slot].dg;
+      if (spec) {  // (the last step measured to now; drafting off for this step while it loses: DraftGuard)
+        if (dg_have) {
+          const int ch = dg.add(dg_drafted, std::chrono::duration<double, std::milli>(dg_t1 - dg_t0).count(), gen.size() - dg_g0);
+          if (ch == 1)
+            LOG_INF("[%s] slot %d: drafting off (%.1f ms a token drafted, %.1f plain); tried again in %d steps "
+                    "(ARC_MTP_AUTO=0: always drafts)\n", id.c_str(), my_slot, dg.d_per(), dg.p_per(), dg.plain_left);
+          if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
+        }
+        dg_have = false;
+        if (st.max_drafts > 0 && !dg.draft_now()) {
+          st.max_drafts = 0;
+          ++n_plain_auto;
+        }
+        dg_t0 = clk::now();
+        dg_g0 = gen.size();
+        dg_drafted = st.max_drafts > 0;
+      }
       if (compact) {
         // (the cut holds the logits the draw needs beyond the touched ones: 2 for greedy, top_k + 1 for a top k (256
         //  when 0); no top k: every logit within 40 temperatures, the sampler's candidates)
@@ -966,6 +1115,7 @@
       crow = -1;
       gen_step(lock, st, my_slot);
       n_batched += st.batched ? 1 : 0;
+      dg_have = spec && !st.batched && gen_active_ <= 1;  // (alone: a step batched with or waiting for other requests is not measured)
       cached_.push_back(t);
       if (!st.crows.empty()) {
         crows = std::move(st.crows);
@@ -1057,8 +1207,12 @@
     if (dr_steps[1])  // (DFlash2 drafted at least once: both drafters, each with its steps and accepted drafts)
       zlog::eprintf(" | DFlash2 %d steps, %d/%d drafts accepted | MTP %d steps, %d/%d", dr_steps[1], dr_acc[1],
               dr_drafts[1], dr_steps[0], dr_acc[0], dr_drafts[0]);
+    if (n_plain_auto)  // (DraftGuard: plain decoding's probes and the steps while drafting was slower)
+      zlog::eprintf(" | %d steps without drafts (%s)", n_plain_auto,
+                    slots_[my_slot].dg.off ? "drafting slower than plain: off" : "plain measured");
     if (n_tool_fixed) zlog::eprintf(" | tool call: %d of %d tokens corrected", n_tool_fixed, n_tool_tok);
     if (n_batched) zlog::eprintf(" | %d steps batched with other slots", n_batched);
+    if (ckpt_n > 0) zlog::eprintf(" | %d prompt checkpoints (%.0f MiB)", ckpt_n, ckpt_mib);
     const double ttft_s = std::chrono::duration<double>(t_gen - t_req).count();
     zlog::eprintf(" | first token %.2f s | context %zu of %d | slot %d\n", ttft_s, P.size() + gen.size(), eng_.ctx, my_slot);
     try {  // (/metrics, tools/server_metrics.h; never a reason the answer fails)

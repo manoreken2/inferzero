@@ -89,6 +89,34 @@ lines, 50 kernel and GPU pairs. What it shows:
   >= 32: 4 rows and 4 tokens (TB 8) 14-50 scratch messages a thread, 2 rows and 8 tokens 21-55 (IQ3_S, IQ3_XXS, IQ4_XS,
   Q6_K); 16 or fewer none; with 256 none. Kept at 128: a B60 measured 128 faster for MTP, and 256 halves the threads
   an EU. A B60 / B70 MTP A B with `ARC_GEMV_MT_GRF=256` decides. 8-lane GPUs and iGPUs build it with 256 already.
+- **The XMX prompt GEMM at 128 on the 64-byte-register kinds (B50 #124: 4,160 bytes; B60 / B580 #121 / #123:
+  768-4,288). Fixed 2026-12-09** (fix/grf-fits128): the forms that spill at 128 (QTYPE 102 with and without `-DACT32`,
+  14, 100, the expert tiles 14 / 100) build at 256; the table and its counts in
+  [kernel-limits.md](kernel-limits.md#the-16-lane-xmx-prompt-gemm-which-forms-fit-128-2026-12-09). **The B-series'
+  Q8_0 expert tiles too since 2026-12-10:** a Pro B60 on Windows (#121, .10.01) spilled `-DACT32 -DMOE_TILES
+  -DQTYPE=8 -DXMX -DTP=8` 4,544 bytes a thread at 128; ocloc 26.40 bmg-g21 gives 0, so this driver's compiler alone.
+- **The fused two-pass one-token GEMV at 2 rows on 8-lane GPUs (the 140T #127: `gemv -DQT=13 -DGROWS=2 -DQ2F` 64
+  bytes a thread). Fixed 2026-12-09:** ocloc 26.40 at 128, gemv Q5_K mtl-h 25, arl-h / dg2-g10 3; Q4_K mtl-h 20; gemv_v
+  Q6_K mtl-h 2. Those three take 256 at 2 rows (4 rows did already); none spills at 256.
+- **Xe-LPG's one-token down tile of Q3_K / Q5_K with experts resident** (no `-DXCACHE`): mtl-h 7-32 scratch messages
+  at 128. 256 since 2026-12-09.
+- **The 140T's `moe_down_q -DQT=14 -DGROWS=4 -DTM=1 -DXCACHE -DGU_TWO`, 96 bytes a thread with its driver 26.05
+  (#127):** 0 scratch messages with ocloc 26.40 on mtl-h / arl-h / dg2-g10, at 2 and 4 rows. A compiler difference; left
+  at 128. Spills that one driver gives and another does not are the next item: a kernel the driver says spills at 128
+  is rebuilt at 256.
+- **The B-series' `gemv_mt` (MTP verification, 2-8 rows), 960-2,304 bytes a thread at 128 on a Pro B50 (#154).
+  Fixed 2026-12-09:** ocloc 26.40 bmg-g21 spills from rows x tokens 15 on and gives 0 at 256, so the B-series builds
+  it at 256 there (before-after). `gemv_mt_v`'s 128-896 bytes on that card: 0 at 128 with 26.40, left to the rebuild.
+  **`gemv_mt_v` too since 2026-12-10:** a Pro B60 on Windows (#121, the 27B GSQ IQ3_S `--mtp`) spilled 22 of its forms
+  at 128 (128-1,920 bytes a thread), all 5 rows at 4-8 tokens; the B-series builds the one-pass form at 256 from rows x
+  tokens 20 on. The fused two-pass form stays at 128 (the item above).
+- **`attn_fx` (HD 256) on Lunar Lake with the Windows driver (a1ex4's 140V, #128, 2026-12-09):** the 27B's
+  `-DNT=16 -DNH=2 -DFX_PF -DNO_SG8` spills 2,176 bytes a thread, already at 256 registers. Ocloc 26.40 (lnl-m) gives 0
+  for every form, so this driver's compiler alone spills. The narrower forms spill more on it: nh=1 2,240, nt=8 2,240,
+  nt=8,nh=1 2,688, while pf=0 gives 1,664. Pf=0 was a wash on Qwen4's precise pp4096 (-2.2 %, inside the runs' 4 %
+  drift), so Lunar Lake has no narrow_form entry. Fewer heads or tokens a work-group don't lower the spill, so the
+  pressure is each sub-group's 256-dim output accumulator, with its P and V tiles. **An idea, not built:** a form that
+  splits a head's 256 dims over two sub-groups.
 
 ## The rule
 
@@ -99,6 +127,24 @@ lines, 50 kernel and GPU pairs. What it shows:
   the pilot's kernels in Phase 2, the others in place or in their turn). Its row here goes when the drivers report 0.
 - **Collected, not hunted:** every log the kit gathers carries the start-up warnings, and this table is regenerated
   from the issues before each step that fits kernels.
+- **The safety net at run time (2026-12-09, `ARC_SPILL_REBUILD`, on by default):** which forms spill depends on the
+  driver's compiler. For example, the 140T's `moe_down_q -DQT=14 -DGROWS=4 -DTM=1 -DXCACHE -DGU_TWO` spilled 96
+  bytes with 26.05 and nothing with ocloc 26.40. So when the driver says a kernel built at 128 registers spills, the
+  engine builds that kernel's program again at 256 and uses the result, if it spills less. The answers are the same
+  bit for bit. The log says it once per kernel and options: `kernel X spills N bytes per thread at 128 registers with
+  this driver: rebuilt at 256`. A launch whose work-group is too large for the 256 build goes back to the 128 build,
+  and says so. Not on Xe-LP (no 256-register mode), not under `runz --spill-scan` (it reports the forms as the engine
+  asks them), and not for a kernel `ARC_GRF` decides. The rebuild doesn't replace fitting: a rebuilt form has half the
+  threads a core, so its line in a log is a lead for the table above. A kernel that still spills after that, or was
+  built at 256 already, takes its **narrower form** where `zrt::narrow_form` (`zero/clrt.h`) lists one: a few defines that keep fewer values live and change no sum's
+  terms or order, each checked with ocloc 26.40 and on the laptop. The first: `gemm` QTYPE 101 without `-DACT32` on
+  DP4a, `-DTP=8` (8 tokens a step instead of 16), 15 scratch messages -> 0 on mtl-h / arl-h / dg2-g10 (a 140T's
+  26.44: 288 bytes a thread). On the laptop, whose driver spills neither, TP 8 was faster too (the 27B `--act256`
+  pp4096 111.5 -> 127-138 tok/s). The second (2026-12-10): `moe_rg`'s DP4a form, its 16-slot tile in two halves
+  (`-DRG_TH=8`, the form `ARC_MOE_RG_TH=8` asks for), for zchef2k's A770 on Linux, whose compiler (IGC 2.28.4) spilled
+  the whole tile at 256 registers (Q4_K 896 bytes a thread, Q5_K 288; ocloc 26.40 dg2-g10: neither form spills).
+  `ARC_SPILL_REBUILD=0` turns both off; `=2` is a test that takes every kernel as spilling and runs
+  both steps where they build (the logits must equal `=0`'s).
 
 ## The spill scan
 
@@ -116,7 +162,11 @@ kernel form the process creates, with the driver's own spill and private bytes, 
   lists, ~185 runs: for fitting kernels, not a merge gate). Which options apply is the launcher's rule
   (`scripts/launcher-switches.ps1`, `Get-SwReason`): the model's words that runz prints ("model words: dense mtp h8",
   as `serverz --list-models` gives them), the PC's kind, one GPU, an option's `needs:` / `not:` by the defaults. Each
-  set left out is named with its reason (the 125H's 4B: 8 sets, 13 left out);
+  set left out is named with its reason (the 125H's 4B: 8 sets, 13 left out). A model with MTP ("mtp" in its words)
+  also gets `defaults --mtp`: the scan with the MTP head loaded, so the drafter's passes and the 3 / 5 / 6 / 7-row
+  verification GEMVs are scanned (the other sets never load the head; #127, #131 item 6). It runs its passes, not
+  dry, without the depth pass. A B50's 27B (2026-12-09): 182 -> 285 forms, 11 -> 28 spilling, the 17 new ones all
+  `gemv_mt` / `gemv_mt_v` at TB 3, 5, 6 and 7 (up to 2,304 bytes);
 - `--spill-dry` (2026-12-03): after the load, which runs as always (its self-checks need their results), the passes'
   kernels are made but not run. A form is recorded when its kernel is made, with the build's spill bytes, so the forms
   are the same; the passes take a fraction of a second instead of up to a minute on a big model (the 27B's chunk of
@@ -135,6 +185,13 @@ kernel form the process creates, with the driver's own spill and private bytes, 
   which the kit keeps under the set. Checked with the XMX paths emulated on the laptop (`ARC_XMX_TRY=2 ARC_GEMM_XW_TRY=1
   ARC_X16_TRY=1 ARC_ATTN_XEMU=1 ARC_GDN_XEMU=1`, and the 140T preset `ARC_XMX_TRY=2 ARC_140T=1`): the 4B's and the
   27B's forms (89 / 79 and 110 / 141) and their checks' lines the same dry and real;
+- a tensor split, `runz MODEL --gpus N --spill-scan` (2026-12-09, #131 item 5): the same passes through the split
+  model, so every shard builds the forms it takes (its share of the rows, the kv-head split's attention) and the sums'
+  kernels (`tp.cl`). A form is recorded by its name and build options, so the shards' identical forms are one row.
+  The depth pass zeroes every shard's context first. Not with `--spill-dry` (the sums run between the shards'
+  kernels, said) and no drafting (no drafter on a split model yet, named as not reached). No dry memory plan either:
+  each shard holds a share of the weights and the context, so a load that does not fit says so, and
+  `--spill-no-batch` leaves the second slot out as on one GPU. `--split layer` is not scanned yet;
 - the laptop's own forms are a budget, `tests/spill_budget.txt` with `tests/test_spill_budget.ps1` (in `run_tests`): a
   new spilling form, or one that spills more, fails; one that spills less or no more is lowered or removed in the same
   commit. Its rows are this table's laptop rows;

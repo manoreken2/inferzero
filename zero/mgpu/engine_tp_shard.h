@@ -25,11 +25,12 @@
 // after the routing), its experts stream into its own cache (XCache's range), and the combine writes the shard's
 // part (rank 0 adds the gated shared expert, which every shard computes) for tp_reduce. A model with fewer kv-heads
 // than GPUs (the 35B has 2) keeps its attention whole on every shard (the same output everywhere, no sum), or with
-// ARC_TP_ATT_QSPLIT=1 divides it by q-head where the GPUs split the kv-heads and their q-heads evenly (35B over 4: 4
-// q-heads of one kv-head per shard, tp_att_qsplit_).
+// ARC_TP_ATT_QSPLIT=1 divides it by q-head: each GPU one kv-head and a whole number of its q-heads, the GPUs over the
+// kv-heads as evenly as they divide (35B over 4: 4 q-heads of one kv-head per shard; over 3: 4 / 4 / 8, the last GPU
+// alone on kv-head 1; tp_att_qsplit_).
 //
 // Qwen3.8 Flash Next (qwen4exp): DeltaNet, attention and the experts as above (2 kv-heads: attention divided over 2
-// GPUs, whole over 3-4); the hyper-connection mixers, the QSA indexer, PLE and the shared expert whole on every shard
+// GPUs, whole over 3-4, or by q-head there with ARC_TP_ATT_QSPLIT=1); the hyper-connection mixers, the QSA indexer, PLE and the shared expert whole on every shard
 // (they read the whole residual streams, which every shard holds). A block's output (ssm_out, attn_output, the MoE
 // combine) goes to hco_, not x_: split, its partial sums are summed into hco_ (tp_out_hc / tp_reduce_hc) and
 // hc_combine adds it to the streams as on one GPU. docs/multi-gpu.md, "Flash Next".
@@ -48,6 +49,7 @@
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     if (!tp_h_) tp_h_ = buf((size_t)max_chunk * hp.n_embd * 2);
   }
+  bool mtp_placed() const { return mtp_block_; }  // (the MTP layer is loaded here: on a split, GPU 0 only)
   int n_logits() const { return lm_head_.N; }  // this engine's logits per row (its vocabulary rows when split)
   const std::vector<float>& logits_host() const { return logits_host_; }
   const std::vector<float>& batch_logits_host() const { return batch_logits_host_; }  // (rows of n_logits())
@@ -74,10 +76,79 @@
   bool tp_att_kv_ = false, tp_att_idle_ = false;
   TpRange tpq_{0, 0};  // (this shard's q-heads, global ids; with tp_att_qsplit_ only)
   cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr, k_tp_moe_combine_ = nullptr;
-  // rank r's part of `total` in whole units (the first total / unit % N ranks one unit more)
+  // ARC_TP_WEIGHTS is rank ordered. An unset value deliberately keeps the old integer partition exactly.
+  static const std::vector<double>& tp_weights(int N) {
+    static const std::vector<double> weights = [&] {
+      std::vector<double> out;
+      const char* raw = getenv("ARC_TP_WEIGHTS");
+      if (!raw) return out;
+      if (!*raw) {
+        LOG_ERR("ARC_TP_WEIGHTS is set but empty; provide one positive weight per GPU\n");
+        throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+      }
+      const char* p = raw;
+      while (*p) {
+        char* end = nullptr;
+        const double w = strtod(p, &end);
+        if (end == p || !std::isfinite(w) || w <= 0.0 || (*end && *end != ',')) {
+          LOG_ERR("ARC_TP_WEIGHTS must be comma-separated positive finite numbers: '%s'\n", raw);
+          throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+        }
+        out.push_back(w);
+        if (!*end) break;
+        p = end + 1;
+        if (!*p) {
+          LOG_ERR("ARC_TP_WEIGHTS has an empty weight: '%s'\n", raw);
+          throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+        }
+      }
+      if ((int)out.size() != N) {
+        LOG_ERR("ARC_TP_WEIGHTS has %d weights, but tensor split has %d GPUs\n", (int)out.size(), N);
+        throw std::runtime_error("ARC_TP_WEIGHTS count does not match tensor split");
+      }
+      return out;
+    }();
+    if (!weights.empty() && (int)weights.size() != N) {
+      LOG_ERR("ARC_TP_WEIGHTS has %d weights, but tensor split has %d GPUs\n", (int)weights.size(), N);
+      throw std::runtime_error("ARC_TP_WEIGHTS count does not match tensor split");
+    }
+    return weights;
+  }
+  static std::string tp_weights_label(int N) {
+    const auto& w = tp_weights(N);
+    return w.empty() ? "even (default)" : std::string(getenv("ARC_TP_WEIGHTS"));
+  }
+  // rank r's part of `total` in whole units. Without weights, retain the historical partition bit for bit.
   static TpRange tp_range(int64_t total, int64_t unit, int N, int r) {
-    const int64_t units = total / unit, base = units / N, extra = units % N;
-    const int64_t b = r * base + std::min<int64_t>(r, extra), e = b + base + (r < extra ? 1 : 0);
+    const int64_t units = total / unit;
+    const auto& weights = tp_weights(N);
+    if (weights.empty()) {
+      const int64_t base = units / N, extra = units % N;
+      const int64_t b = r * base + std::min<int64_t>(r, extra), e = b + base + (r < extra ? 1 : 0);
+      return {b * unit, e * unit};
+    }
+    if (units < N) {
+      LOG_ERR("ARC_TP_WEIGHTS cannot split %lld units across %d GPUs\n", (long long)units, N);
+      throw std::runtime_error("weighted tensor split would leave a GPU without a unit");
+    }
+    const double max_weight = *std::max_element(weights.begin(), weights.end());
+    long double sum = 0;
+    for (double w : weights) sum += (long double)w / max_weight;
+    int64_t b = 0;
+    for (int i = 0; i < r; ++i) {
+      long double cumulative = 0;
+      for (int j = 0; j <= i; ++j) cumulative += (long double)weights[j] / max_weight;
+      int64_t edge = (int64_t)std::floor(cumulative * units / sum + 0.5L);
+      edge = std::max(b + 1, std::min(edge, units - (N - i - 1)));
+      b = edge;
+    }
+    int64_t e = units;
+    if (r + 1 < N) {
+      long double cumulative = 0;
+      for (int j = 0; j <= r; ++j) cumulative += (long double)weights[j] / max_weight;
+      e = (int64_t)std::floor(cumulative * units / sum + 0.5L);
+      e = std::max(b + 1, std::min(e, units - (N - r - 1)));
+    }
     return {b * unit, e * unit};
   }
   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
@@ -95,7 +166,79 @@
   //  GPU and meets the others at a barrier, so it starts as without the switch; tp_reduce_at)
   bool tp_ev_live_ = false;
   cl_mem tp_part_ = nullptr;                                // (the partial output of a projection, [max_chunk][E])
-  bool tp_on() const { return opt.tp_size > 1; }
+  bool mtp_tp_local_ = false;  // the replicated nextn block has whole weights and no tensor-parallel sums
+  bool tp_on() const { return opt.tp_size > 1 && !mtp_tp_local_; }
+  // The MTP layer on a split lives on GPU 0 only, whole (no tensor-parallel sums). Within this scope the shard's hp holds
+  // the model's own head / FFN counts, so the layer's weights, KV cache and kernels see the unsplit shapes.
+  bool mtp_pin_ = false;                       // (split MoE: the MTP layer's experts all pinned on GPU 0, not in the expert file)
+  int mtp_g_nh_ = 0, mtp_g_nkv_ = 0, mtp_g_ff_ = 0;  // (GPU 0 with --mtp: the global counts the scratch buffers must hold)
+  struct MtpDims {
+    Engine& e;
+    bool sw, was;
+    int nh, nkv, ff, nk, nv, di;
+    explicit MtpDims(Engine& x)
+        : e(x), sw(x.opt.tp_size > 1 && !x.mtp_tp_local_), was(x.mtp_tp_local_), nh(x.hp.n_head), nkv(x.hp.n_head_kv),
+          ff(x.hp.n_ff), nk(x.hp.ssm_nk), nv(x.hp.ssm_nv), di(x.hp.ssm_d_inner) {
+      if (!sw) return;
+      e.mtp_tp_local_ = true;
+      e.hp.n_head = e.tpg_.nh;
+      e.hp.n_head_kv = e.tpg_.nkv;
+      e.hp.n_ff = e.tpg_.ff;
+      e.hp.ssm_nk = e.tpg_.nk;
+      e.hp.ssm_nv = e.tpg_.nv;
+      e.hp.ssm_d_inner = e.tpg_.nv * e.hp.ssm_d_state;
+    }
+    ~MtpDims() {
+      if (!sw) return;
+      e.mtp_tp_local_ = was;
+      e.hp.n_head = nh;
+      e.hp.n_head_kv = nkv;
+      e.hp.n_ff = ff;
+      e.hp.ssm_nk = nk;
+      e.hp.ssm_nv = nv;
+      e.hp.ssm_d_inner = di;
+    }
+    MtpDims(const MtpDims&) = delete;
+    MtpDims& operator=(const MtpDims&) = delete;
+  };
+  // --gpus N --mtp, at the MTP layer's load: true when this shard loads it. Only GPU 0 does, and only when its memory
+  // plan holds the layer's weights, its KV cache and the working buffers; a miss turns MTP off with one warning
+  // (copy drafting is unaffected). The other shards load the output-norm weight only (a few KB): they apply their
+  // vocabulary slice of the head to the row GPU 0 publishes.
+  bool mtp_split_place(const std::string& mp) {
+    const double GiB = 1073741824.0;
+    if (opt.tp_rank != 0) {
+      if (!hp.hc && f_.find(mp + "nextn.shared_head_norm.weight"))
+        shnorm_ = load_f32(mp + "nextn.shared_head_norm.weight");
+      if (!opt.dry && mtp_trace_on()) zlog::eprintf("MTP_PLACEMENT rank=%d bytes=0 (not loaded here: the MTP layer is on rank 0)\n", opt.tp_rank);
+      return false;
+    }
+    if (hp.hc) {
+      if (!opt.dry) LOG_WRN("--mtp with --gpus %d: the MTP head of this model (hyper-connection streams) is not used on a split: MTP is off (copy drafting still works)\n", opt.tp_size);
+      opt.mtp = false;
+      return false;
+    }
+    double w = 0;
+    for (const GgufTensor& t : f_.tensors)
+      if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos) w += (double)stored_bytes(t);
+    if (mtp_pin_) w += (double)pin_bytes(hp.n_layer);
+    const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes();
+    const double scratch = (double)max_chunk * ((double)hp.n_embd * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    const double sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0 ? (double)opt.tp_size : 1.0;
+    const double left = (double)device_mem() / sim - driver_slack() - (double)gpu_bytes;
+    const bool fit = w + kv + scratch <= left;
+    if (!opt.dry && mtp_trace_on())
+      zlog::eprintf("MTP_PLACEMENT rank=0 bytes=%.0f (weights %.0f, kv %.0f, scratch %.0f) left=%.0f fit=%d\n", w + kv + scratch, w,
+                    kv, scratch, left, fit ? 1 : 0);
+    if (fit) return true;
+    if (!opt.dry)
+      LOG_WRN("--mtp with --gpus %d: the MTP head needs %.2f GiB on GPU 0 (weights %.2f, KV cache %.2f, buffers %.2f) but %.2f GiB are left there: "
+              "MTP is off for this run (copy drafting still works)\n", opt.tp_size, (w + kv + scratch) / GiB, w / GiB, kv / GiB, scratch / GiB,
+              std::max(0.0, left) / GiB);
+    opt.mtp = false;
+    mtp_g_nh_ = mtp_g_nkv_ = mtp_g_ff_ = 0;
+    return false;
+  }
 
   // This shard's dimensions in hp (the global ones in tpg_); everything sized from hp is then this shard's.
   void tp_setup() {
@@ -124,18 +267,39 @@
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
     tp_att_whole_ = moe && hp.n_head_kv < N;
     {
-      const int nkv = hp.n_head_kv, hpg_g = nkv > 0 ? hp.n_head / nkv : 0, per = nkv > 0 ? N / nkv : 0;
+      const int nkv = hp.n_head_kv, hpg_g = nkv > 0 ? hp.n_head / nkv : 0;
       // (opt-in until B60s measure it: it adds a sum per attention layer, which costs more than it saves at short
       //  contexts, and saves K / V reads and attention work at long ones)
-      // (not Flash Next: its QSA attention by q-head is not checked; not DeepSeek-V4.1: its attention stays whole on
-      //  every GPU, attn_q_a / q_b are not sliced and its output has no sum, so the split refused the load or would
-      //  add partial outputs; audit 2026-11-14)
-      const bool want = getenv("ARC_TP_ATT_QSPLIT") && atoi(getenv("ARC_TP_ATT_QSPLIT")) != 0 && !hp.hc && !hp.ds41;
-      if (tp_att_whole_ && want && nkv > 0 && N % nkv == 0 && hpg_g % per == 0 && (hpg_g / per * hp.head_dim) % 256 == 0) {
+      // (Flash Next / Qwen4 too: its QSA block choice is one per row for all heads, from the indexer every GPU holds
+      //  whole, and its attention output goes through the same summed hco_ as over 2 GPUs (tp_out_hc); not
+      //  DeepSeek-V4.1: its attention stays whole on every GPU, attn_q_a / q_b are not sliced and its output has no
+      //  sum, so the split refused the load or would add partial outputs; audit 2026-11-14)
+      const bool want = getenv("ARC_TP_ATT_QSPLIT") && atoi(getenv("ARC_TP_ATT_QSPLIT")) != 0 && (!hp.hc || fn) && !hp.ds41;
+      // (the GPUs go to the kv-heads as evenly as they divide, the first kv-heads one GPU more, and each kv-head's
+      //  q-heads over its GPUs as evenly as they divide: every GPU holds one kv-head and a whole number of its q-heads,
+      //  so the kernels see an ordinary model of one kv-head. 35B / Qwen4 over 4: 4 q-heads of one kv-head each; over
+      //  3: GPUs 0 and 1 hold 4 q-heads of kv-head 0, GPU 2 the 8 of kv-head 1)
+      auto qsplit_ok = [&]() {
+        if (nkv <= 0 || nkv >= N || hp.n_head % nkv) return false;
+        for (int g = 0; g < nkv; ++g) {
+          const TpRange gp = tp_range(N, 1, nkv, g);
+          const int c = (int)(gp.second - gp.first);
+          if (c < 1 || hpg_g < c) return false;
+          for (int s = 0; s < c; ++s) {
+            const TpRange q = tp_range(hpg_g, 1, c, s);
+            if (((q.second - q.first) * hp.head_dim) % 256) return false;
+          }
+        }
+        return true;
+      };
+      if (tp_att_whole_ && want && qsplit_ok()) {
         tp_att_whole_ = false;
         tp_att_qsplit_ = true;
-        const int g = r / per, sub = r % per, nq = hpg_g / per;
-        tpq_ = {(int64_t)g * hpg_g + (int64_t)sub * nq, (int64_t)g * hpg_g + (int64_t)(sub + 1) * nq};
+        int g = 0;
+        while (tp_range(N, 1, nkv, g).second <= r) ++g;
+        const TpRange gp = tp_range(N, 1, nkv, g), q = tp_range(hpg_g, 1, (int)(gp.second - gp.first), r - (int)gp.first);
+        tpq_ = {(int64_t)g * hpg_g + q.first, (int64_t)g * hpg_g + q.second};
+        tpkv_ = {g, g + 1};
       }
       const bool kvs = getenv("ARC_TP_ATT_KVSPLIT") && atoi(getenv("ARC_TP_ATT_KVSPLIT")) != 0 && !hp.hc && !hp.ds41;
       if (tp_att_whole_ && kvs && nkv > 0 && nkv < N && hp.n_head % nkv == 0 && (hpg_g * hp.head_dim) % 256 == 0) {
@@ -157,7 +321,7 @@
     tpk_ = tp_range(hp.ssm_nk, 2, N, r);
     tpkv_ = tp_att_whole_ ? TpRange{0, hp.n_head_kv}
             : tp_att_kv_ ? TpRange{tp_att_idle_ ? 0 : r, tp_att_idle_ ? 1 : r + 1}
-            : tp_att_qsplit_ ? TpRange{r / (N / hp.n_head_kv), r / (N / hp.n_head_kv) + 1}
+            : tp_att_qsplit_ ? tpkv_  // (set with tpq_ above)
                              : tp_range(hp.n_head_kv, 1, N, r);
     tpf_ = moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
     if (moe) tpe_ = tp_range(hp.n_expert, 1, N, r);
@@ -169,25 +333,26 @@
     hp.n_head_kv = (int)(tpkv_.second - tpkv_.first);
     hp.n_head = tp_att_qsplit_ ? (int)(tpq_.second - tpq_.first) : hp.n_head_kv * hpg;
     hp.n_ff = (int)(tpf_.second - tpf_.first);
-    // (said once: drafting asked for and dropped. hibagus's 2 x B70 ran --gpus 2 --mtp plainly with no line, #92; one B70
-    //  with MTP 69.3 tok/s against two without it 52.7)
-    if (opt.mtp || !opt.dflash.empty()) {
+    mtp_pin_ = moe && opt.mtp;
+    if (r == 0 && opt.mtp) mtp_g_nh_ = tpg_.nh, mtp_g_nkv_ = tpg_.nkv, mtp_g_ff_ = tpg_.ff;
+    // DFlash2 remains unavailable on a tensor split. The MTP block follows the main layers tensor ranges,
+    // while each shard keeps its own continuation state.
+    if (!opt.dflash.empty()) {
       static std::once_flag said;
       std::call_once(said, [] {
-        zlog::eprintf("inferzero: MTP / drafting is not used on a split model yet (--gpus 2 or more): plain decoding\n");
+        zlog::eprintf("inferzero: DFlash2 drafting is not used on a split model yet (--gpus 2 or more)\n");
       });
     }
-    opt.mtp = false;
     opt.dflash.clear();
     opt.npu = 0;  // (slots stay: batched decoding over a split model, TpEngine::forward_batch)
     if (moe)
-      zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads%s, experts %lld-%lld of %d, %lld of %d vocabulary rows\n",
-              r, N, hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv,
+      zlog::eprintf("inferzero: GPU %d of %d (tensor split weights %s): %d of %d DeltaNet k-heads, %d of %d kv-heads%s, experts %lld-%lld of %d, %lld of %d vocabulary rows\n",
+              r, N, tp_weights_label(N).c_str(), hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv,
               tp_att_whole_ ? " (whole on every GPU)" : tp_att_idle_ ? " (not used here: the attention runs on the first GPUs)" : tp_att_qsplit_ ? (" (q-heads " + std::to_string(tpq_.first) + "-" + std::to_string(tpq_.second - 1) + " of " + std::to_string(tpg_.nh) + ")").c_str() : "",
               (long long)tpe_.first, (long long)tpe_.second - 1, hp.n_expert, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
     else
-      zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads, %d of %d FFN columns, %lld of %d vocabulary rows\n",
-              r, N, hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv, hp.n_ff, tpg_.ff, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
+      zlog::eprintf("inferzero: GPU %d of %d (tensor split weights %s): %d of %d DeltaNet k-heads, %d of %d kv-heads, %d of %d FFN columns, %lld of %d vocabulary rows\n",
+              r, N, tp_weights_label(N).c_str(), hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv, hp.n_ff, tpg_.ff, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
   }
   bool stream_experts_ok() const { return opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM"); }
   bool tp_moe() const { return tp_on() && tpe_.second > tpe_.first; }
@@ -274,7 +439,7 @@
     if (auto it = tp_cut_.find(name); it != tp_cut_.end()) return it->second;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
-    if (dot == std::string::npos || il < 0 || il > hp.n_layer) return t;  // ("blk.-1." or no layer: not a split tensor, MG7)
+    if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return t;  // MTP layer stays whole on every shard
     const std::string s = name.substr(dot + 1);
     const int64_t D = hp.ssm_d_state, hd = hp.head_dim;
     if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) {
@@ -288,7 +453,7 @@
       if (s == "ssm_alpha.weight" || s == "ssm_beta.weight") return tp_slice(t, tp_vheads(1), {});
       if (s == "ssm_a" || s == "ssm_dt.bias") return tp_slice(t, {}, tp_vheads(1));
       if (s == "ssm_out.weight") return tp_slice(t, {}, tp_vheads(D));
-    } else if (il < hp.n_layer && !tp_att_whole_) {
+    } else if (il <= hp.n_layer && !tp_att_whole_) {
       const int64_t hpg = tpg_.nh / tpg_.nkv, g0 = tpkv_.first, g1 = tpkv_.second;
       const int64_t q0 = tp_att_qsplit_ ? tpq_.first : g0 * hpg, q1 = tp_att_qsplit_ ? tpq_.second : g1 * hpg;
       if (s == "attn_q.weight") {  // (each head's rows: query then gate, 2 * head_dim)
@@ -298,7 +463,7 @@
       if (s == "attn_k.weight" || s == "attn_v.weight") return tp_slice(t, {{g0 * hd, g1 * hd}}, {});
       if (s == "attn_output.weight") return tp_slice(t, {}, {{q0 * hd, q1 * hd}});
     }
-    if (il < hp.n_layer && !hp.moe) {
+    if (il <= hp.n_layer && !hp.moe) {
       const int64_t f0 = tpf_.first, f1 = tpf_.second;
       if (s == "ffn_gate.weight" || s == "ffn_up.weight") return tp_slice(t, {{f0, f1}}, {});
       if (s == "ffn_down.weight") return tp_slice(t, {}, {{f0, f1}});
@@ -309,10 +474,10 @@
   // whole on every shard). For plan_weights (engine_setup.h): it summed the whole model's matrices, so a split 27B
   // (~11 GB raw + ~26 GB W8) never kept its decoded weights, though a shard of 2 needs ~5.7 + ~13 GB (2026-11-13,
   // docs/xe2-tuning.md section 13.1).
-  // Rank 0's share, the largest of every kind (tp_range gives the first ranks the extra unit), on every shard: the
-  // shards must all decide alike, or the split's layout check (engine_tp.h) fails it over to one GPU (27B over 3:
-  // k-heads 6 / 6 / 4, kv-heads 2 / 1 / 1; review of 2026-11-13).
-  double tp_weight_share(const std::string& name) const {
+  // With rank -1 (the plan's): the largest share of every kind over the ranks, on every shard: the shards must all
+  // decide alike, or the split's layout check (engine_tp.h) fails it over to one GPU (27B over 3: k-heads 6 / 6 / 4,
+  // kv-heads 2 / 1 / 1; review of 2026-11-13). With a rank: that rank's own share (runz's per-block report).
+  double tp_weight_share(const std::string& name, int rank = -1) const {
     if (!tp_on() || name.rfind("blk.", 0) != 0) return 1.0;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
@@ -321,19 +486,42 @@
     const int N = opt.tp_size;
     auto part = [&](int64_t total, int64_t unit) {
       if (total <= 0) return 1.0;
-      const TpRange r0 = tp_range(total, unit, N, 0);
-      return (double)(r0.second - r0.first) / (double)total;
+      if (rank >= 0) {  // (one rank's own share: runz's per-block report)
+        const TpRange range = tp_range(total, unit, N, rank);
+        return (double)(range.second - range.first) / (double)total;
+      }
+      int64_t largest = 0;
+      for (int r = 0; r < N; ++r) {
+        const TpRange range = tp_range(total, unit, N, r);
+        largest = std::max(largest, range.second - range.first);
+      }
+      return (double)largest / (double)total;
     };
-    if (!hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)
+    if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)
       if (s == "attn_qkv.weight" || s == "ssm_conv1d.weight" || s == "attn_gate.weight" || s == "ssm_alpha.weight" ||
           s == "ssm_beta.weight" || s == "ssm_out.weight")
         return part(tpg_.nk, 2);
+      // (Qwen4's fused attn_qkv_gate / ssm_beta_alpha, as the file lists them: both halves split by k-head, the
+      //  views gguf.h adds are the names above. runz's report only: the plan's share, rank -1, stays as it was)
+      if (rank >= 0 && (s == "attn_qkv_gate.weight" || s == "ssm_beta_alpha.weight")) return part(tpg_.nk, 2);
     } else if (!tp_att_whole_ && tpg_.nkv > 0) {
       // (tp_att_qsplit_ is MoE only, which plan_weights does not reach: q / output follow the kv-heads)
-      if (s == "attn_q.weight" || s == "attn_output.weight" || s == "attn_k.weight" || s == "attn_v.weight")
+      if (s == "attn_q.weight" || s == "attn_output.weight" || s == "attn_k.weight" || s == "attn_v.weight") {
+        // (fewer kv-heads than GPUs: the layout is tpkv_'s, not tp_range's, and tp_range with ARC_TP_WEIGHTS refuses
+        //  fewer units than GPUs. KV split: every GPU holds one kv-head, the idle ones too. Q split: one kv-head each,
+        //  1/N of the q-heads.)
+        if (tp_att_kv_) return 1.0 / (double)tpg_.nkv;
+        if (tp_att_qsplit_)
+          return (s == "attn_k.weight" || s == "attn_v.weight") ? 1.0 / (double)tpg_.nkv : 1.0 / (double)N;
         return part(tpg_.nkv, 1);
+      }
     }
     if (!hp.moe && (s == "ffn_gate.weight" || s == "ffn_up.weight" || s == "ffn_down.weight")) return part(tpg_.ff, 256);
+    // (a rank's routed experts, tpe_'s range: runz's report only. plan_weights sizes a MoE model's experts by its own
+    //  rules, so the plan's share, rank -1, stays 1 for them as before)
+    if (rank >= 0 && hp.moe && (s == "ffn_gate_exps.weight" || s == "ffn_up_exps.weight" || s == "ffn_down_exps.weight" ||
+                                s == "ffn_gate_up_exps.weight"))
+      return part(hp.n_expert, 1);
     return 1.0;
   }
   // the output head's vocabulary rows of this shard

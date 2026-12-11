@@ -121,7 +121,7 @@ function Show-GetModels([bool]$first) {
   $memGb = $ramGb + $vramGb  # (the memory a model can use: the RAM, and a discrete card's own)
   $hub = Get-HfHub
   $drive = Get-PSDrive ((Split-Path $hub -Qualifier).TrimEnd(":")) -ErrorAction SilentlyContinue
-  $chat = @($ArcModels | Where-Object { -not $_.speech -and -not $_.install })  # (flash-ar4: imported; Downloads / setup)
+  $chat = @($ArcModels | Where-Object { -not $_.speech })
   $speech = @($ArcModels | Where-Object { $_.speech })
   $rec = if ($memGb -ge 30) { "35b" } else { "4b" }
 

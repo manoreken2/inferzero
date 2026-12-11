@@ -25,8 +25,8 @@
 # ones given, nothing saved); anything after `--` goes to
 # serverz as it is (e.g. -- --slots 2; not --port / --host, which the launcher must know); ./bin/serverz --help all lists
 # the server's options.
-# The catalog below follows scripts/model-catalog.ps1 (tests/check_catalog_sync.sh checks that they agree). Flash
-# Next's AutoRound import and the speech models are setup.ps1's on Windows and not offered here.
+# The catalog below follows scripts/model-catalog.ps1 (tests/check_catalog_sync.sh checks that they agree). The
+# speech models are setup.ps1's on Windows and not offered here.
 # (A symlink to this file, e.g. in ~/bin, is followed to the package; a relative --model path stays relative to where
 #  you ran it.)
 

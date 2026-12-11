@@ -18,7 +18,6 @@ struct ModelInfo {
   // vision), -vision (vision, no MTP) and -std (neither). base: the file's id; tags: "MTP + vision", ...
   bool supported = false, vision = false, mtp = false;
   bool moe = false;  // routed experts (inferzero streams them from the SSD)
-  bool precise_only = false;  // (an AutoRound package: Flash Next's precise mode on by itself, Engine::fn_precise)
   bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
   bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
@@ -356,9 +355,7 @@ static std::vector<ModelInfo> scan_models() {
       try {
         const GgufFile g(cands[i].path.string());
         const std::string src = g.get_str("inferzero.source", "");
-        // (an AutoRound package, tools/import_autoround_pack: other expert weights than its source, so another model;
-        //  the UD-Q4_K_XL it took the rest from stays listed)
-        if (!src.empty() && g.get_str("inferzero.autoround.model", "").empty()) packed.insert(lower(src));
+        if (!src.empty()) packed.insert(lower(src));
       } catch (const std::exception&) {
       }
     }
@@ -379,8 +376,6 @@ static std::vector<ModelInfo> scan_models() {
       {"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", {"qwen3.8-flash-next-gsq-rco", "flash"}},
       // (its inferzero package keeps the id and the shortcut; with both on disk the GGUF's entry comes first)
       {"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf", {"qwen3.8-flash-next-gsq-rco", "flash"}},
-      // (Intel's AutoRound INT4 experts in a package, setup -Models flash-ar4: precise mode on by itself)
-      {"Qwen3.8-Flash-Next-AutoRound-INT4.gguf", {"qwen3.8-flash-next-autoround", "flash-ar4"}},
       {"Qwen3.5-9B-UD-Q4_K_XL.gguf", {"qwen3.5-9b", "9b"}},
       {"Qwen3.5-4B-UD-Q4_K_XL.gguf", {"qwen3.5-4b", "4b"}},
       {"gemma-4-12b-it-qat-q4_0.gguf", {"gemma4-12b", "g12"}},
@@ -412,7 +407,6 @@ static std::vector<ModelInfo> scan_models() {
       qwen4 = m.arch == "qwen4exp" && g.get_int(m.arch + ".block_count", 0) - nextn == 40 &&
               g.get_int(m.arch + ".embedding_length", 0) == 2048;
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
-      m.precise_only = !g.get_str("inferzero.autoround.model", "").empty();
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
     } catch (const std::exception& e) {
@@ -422,6 +416,20 @@ static std::vector<ModelInfo> scan_models() {
       if (std::string(e.what()).find("arcinferzero") != std::string::npos) {
         m.note = "made before 2026-11-10 (its keys are arcinferzero.*): a package: delete its folder, then load the original "
                  "GGUF or pack it again (the launcher: More > Pack; or zero-server pack -Model <it>); a GSQ conversion: convert it again (setup -Models 35b-gsq)";
+        std::lock_guard<std::mutex> lk(told_mu);
+        if (told.insert(m.path).second) zlog::eprintf("inferzero: %s\n", e.what());
+      } else if (std::string(e.what()).rfind("AutoRound packages are no longer supported", 0) == 0) {
+        // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10: listed as unsupported, the way out said once)
+        m.note = "AutoRound packages are no longer supported (removed 2026-12-10): use a GGUF of the model (setup -Models flash, "
+                 "shortcut flash); this folder can be deleted";
+        std::lock_guard<std::mutex> lk(told_mu);
+        if (told.insert(m.path).second) zlog::eprintf("inferzero: %s\n", e.what());
+      }
+      // (part 1 of a split model renamed, or a part missing: GgufFile::open_parts names the parts; issue #121)
+      if (std::string(e.what()).find(" of a model split into ") != std::string::npos ||
+          std::string(e.what()).rfind("gguf: part ", 0) == 0) {
+        m.note = "a split model whose parts cannot all be found: keep the parts' names as downloaded "
+                 "(-00001-of-0000N ... -0000N-of-0000N), in one folder";
         std::lock_guard<std::mutex> lk(told_mu);
         if (told.insert(m.path).second) zlog::eprintf("inferzero: %s\n", e.what());
       }
@@ -682,14 +690,13 @@ static std::string ctx_cache_file() {
   return app_dir() + ARC_DATA "ctx-auto.txt";
 }
 // (Flash Next's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: its default since 2026-11-22
-//  (ARC_FN_PRECISE=0 / --fast: the fast mode), and always for an AutoRound package; in the context key, so a size
+//  (ARC_FN_PRECISE=0 / --fast: the fast mode); in the context key, so a size
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
   static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
   try {
     const GgufFile g(model);
-    if (!g.get_str("inferzero.autoround.model", "").empty()) return true;
     if (g.get_str("general.architecture", "") != "qwen4exp") return false;
   } catch (const std::exception&) {
     return false;
@@ -713,6 +720,8 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   std::error_code ec;
   std::string p = fs::absolute(model, ec).lexically_normal().make_preferred().string();  // one spelling per file
   for (auto& c : p) c = (char)tolower((unsigned char)c);
+  // (ARC_TP_SIM: the shards share one GPU, another plan; =0 is off)
+  const char* const sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0 ? "sim" : "";
   return p + "|" + std::to_string(fs::file_size(model, ec)) + "|" + std::to_string(eo.chunk) +
          "|z" + std::string(eo.stream_experts ? "s" : "n") +
          (eo.dflash.empty() ? std::string() : eo.mtp_block ? "|dflash" : "|dflash-only") + 
@@ -725,8 +734,9 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          // (--mtp-model: its head's experts are pinned on the GPU, a Q8_0 head about twice a Q4_0 one; audit 2026-11-17)
          (eo.mtp_model.empty() ? std::string() : "mm" + std::filesystem::path(eo.mtp_model).filename().string() + "|") +
          (eo.min_chunk ? "/" + std::to_string(eo.min_chunk) : std::string()) + "|" + (eo.mtp ? "mtp" : "-") + "|" + (!eo.attn_int8 ? "f32" : precise_model(model, eo.fn_precise) ? "p16" : "i8") + "|" + std::to_string(device_global_mem()) +
-         (eo.tp_size > 1 ? "|tp" + std::to_string(eo.tp_size) + (getenv("ARC_TP_SIM") ? "sim" : "") : std::string()) +  // (a split model: shard 0's memory)
-         (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" + std::to_string(eo.pp_size) + (getenv("ARC_TP_SIM") ? "sim" : "") : std::string()) +  // (a layer split: one stage's layers)
+         (eo.tp_size > 1 ? "|tp" + std::to_string(eo.tp_size) + sim : std::string()) +  // (a split: shard 0's memory)
+         (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" +
+                               std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
          "|kf" + std::string(getenv("ARC_G4_KF16") ? getenv("ARC_G4_KF16") : "") + "/" +
          std::string(getenv("ARC_Q3_KF32") ? getenv("ARC_Q3_KF32") : "") +  // (the float K rows' size)
          hc_rows_tag(model) +
@@ -867,7 +877,10 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
                           (asked > 0 ? "|a" + std::to_string(asked) : std::string()) +
                           (reserve ? "|r" + std::to_string(reserve >> 20) : std::string());
   AutoCtx r;
-  if (cached_ctx(key, r)) return r;
+  // (a layer split's auto VRAM shares: a stage's device_mem is its GPU's free VRAM, which other processes move, so a
+  //  row remembered would come back wrong; ctx-auto.txt is neither read nor written)
+  const bool dyn_pp = eo.pp_size > 1 && ClRt::use_sysman();
+  if (!dyn_pp && cached_ctx(key, r)) return r;
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
   //  that nearly fills the card): a rescan, run by a request naming a model the list does not have, repeated their dry
   //  loads each time, and the request waited for them; a benchmark saw tens of seconds of "prompt" now and then,
@@ -906,9 +919,12 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
     e2.w8_budget_gb = budget_gb;
     Engine probe(model, e2);
     res = probe.w8_resident;
+    // (ARC_TP_SIM: every shard on GPU 0; =0 is off)
+    const bool sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0;
+    const int parts = !sim ? 1 : e2.tp_size > 1 ? e2.tp_size : e2.pp_size > 1 ? e2.pp_size : 1;
     const double gib = 1073741824.0,
-                 budget = probe.device_mem() / (e2.tp_size > 1 && getenv("ARC_TP_SIM") ? e2.tp_size : e2.pp_size > 1 && getenv("ARC_TP_SIM") ? e2.pp_size : 1) -
-                          Engine::driver_slack() - probe.snapshot_bytes() - (double)reserve;  // (ARC_TP_SIM: every shard on GPU 0)
+                 budget = probe.device_mem() / parts - Engine::driver_slack() - probe.snapshot_bytes() -
+                          (double)reserve;
     const double base = (double)probe.gpu_bytes - (double)probe.ctx_bytes(e2.ctx);
     // (--slots N: N - 1 more KV caches, states and snapshots of the same context)
     auto need = [&](int c) { return base + probe.ctx_bytes(c) + (double)(std::max(eo.slots, 1) - 1) * probe.slot_bytes(c); };
@@ -1116,7 +1132,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       }
     }
   }
-  if (host || tight) return r;  // (not remembered: see tight above)
+  if (host || tight || dyn_pp) return r;  // (not remembered: see tight above; dyn_pp: the free VRAM moves)
   std::error_code ec;
   fs::create_directories(fs::path(ctx_cache_file()).parent_path(), ec);
   {
@@ -1268,7 +1284,7 @@ static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t
 // entries of its variant column, for each option whose applies column names model words, one of them this entry's
 // (dense / moe / qsa / flashnext / mtp; its PC words are the launchers' to check, they know the PC). Not the one whose
 // value is the model's own default (the QSA 27B attends fully unless ARC_QSA=1, Flash Next sparsely unless ARC_QSA=0:
-// -sparse for the one, -full for the other), nor precise mode for an AutoRound package (precise already). A variant
+// -sparse for the one, -full for the other). A variant
 // is loaded by its alias, the entry's with the suffix (qwen3.8-27b-mtp-fastdraft): apply_variant sets its option
 struct ModelVariant {
   std::string suffix, option, value;
@@ -1316,7 +1332,6 @@ static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart:
       if (c == std::string::npos || c == 0) continue;
       ModelVariant v{e.substr(0, c), r.at("id"), e.substr(c + 1)};
       if (v.option == "qsa" && v.value == (m.flashnext ? "1" : "0")) continue;  // (the model's own attention)
-      if (v.option == "fn_precise" && m.precise_only) continue;
       out.push_back(v);
     }
   }
@@ -1366,7 +1381,6 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
     j.set("vision", m.vision);
     j.set("mtp", m.mtp);
     j.set("moe", m.moe);
-    j.set("precise_only", m.precise_only);
     j.set("alias", m.alias);
     j.set("short", m.shortcut);
     j.set("base", m.base);

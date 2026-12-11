@@ -1131,9 +1131,29 @@ $("slots").addEventListener("change", async () => {
   await refreshModel();  // (caps.slots, the context per chat)
   for (const w of [...slotWaiters]) w();  // (more slots: waiting chats go)
 });
+// the server's load state ({status, step, percent, kernels_compiled, elapsed_s}: /health, "loading" in /v1/models) as
+// text; kernels really being compiled, the first load after an update, are a phase of their own
+function loadText(h) {
+  const step = h.step || "loading the model";
+  return (h.status === "compiling" ? "Compiling kernels: " + h.kernels_compiled + " so far"
+    : step[0].toUpperCase() + step.slice(1) + (h.percent >= 0 ? " " + h.percent + " %" : "…")) +
+    (h.elapsed_s >= 10 ? " (" + h.elapsed_s + " s)" : "");
+}
+let loadPoll = 0;
 async function refreshModel() {
+  clearTimeout(loadPoll);
   try {
     const j = await (await fetch("/v1/models")).json();
+    // (a model is loading: its phase where the model's name stands, asked again until it runs; its context and
+    //  controls are known then)
+    const ld = j.loading || (j.status === "loading" || j.status === "compiling" ? j : null);
+    if (ld) {
+      if (j.data) models = j.data;
+      if (!modelId && models[0]) modelId = models[0].id;  // (a page opened meanwhile: a message sent now waits for it)
+      $("model").textContent = loadText(ld);
+      loadPoll = setTimeout(refreshModel, 1500);
+      return;
+    }
     models = j.data || [];
     // (none loaded: the chat model unloaded in Settings. The last one is shown and asked for, but not counted as
     //  loaded: the next answer loads it, and the caps are read again after it, as after a switch)
@@ -2662,7 +2682,24 @@ async function streamTurn(el, st, onOverflow, job) {
     //  tools left out made the server process the whole chat again, and a call written anyway left an empty answer)
     if (toolsOn(job.id) && job.noTools) body.tool_choice = "none";
     kick();
-    res = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: job.controller.signal });
+    // (the answer's model loads first: its steps from /health, which answers while it does; the watchdog waits with it)
+    const poll = job.model !== loadedId ? setInterval(async () => {
+      try {
+        const h = await (await fetch("/health", { signal: AbortSignal.timeout(5000) })).json();
+        if (!polling || (h.status !== "loading" && h.status !== "compiling")) return;
+        kick();
+        stats.textContent = loadText(h);
+      } catch (e) {}
+    }, 1500) : 0;
+    let polling = true;
+    try {
+      res = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body), signal: job.controller.signal });
+    } finally {
+      polling = false;
+      clearInterval(poll);
+    }
+    if (poll && res.ok) stats.textContent = "processing prompt…";
     if (res.ok) break;
     const t = await res.text();
     clearTimeout(idle);  // (a compaction takes its own time; a thrown error leaves no watchdog to stop a later answer)

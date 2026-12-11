@@ -132,7 +132,1539 @@ That property is what every speed change is held to:
   - Text without an image is untouched: `ds_img_` is 0, the Engram block runs, and `ds_ebias()` hands out the same
     `exp_probs_b.bias` buffer as before, so no GEMM, kernel or route changed for a text-only run. No KL to measure
     against `tools/ref_forward`: the reference knows no image rows (and the mmproj's aligner is its own program).
-  - Images still need one GPU: a split model (`--gpus N`) turns them off, as for every other model.
+  - Images still need one GPU: a split model (`--gpus N`) turns them off, as for every other model (until
+    2026-12-11: DeepSeek-V4.1 on the tensor split, two rows above).
+
+- **2026-12-11, Alchemist (the A770): attn_fa's decode at one sub-group a work-group (`fz` 16 -> 1)**
+  (`zero/gemm/kind_defaults.h` `kAttnXeHPG`), as on the 125H below:
+  - hansong80's A770 (Windows, driver 32.0.101.9175, #125), Qwen4 35B-A3B UD-IQ4_XS precise,
+    `gpu_sweep -AttnDec` on e029e511, tg128 after the prompt, A B B A (A: fz 16, B: `ARC_ATTN_PLAN=fz=1`; tok/s):
+
+    | Prompt | A | B | B | A | B vs A | drift | attention |
+    |---|---|---|---|---|---|---|---|
+    | 512 | 37.67 | 38.63 | 38.50 | 37.65 | +2.4 % | 0.1 % | +2.7 % |
+    | 4,096 | 35.50 | 36.56 | 36.54 | 35.75 | +2.6 % | 0.7 % | -29.7 % |
+
+    After 32K only single runs of 8 tokens: 24.90 -> 25.69 tok/s. The A B B A there stopped at a GPU hang in an fz 1
+    run's prompt, which did not come back on a second try. The same card hung in a Qwen4 prompt on 2026-12-10, before
+    `fz` existed; the cause of both is not known.
+  - The same output bit for bit (that A770's logits after 4K, fz 1 against 16). The kernel's build is the same at every `fz`,
+    only its work-groups change; ocloc 26.40, dg2-g10: 0 scratch messages in the decode's forms.
+  - `fcomb=1` and `fgate=1` stay off there: -0.8 % / -0.5 % after 512, -2.5 % / +0.1 % after 4K, both together
+    -1.6 % / -2.0 %.
+  - The A750 and A580 take it too, not measured. Every other kind unchanged.
+
+- **2026-12-11, Alchemist and the Arc 140T: more of a prompt's kernels at 256 registers (128 before;
+  `ARC_PROMPT_GRF=128` / `256`)** (`zero/gemm/kind_defaults.h` `w8dec_grf256` / `chunk_grf256`, `zero/engine.h`
+  `prompt_grf`). Both: the W8 decode in front of the prompt GEMMs. Alchemist also: `gated_norm_quant`,
+  `conv_state_update` and Qwen4's `hc_gate_mean_quant`, over 8 rows only. One token and 2-8 rows run the same builds as
+  before, so generation should not change.
+  - **This build's own speed is not measured yet.** The owners' numbers below come from forcing registers with
+    `ARC_GRF` on earlier builds:
+
+    | GPU | Run | Before | With it |
+    |---|---|---|---|
+    | A770 (hansong80, #125) | 27B IQ3_S pp4096, a list of 20 kernels | 1,831 tok/s | 1,940 tok/s (+6.0 %) |
+    | A770 (hansong80, #125) | the same, A B B A, 4 of them; only the decode differs from the defaults | 1,828.2 tok/s | 1,868.9 tok/s (+2.2 %) |
+    | A770 (hansong80, #125) | the same, `decode_w8` alone | 52.4 ms | 15.9 ms |
+    | A770 (lact-lab, #125) | Qwen4 35B-A3B fast pp4096, `decode_w8`, every kernel at 256 | 551 ms | 475 ms |
+    | A770 (lact-lab, #125) | Qwen4 35B-A3B precise / fast pp4096, `hc_mix`, every kernel at 256 | 78.7 / 74.6 ms | 68.7 / 62.6 ms |
+    | 140T (tof06, #127) | 27B IQ3_S pp4096, `decode_w8` | 160.9 ms | 92.0 ms |
+    | 140T (tof06, #127) | Qwen4 35B-A3B fast pp4096, `decode_w8` | 1,316.9 ms | 941.3 ms |
+
+  - **The list of 20 also made generation 6.6 % slower, and is not taken whole.** On the release it was
+    measured with, fdf578bf, `--spill-scan` with the defaults and with the list (the laptop, the Alchemist preset forced)
+    shows six kernels that change, in their register file alone; the other 14 have it already. `gemm` also differs there,
+    but only because `ARC_XMX_TRY` builds it at 128. `attn_combine`, `gemv` and `gemv_v` run for 1-8 rows and stay at 128, the prompt's
+    last row through the head included. The other three are the decode, `conv_state_update` and `gated_norm_quant`,
+    all at 256 here.
+  - **Where +3.8 of the +6.0 points come from is not known.** lact-lab's A770 shows no gain from `conv_state_update`
+    and `gated_norm_quant` in a Qwen4 prompt (0.26 ms both ways; 16.2 and 16.35 ms). They are at 256 because the 27B's
+    list had them there.
+  - **Spills:** ocloc 26.40: the decode, dg2-g10 and arl-h, every form over 18 weight types (plain, `-DXCACHE`,
+    `-DW8_MINS`, `-DIQ3T`, `SL_NSB` 2-16), 440 builds at 128 and 256; the other three kernels, dg2-g10, 10 builds: 0
+    scratch messages. The laptop's driver agrees on the decode forms the 27B, 35B and Qwen4 take at 256
+    (`--spill-scan`). Some still keep up to 8.7 KB a thread in private memory, as at 128. The owners' drivers have not
+    checked the new builds.
+  - **Bit for bit, the decode** on the laptop, main against the decode at its default and at 256, the prompt's last row
+    and 16 tokens: Qwen3.5 4B, Qwen3.8 27B, Qwen3.6 35B-A3B, Qwen4 35B-A3B in both modes. The same hashes with
+    the other three kernels at 256 too (`ARC_PROMPT_GRF=256`), and 0 bytes spilled by them on the laptop's driver.
+
+- **2026-12-11, layer-by-layer prompts: the experts a segment reads stay at the back of the cache's list until it ends**
+  (`zero/xcache.h` `SegmentOrder`, `forward_layer_major`). It concerns prompts of several chunks in one call: runz
+  without `--feed-step`, and DeepSeek-V4.1 with `ARC_DS_LM`. The server feeds Qwen4 chunk by chunk and is unchanged.
+  - **The cause, found by reading and a simulation.** An expert a prompt reads goes to the back of the list, as its
+    next use is a whole sweep away. Chunk by chunk that holds. Layer by layer, the segment's second chunk used it
+    again at once and took it to the front, where it pushed out experts the next layers needed. The counters below
+    agree.
+  - **Measured.** The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS, 16,384 tokens in 8,192-token segments, a fresh process
+    per run, a warm run first, then A O N N O A (A: chunks, `--feed-step`; O: layer by layer before; N: after).
+    Means, the drift between a form's two runs in brackets; experts = read ahead + read on demand:
+
+    | Mode, cache, chunk | A tok/s | O tok/s | N tok/s | A experts | O experts | N experts |
+    |---|---|---|---|---|---|---|
+    | precise, auto (81 % of the experts), 4,096 | 180.4 (1.7 %) | 180.8 (1.8 %) | 183.5 (1.5 %) | 9,263 | 18,173 | 4,889 |
+    | precise, auto, 2,048 | 174.2 (1.1 %) | - | 174.9 (1.6 %) | 13,142 | - | 3,291 |
+    | precise, 4 GB (26 %), 4,096 | 192.3 (1.8 %) | 195.0 (0.4 %) | 197.3 (0.4 %) | 33,059 | 20,315 | 16,542 |
+    | precise, 4 GB, 2,048 | 176.4 (1.1 %) | 183.9 (2.1 %) | 183.8 (2.2 %) | 66,065 | 20,322 | 16,549 |
+    | fast, auto, 4,096 | 369.6 (8.0 %) | - | 343.7 (3.0 %) | 7,165 | - | 3,585 |
+
+  - **The gain is in the reads.** At auto and 4,096 the prompt's SSD reads fell from ~31 to ~8.4 GB (A: ~15.9;
+    without the cache's 14.5 GB fill at the load), and N is 1.5 % faster than O, within the drift. At 4 GB and 2,048, N
+    is 4.2 % faster than A, but so was O: that gain is the layer-by-layer order's own, not this change's.
+  - **The fast mode is open.** The laptop slowed down during that round (A 385.0, then 354.2), so its -7 % proves
+    nothing either way; the repeat was stopped after one timed run.
+  - **The logits are equal:** Qwen4 in both modes, A = O = N (6F78CEAD489D628E precise, EFAB82999ADD1D7D fast). A
+    small DeepSeek-V4.1 with random weights (`make_tiny_deepseek41`), 1,536 tokens in chunks of 256: `ARC_DS_LM` at 1,
+    2 and 3 chunks a segment, before and after, with caches of 100 %, 64 % and 38 % of the experts, on one GPU and as
+    `ARC_TP_SIM=1 --gpus 2`. There the experts read ahead fell at 2 / 3 chunks from 398 / 254 to 206 / 138 (64 %) and
+    from 427 / 283 to 345 / 231 (38 %).
+  - **Not measured:** a discrete card, whose missing experts may come from RAM over PCIe, and the real DeepSeek.
+
+- **2026-12-11, `runz --gpus N --mtp` without `--mtp-drafts`: the count the engine chose, not 1** (`zero/runz.cpp`
+  `run_tp`). The split's loop passed the option as given, 0 when unset, which drafting clamps to 1. The server used the
+  engine's count already. The laptop, `ARC_TP_SIM=1 --gpus 2` (correctness only: a simulated split's speed says
+  nothing), greedy, 160 tokens of C++ code; the text is the plain run's in every case:
+
+  | Model | Count | Drafts | Accepted | Tokens a main-model pass | Passes |
+  |---|---|---|---|---|---|
+  | Qwen3.5 4B | unset before, or 1 given | 84 | 89.3 % | 1.89 | 84 |
+  | Qwen3.5 4B | unset now, or 3 given | 137 | 80.3 % | 3.20 | 50 |
+  | Qwen3.6 35B-A3B | unset before, or 1 given | 82 | 93.9 % | 1.94 | 82 |
+  | Qwen3.6 35B-A3B | unset now, or 5 given | 161 | 75.2 % | 4.10 | 39 |
+
+  Not measured: the speed on real cards. Each verification pass also has more rows to sum between the GPUs.
+
+- **2026-12-11, the server: a long prompt's progress as the GPU finishes each layer** (`zero/clrt.h` `mark_add` /
+  `marks_and_list`, `zero/engine.h` `forward`, `tools/server_chat.h`): an event after each layer of a prompt piece of
+  256 tokens or more (1,024 on a discrete GPU), read by the wait that was there before; no wait added. Where kernels
+  are recorded in lists (`ARC_BATCH`, Alchemist's default), a mark submits the list, so there one every 8 layers.
+  - The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS, precise mode, a 9,871-token prompt streamed to `serverz`, A (main)
+    B B A:
+
+    | | A | B | B | A |
+    |---|---|---|---|---|
+    | first count | 650 ms | 63 ms | 50 ms | 613 ms |
+    | longest time without a new count | 20.3 s | 1.0 s | 1.2 s | 20.6 s |
+    | prompt, tok/s | 208.9 | 201.1 | 208.8 | 204.4 |
+
+    The prompt's speed: -0.8 %, within the spread of either side (A 2.2 %, B 3.8 %). The same text.
+  - The same logits bit for bit with the marks on and off (`ARC_PP_MARKS=1`, `--dump-logits`, + 16 tokens): precise
+    A0357BBF05FA0C37 (4,096) and CFC2ADEE5C08829B (8,192), fast FEB169BA9FB84B6B and C67BAC3ACCEA5EEE; 40 counts each,
+    in order. No memory added on the GPU but the events.
+  - With `ARC_BATCH=64` (the laptop, Qwen4 precise, 4,096 tokens, marks off / on / on / off): 253.5 / 249.9 / 255.6 /
+    258.6 tok/s, -1.3 % with the marks (drift 2.0 % / 2.3 %); 5 counts, the same logits. Not measured on a discrete
+    card, where a launch costs more.
+  - Not on a model split over several GPUs: there one count a piece, as before, after one at the start.
+
+- **2026-12-11, tried and dropped: one token's experts summed inside the MoE down kernel (step 2c of
+  [plan-b60-generation.md](plan-b60-generation.md)).** The last of a token's experts to finish a row group of
+  `moe_down_q` added them up, so the `moe_combine` launch went. Not on main: branch `feat/moe-comb`, 93d75856 and
+  1f5109f4. Anyone who tries it again needs these four points:
+  - **No gain.** The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS, precise mode, `gpu_sweep -MoeDec` (A: the defaults, B:
+    with the sum inside; tok/s tg128, the MoE layer's kernel time, launches a token):
+
+    | Plan, prompt | A | B | B | A | B vs A | MoE time | launches |
+    |---|---|---|---|---|---|---|---|
+    | `qin` 1, 512 | 15.28 | 15.25 | 14.93 | 15.07 | -0.6 % (drift 1.4 %) | +7.4 % | -40 |
+    | `qin` 1, 4,096 | 13.69 | 13.42 | 12.48 | 12.70 | -1.9 % (drift 7.2 %) | +8.0 % | -40 |
+    | `qin` 0, 512 | 15.33 | 14.93 | 14.84 | 14.89 | -1.5 % (drift 2.9 %) | +12.0 % | 0 |
+
+    The kernel's extra time takes back what the launches saved. The fast mode, and `qin` 0 at 4,096, were not timed.
+  - **One wrong result, not explained.** A precise run of 512 + 16 tokens gave the logits B8027C85A4C151A5, not
+    EE15E23252AF67B1. Two earlier runs of the same command were right, and so were 10 fresh runs later under CPU load.
+    In one process (512 + 32 tokens), 29 repeats idle and 40 under load equalled their first run. It is not
+    proven that the sum caused it. The fences and the count in the ISA (ocloc 26.40, mtl-h) are in the order intended.
+  - **The counts outlive an error.** A failed SSD read between a split layer's two down launches left the hits' count
+    behind, and every later layer summed too early. 1f5109f4 starts them at zero again; an error forced there gives a
+    clean run's logits with it and wrong ones without.
+  - **Buffers the driver was not told about.** The kernel reaches its inputs by address, not as arguments. Only kernels
+    built with `-DXCACHE` get indirect access (`zero/clrt.h`), so where every expert is in VRAM nothing keeps those
+    buffers resident. Found by reading, not fixed.
+
+- **2026-12-11, Xe-LPG (the 125H): one token's MoE down quantizes its input itself by default (`qin` 0 -> 1, both
+  modes)** (`zero/gemm/kind_defaults.h` `kMoeXeLPG`):
+  - The laptop, Qwen4 35B-A3B UD-IQ4_XS, `gpu_sweep -MoeDec` (the row below; A: qin 0, B: `ARC_MOE_PLAN=qin=1`; tok/s
+    tg128, MoE ms over 128 tokens, launches a token):
+
+    | Mode, prompt | A | B | B | A | B vs A | MoE ms | launches |
+    |---|---|---|---|---|---|---|---|
+    | precise, 512 | 17.87 | 18.04 | 18.08 | 17.93 | +0.9 % (drift 0.3 %) | -4.2 % | -40 |
+    | precise, 4,096 | 16.93 | 17.24 | 17.23 | 17.05 | +1.4 % (drift 0.7 %) | -4.3 % | -41 |
+    | fast, 512 | 18.57 | 19.70 | 19.70 | 19.57 | +3.3 % (drift 5.4 %) | -2.5 % | -42 |
+    | fast, 4,096 | 17.25 | 18.91 | 18.93 | 18.84 | +4.8 % (drift 9.2 %) | -2.3 % | -43 |
+
+    The precise mode wins past its drift at both prompts. The fast mode is even, not slower: its first A ran cold,
+    and against the second A, B is +0.6 % / +0.4 %. One setting for both modes.
+  - The same output bit for bit: the new defaults' `--dump-logits` after 512 prompt tokens + 16 equal 2a's (qin 0 and
+    1 alike) in both modes, precise EE15E23252AF67B1, fast FF01CE915F10ACBF (`ARC_XCPU=0`).
+  - The plan line says the register file: precise `moe_down_q [grf256 ... -DQ2F ... -DDN_QIN]` (256 registers, half the
+    threads an EU of 128's, the speed above with it), fast `[... -DDN_QIN]` at 128 (Q4_K spills nothing there). No
+    memory added.
+  - Measured again the same day, while the laptop ran slower (A: `qin` 1, B: `ARC_MOE_PLAN=qin=0`; precise, A B B A):
+    512 tokens 15.43 / 14.90 / 14.94 / 14.74, -1.1 % without `qin` (drift 4.5 %); 4,096 tokens 13.58 / 13.53 / 14.00 /
+    14.08, -0.5 % (drift 3.7 %). So the gain is not repeated past the drift. The default stays: bit for bit, 40
+    launches a token fewer and not slower.
+  - Not the Arc 140T (Xe-LPG+): off until its owner runs `-MoeDec`. Every other kind unchanged.
+
+- **2026-12-11, one token's MoE down quantizes its input itself in both modes and on every down type (`ARC_MOE_PLAN=qin=1`,
+  opt-in; plan-b60-generation step 2a)** (`zero/kernels/decode_moe.cl` moe_down_q `-DDN_QIN`, `zero/gemm/moe_plan.h`,
+  `zero/gemm/strategies/expert.h` plan_experts, `bench/gpu_sweep.ps1` / `.sh` `-MoeDec`):
+  - Before, `ARC_MOE_DN_QIN=1` took only the fast mode's vector-decoder down rows; the laptop's Qwen4 (Q4_K down)
+    never used it. Now the precise mode's two planes and the staged window's types (Q4_K / Q5_K / Q2_K / Q3_K) too.
+  - The laptop, Qwen4 35B-A3B UD-IQ4_XS, `gpu_sweep -MoeModel <it> -Phases A -MoeDec` (`ARC_XCPU=0` for the logits),
+    tg128 after the prompt, A B B A (A: the defaults, qin 0; B: `ARC_MOE_PLAN=qin=1`; MoE ms: moe_route ... moe_combine
+    over 128 tokens, `--prof-gen`; launches a token, `ARC_LAUNCH_STATS=1`):
+
+    | Mode, prompt | A | B | B | A | B vs A | MoE ms | launches |
+    |---|---|---|---|---|---|---|---|
+    | precise, 512 | 17.87 | 18.04 | 18.08 | 17.93 | +0.9 % (drift 0.3 %) | -4.2 % | -40 |
+    | precise, 4,096 | 16.93 | 17.24 | 17.23 | 17.05 | +1.4 % (drift 0.7 %) | -4.3 % | -41 |
+    | fast, 512 | 18.57 | 19.70 | 19.70 | 19.57 | +3.3 % (drift 5.4 %) | -2.5 % | -42 |
+    | fast, 4,096 | 17.25 | 18.91 | 18.93 | 18.84 | +4.8 % (drift 9.2 %) | -2.3 % | -43 |
+
+    The fast mode's first A ran cold; against its second A, B is +0.6 % / +0.4 %, within the noise.
+  - The same output bit for bit: `--dump-logits` after 512 / 4,096 prompt tokens + 16, both modes, qin 1 against qin 0
+    twice (precise EE15E232... / A0357BBF..., fast FF01CE91... / FEB169BA...); the sweep's 4K logits "same" in both.
+  - No spills: ocloc 26.40, every down type on mtl-h / arl-h / dg2-g10 / bmg-g21 / bmg-g31 (TM 1, 2 and 4 rows, with
+    and without the expert cache). The precise mode at 256 registers (128 spilled 106-156 scratch messages), with
+    IQ1_S / IQ3_XXS / IQ3_S at 2 rows (4 rows spilled 2-6 at 256); the fast mode at the plan's own register file but
+    Q3_K / Q5_K / Q6_K / IQ2_XS / IQ3_S / IQ2_S at 4 rows, at 256 (2-9 at 128). No memory added (the f32 h it reads
+    is moe_gateup's own buffer).
+  - Every default unchanged (`KindMoe::qin` false on every kind). The laptop's precise mode beats its drift at 512 and
+    4K: the iGPU default is the Researcher's call.
+
+- **2026-12-11, Xe-LPG (the 125H): attn_fa's decode at one sub-group a work-group (`fz` 16 -> 1)**
+  (`zero/gemm/kind_defaults.h` `kAttnXeLPG`):
+  - The laptop, Qwen4 35B-A3B UD-IQ4_XS precise, `ARC_XCPU=0`, tg128 after the prompt, A B B A (A: fz 16, B:
+    `ARC_ATTN_PLAN=fz=1`; tok/s, attention ms over 128 tokens):
+
+    | Prompt | A | B | B | A | B vs A | attention |
+    |---|---|---|---|---|---|---|
+    | 512 (`gpu_sweep -AttnDec -Quick`) | 17.20 | 17.60 | 17.99 | 17.88 | +1.5 % (drift 4.0 %) | -15.2 % |
+    | 4,096 (the same sweep) | 16.20 | 17.07 | 17.08 | 16.76 | +3.6 % (drift 3.5 %) | -28.5 % |
+    | 32,768 (`runz --bench-pp 32768 --n 128 --prof-gen`) | 14.92 | 15.30 | 15.35 | 14.96 | +2.7 % (drift 0.3 %) | -28.1 % |
+
+    Against the sweep's other rows' A (~17.9 after 512, ~16.75 after 4K): ~0 after 512, +1.9 % after 4K.
+  - The same output bit for bit (`--dump-logits` after 512 / 4,096 prompt tokens + 16, fz 1 against 16).
+  - Not the Arc 140T: its kind (Xe-LPG+, `kAttnXeLPGPlus`) keeps 16 until its owner measures `fz=1`. Every other kind
+    unchanged.
+
+- **2026-12-11, attn_fa's decode: plan keys `fz`, `fcomb`, `fgate` (opt-in, every default unchanged)**
+  (`zero/gemm/attn_plan.h`, `zero/gemm/kind_defaults.h`, `zero/engine_qwen.h` `qsa_float_attention`,
+  `zero/kernels/ops_attn.cl` `attn_fa`; `bench/gpu_sweep` `-AttnDec` / `--attn-dec`):
+  - `fz` (1 / 2 / 4 / 8 / 16, default 16): attn_fa's sub-groups a work-group. `fcomb=1`: the decode split's parts
+    combined in attn_fa by the last split of each row and head group, no `qsa_fa_combine` launch. `fgate=1`:
+    attn_gate_quant's work done in attn_fa for up to 8 rows, no `attn_gate_quant` launch.
+  - The same output bit for bit: the laptop, Qwen4 35B-A3B UD-IQ4_XS precise, `--dump-logits` after 64 / 512 / 4,096
+    prompt tokens + 16: every form (fz 1-16; fcomb 0 / 1; fgate with and without fcomb, with fz=1) equal to the
+    defaults. No spills: mtl at GQ 2; ocloc 26.40 bmg-g21 / bmg-g31 at GQ 4 and GQ 8 with u1 (0 scratch messages).
+  - The laptop's sweep (`gpu_sweep -Phases A -AttnDec -Quick`, `ARC_XCPU=0`, tg128 A B B A, tok/s B vs A /
+    attention ms):
+
+    | Plan | after 512 | after 4,096 | after 32,768 |
+    |---|---|---|---|
+    | `fz=1` | +1.5 % (drift 4.0 %) / -15.2 % | +3.6 % (drift 3.5 %) / -28.5 % | +2.7 % (drift 0.3 %) / -28.1 % |
+    | `fz=2` | -0.9 % / +0.9 % | +0.7 % / -8.4 % | +0.9 % (drift 0.1 %) / -8.4 % |
+    | `fz=4` | -1.0 % / -0.8 % | +0.6 % / -8.2 % | – |
+    | `fz=8` | -0.5 % / -3.2 % | +0.6 % / -8.4 % | – |
+    | `fcomb=1` | -1.4 % / +9.5 % | -1.2 % / +14.4 % | – |
+    | `fgate=1` | -1.1 % / -0.2 % | +0.0 % / -0.1 % | – |
+    | `fcomb=1,fgate=1` | -1.6 % / +19.2 % | -1.3 % / +16.7 % | – |
+
+    At 512 each row's first B ran ~0.35 tok/s under its second (a first run's cost, not the plan's). At 32K (fz=2 /
+    fz=1 only, `runz --bench-pp 32768 --n 128 --prof-gen`, A B B A 14.89 / 15.00 / 15.07 / 14.90 and 14.92 / 15.30 /
+    15.35 / 14.96 tok/s; attention 797 -> 730 and 791 -> 568 ms over 128 tokens): `fz=1` gains more the longer the context, and is the candidate for the laptop's
+    default (bit for bit; a default change to decide on its own). `fcomb` costs more than the launch it saves here.
+    Discrete cards, where a launch costs more, to be measured with the sweep.
+
+- **2026-12-10, `ARC_XCPU`'s default on discrete 16-lane cards: Flash Next only** (`zero/cpu/engine_xcpu.h`
+  `xcpu_on`: `hp.hc && !hp.qwen4`; `scripts/options.tsv`):
+  - Before: on for every standard MoE model on the B-series (and a Max). After: on for Flash Next only; other models
+    off unless `ARC_XCPU=1` / `--opt xcpu`.
+  - Andr010 (#123), Qwen4 35B-A3B GSQ IQ3_S, streamed experts, tg256 (tok/s):
+
+    | Card | `ARC_XCPU` on (the old default) | off |
+    |---|---|---|
+    | B580, Linux (as `ARC_XSPLIT=0`, which also turns XCPU off) | 41.3 | 56.9 |
+    | Pro B60 24 GB, `ARC_XCACHE_GB=8`, A B B A (as `ARC_XSPLIT=0`) | 44.45 | 54.68 |
+
+    `ARC_LAUNCH_STATS` on the B580: the same launches a token (816.5 / 814) and host waits (13.8 ms), but 36 waits
+    in "XCPU: tiles read" with the GPU idle 8.86 ms a token, against 41 plain reads and 1.93 ms without.
+  - With the split kept (C: `ARC_XCPU=0` alone), 2026-12-11, Andr010's Pro B60 (#121, Qwen4, tg256, A default /
+    B `OMP_WAIT_POLICY=PASSIVE` / C `ARC_XCPU=0`, A B C C B A): 51.40 / 52.92 / 53.62 / 56.83 / 48.71 / 54.28 tok/s;
+    the median step A 17.8 / 17.7, B 17.9 / 18.2, C 17.5 / 17.4 ms. With XCPU on, ~0.3 ms more a step in the median
+    and more slow steps. OpenMP's passive wait does not recover it: its CPU experts got slower (0.26-0.33 ms an
+    expert, the threads woken each layer).
+  - On main after fix/xcpu-gap (the hits queued before the CPU's misses), their B580 (#123), XCPU on in both, A
+    default / B `ARC_XSPLIT=0`: 47.96 / 47.26 / 48.27 tok/s. Up from 41.3 before the fix, still under 56.9 with XCPU
+    off (on .05).
+  - Kept for Flash Next: a Pro B60 on PCIe 3.0 x8, Flash Next IQ3_S, 22.5 -> 26.3 tok/s with it (11-20).
+  - Why a default per model and not per run: a choice made from timing would let the timing decide which experts the
+    CPU computes, and the CPU's sums differ from the GPU's, so the same prompt at temperature 0 could give other text.
+  - Bit for bit wherever the default does not change (iGPUs, Alchemist, Flash Next). Elsewhere the results are those of
+    `ARC_XCPU=0`, the GPU's own experts (KL-checked when XCPU came in: it was the CPU's share that moved the logits).
+
+- **2026-12-10, `ARC_XCPU` without the split (bit for bit)** (`zero/engine_moe.h` layer_moe):
+  - Before: layer_moe took its split branch, where the CPU's experts are, only with `ARC_XSPLIT` on; `ARC_XSPLIT=0`
+    turned `ARC_XCPU` off too (Andr010's B580 / B60 numbers for `XSPLIT=0` were both at once). After: the branch is
+    taken where the split is on or `ARC_XCPU` takes the layer. Without the split, the GPU's experts (hits and the
+    misses copied over) go in one list, the hits first so ensure sees them in the split's order: one gate / up and
+    one down launch after ensure, the CPU's misses beside them.
+  - The laptop, Qwen4 35B UD-IQ4_XS, `ARC_XCPU=1 ARC_XCPU_GGUF=1 ARC_XCACHE_GB=4 ARC_XWARM=0`, prompt + 64 tokens:
+    main (split on), the branch with `ARC_XSPLIT=0` (twice) and `=1`, and fix/xcpu-gap: `--dump-logits` all equal
+    (fast D224DA3BEADEB513, precise 285B47922BC84FFD), 6,869 / 6,826 experts on the CPU in each. tg64 the same
+    (fast 16.32-16.43, precise 14.22-14.33 tok/s). With the split off the split layers' line reads "misses read first
+    2,338" (one launch after ensure), with it on "hits and misses 2,294".
+  - No default changes: the B-series question is now one A B on a card, `ARC_XSPLIT=0` with `ARC_XCPU` on against the
+    default.
+
+- **2026-12-10, `ARC_XCPU`: a split layer's hits queued right after the routing read when the CPU takes every miss
+  (bit for bit)** (`zero/engine_moe.h` layer_moe, `hits_early`; #123):
+  - Before: with every miss on the CPU (no miss copied to the GPU), the hits' kernels waited for ensure, the misses'
+    table copy and the checks ("misses read first" in the split layers' line). After: right after the routing read,
+    as when the GPU also has misses; no later GPU launch and no table copy when no GPU miss is left.
+  - Andr010's B580 (#123, Qwen4 GSQ IQ3_S, streamed experts, `ARC_LAUNCH_STATS`): the GPU idle 8.86 ms a token after
+    XCPU's 36 routing reads, against 1.93 ms without XCPU; its effect there is to be measured.
+  - The laptop, Qwen4 35B UD-IQ4_XS, `ARC_XCPU=1 ARC_XCPU_GGUF=1 ARC_XCACHE_GB=4 ARC_XWARM=0`, prompt + 64 tokens,
+    main / after / after / main: `--dump-logits` equal (fast D224DA3BEADEB513, precise 285B47922BC84FFD). The split
+    layers (2,600 reads, fast): hits and misses 0 / misses read first 2,338 (0.019-0.022 ms each) before, 2,294 /
+    44 (0.015-0.017 ms) after. tg64 the same (fast 16.11 / 16.14-16.33, precise 14.17 / 14.10 tok/s, warm runs): the
+    laptop's gap was already ~0.02 ms, and its GGUF test misses fill no cache.
+
+- **2026-12-10, the expert cache's one-token copies on the copy engine (`ARC_XCOPY`, on by default on discrete cards
+  with a copy engine, #165 by lact-lab)** (`zero/xcache.h` ensure, `zero/engine_moe.h`, `zero/clrt.h`):
+  - Before: a step's misses (from the RAM tier or the SSD) and the evictions to the tier copied on the compute queue.
+  - After: on the copy engine, the RAM tier's and the prefetched copies started before the SSD reads; with the split
+    on, the hits' recorded batch is flushed first so they compute meanwhile. iGPUs and cards without a copy engine:
+    unchanged.
+  - Arc A770 16 GB, Windows, 32.0.101.9175, PCIe 4.0 x16, golden prompt + 128 tokens, `ARC_XWARM=0`, A B B A (A
+    `ARC_XCOPY=0`), measured by the author, every pair bit-identical:
+    - split off (`ARC_XSPLIT=0`, Alchemist's default since this date): Tiel-Coder 35B-A3B Q4_K_S, `ARC_XCACHE_GB=3
+      ARC_XRAM_GB=8` (67 % hits): 19.28 / 19.21 -> 21.10 / 21.10 tok/s (+9.6 %); Qwen4 35B-A3B UD-IQ4_XS precise,
+      `ARC_XCACHE_GB=4 ARC_XRAM_GB=8` (87 %): 27.98 / 28.14 -> 28.12 / 27.67 (flat).
+    - split on: Tiel-Coder 17.00 / 17.07 -> 19.01 / 19.02 (+11.6 %); Qwen4 precise 24.69 / 24.66 -> 25.83 / 26.03
+      (+5.1 %), fast 26.21 -> 27.50 (+4.9 %); Tiel-Coder on a PCIe 3.0 x4 card 4.11 -> 4.29 (+4.5 %).
+  - Checks by the author: `ARC_REPLAY` and `ARC_BATCH` on / off bit-identical, with and without the RAM tier; a 2-GPU
+    layer split unchanged; `ARC_XVERIFY=1` 0 mismatches over 19,213 tier evictions. On the laptop (an iGPU: the old path),
+    Qwen4 35B-A3B UD-IQ4_XS with `ARC_XCPU=1 ARC_XCPU_GGUF=1 ARC_XCACHE_GB=4 ARC_XWARM=0`, 64 tokens: the logits equal
+    main's, fast D224DA3BEADEB513, precise 285B47922BC84FFD; the launch budget clean.
+
+- **2026-12-10, `ARC_XSPLIT` off by default on Alchemist (bit for bit)** (`zero/xe2/engine_xe2.h` `xe2_xsplit`,
+  `zero/engine_moe.h`):
+  - Before: a one-token MoE layer with cached and missed experts ran the cached ones, then read and ran the others
+    (two launches each for gate / up and down). After, on Alchemist: the misses read first, then one launch for all.
+    Kept on where `ARC_XCPU` is on (its CPU experts are in the split path) and on the B-series and iGPUs.
+  - lact-lab's A770 (#165), Windows, PCIe 4.0 x16, the golden prompt + 128 tokens, A B B A, the logits bit for bit
+    (tok/s):
+
+    | Model | `ARC_XSPLIT=1` (the old default) | `=0` |
+    |---|---|---|
+    | Qwen4 35B-A3B precise, `ARC_XCACHE_GB=4`, `ARC_XRAM_GB=8`, 87 % hits | 24.97 | 28.21 (+13.0 %) |
+    | Tiel-Coder 35B-A3B, 67 % hits | 17.20 | 19.30 (+12.2 %) |
+
+  - The laptop (iGPU) keeps it: its A B (the Qwen4 35B, `ARC_XCACHE_GB=4`) was within its drift.
+
+- **2026-12-10, MTP drafting on the tensor split (`--gpus N --mtp`, #160 by catduckgnaf)** (`zero/engine_drafters.h`
+  mtp_draft_split, `zero/mgpu/engine_tp.h`, `zero/mgpu/engine_tp_shard.h`):
+  - Before: drafting off on every split model; `--mtp` with `--gpus N` generated plainly.
+  - After: GPU 0 runs the MTP layer, every shard applies its slice of the output head and agrees on the draft.
+  - 3 x Arc Pro B50, Linux, compute runtime 26.44, a fresh `serverz -c 16384 --slots 1 --gpus 3` per run, A B B A
+    (A plain, B `--mtp --mtp-drafts 3`), measured by the author:
+    - Qwen3.8 27B IQ3_S, code edit: 29.14 / 42.10 / 41.71 / 29.07 tok/s (+43.7 %); summary 28.76 / 40.28 / 40.08 /
+      29.01 (+39.5 %).
+    - Ornith 35B-A3B Q4_K_M, code edit: 81.67 / 73.37 / 66.16 / 81.48 (-14.5 %); summary -11.8 %. With
+      `--mtp-drafts 1`: code edit 82.0 -> 96.6 (+18 %), summary +4 %, chat -2 %.
+  - Same greedy text with drafting on and off, both models. Without `--mtp` the logits are unchanged bit for bit
+    (the author's 1- and 3-GPU dumps against .04; the laptop's `ARC_TP_SIM=1` dumps over 1-4 shards equal main's).
+  - Laptop check, Qwen3.8 27B IQ3_S, `ARC_TP_SIM=1`, golden prompt + 64 tokens: the greedy text with `--mtp` equals
+    the text without it at 1, 2, 3 and 4 shards, accepting 62 / 85 / 66 / 62 % of the drafts.
+
+- **2026-12-10, sampled constrained output (#151): the first draw from a compacted row** (`tools/sampler.h`
+  `sample_first` with a `SparseRow`, `compact_row`; `tools/server_chat.h` reads the full row only when needed):
+  - Before (2026.12.10.05): every sampled `json_object` / `json_schema` token read the full row and ran `sample()`
+    over it (adjusted()'s copy, the max, the 40 T window, the top k). After: the GPU's compacted row when the server
+    has one (one slot, no logprobs); else the full row compacted on the CPU (the m = k + 1 + touched largest logits
+    in a small heap, the 40 T window's cut raised to the m-th, every token at or above it), then `sample_sparse`.
+  - Same tokens and random draws: `tests/test_sampler.cpp` against `sample()` and the old `sample_first`, 2 x 2,400
+    steps with ties, NaN rows, penalties and bias, 0 differ; rows with ties in the top k + 1 fall back to `sample()`.
+  - CPU, 248,320 logits (laptop, 200 rows), `sample()` / `compact_row` + `sample_sparse`, ms a token: top k 20, top
+    p 0.95, T 0.7: 2.35 / 0.65; with presence 1.0 and 200 recent tokens 2.46 / 0.85; the widest cut it takes, top k 0
+    (256), top p 1.0, T 1.5: 2.11 / 0.82, with presence 2.43 / 0.91. No top k (`top_k` -1): its 40 T window held the
+    whole vocabulary (32.9 against 30.2 ms), so it keeps `sample()` on the full row. `test_sampler` checks the first
+    two cases are no slower than `sample()`.
+  - The laptop's 4B, `serverz --slots 1`, sampled `json_object` at zchef2k's settings, 5 timed requests per server, the
+    reverse pass (tok/s):
+
+    | Row | .03's order (`ARC_JSON_FIRST=0`) | 2026.12.10.05 | after |
+    |---|---|---|---|
+    | compacted on the GPU | 20.88 | 20.41 | 21.10 |
+    | full (`ARC_LOGITS_FULL=1`, zchef2k's `--slots 4`) | 20.95 / 20.96 | 20.40 / 20.41 | 20.50 (stable requests 20.45-20.68) |
+
+    The full row's "after" in a second run (a warm server first, then the configs forward and reverse): its forward
+    pass was disturbed (requests at 14-18 tok/s), so the stable requests: .03's order 20.79-20.90, .05 20.37-20.42,
+    after 20.45-20.68 (5 in a row; the reverse pass fell from 20.57 to 18.00 within one server), the compacted row
+    21.08-21.10. The full row keeps ~2 % against .03's order: `compact_row`, the first draw's check and, when the
+    model's own draw is refused, `sample_allowed` over the row as well. That order is #145's (llama.cpp's: draw from the
+    whole chain, then check the token; json_schema length bounds at top k 0), so it stays.
+
+- **2026-12-10, QSA's single-token attention with `ARC_KV_V4R=1`: one q head a sub-group, no spill (bit for bit)**
+  (`zero/engine_qwen.h` qsa_attention):
+  - Before: Qwen4's QSA decode form with the 4-bit V cache (`attn_decode -DHPG=8 -DHS=2 -DQSA -DQR=4 -DV4R -DQLIST`)
+    spilled 384 bytes a thread with the laptop's driver (32.0.101.9175; `runz --spill-scan`, the only one of 113
+    forms). Offline builds of the same source (ocloc 26.40, and the driver's own compiler through
+    `tools\kernel_isa.ps1 -DriverIgc`, every Meteor Lake name) showed none: only the runtime build spills.
+  - After: with `ARC_KV_V4R=1` the form takes 1 q head a sub-group (HS 1): 0 bytes. The key splits are still sized for
+    the usual 2 heads a sub-group, so each partial sum and their combination are unchanged. Without `ARC_KV_V4R` nothing
+    changes.
+  - Bit for bit, Qwen4 35B-A3B UD-IQ4_XS, `--dump-logits` of a 3,949-token prompt and 64 generated tokens, main / this:
+    fast FC98BDEF4F4441DB both, precise B7AA1B01286CEA17 both, fast + `ARC_KV_V4R_WIN=256` 9F6F489C1DA2C64E both. (A
+    first try that sized the splits for 1 head a sub-group changed the fast mode's logits: halving the splits changes
+    the combined sums.)
+  - Speed, the laptop's 125H, fast mode, `--bench-pp 8192 --n 64`, A B B A: tg64 16.83 / 18.21 / 18.24 / 18.03 tok/s
+    (the first run cold). With the window, tg128 17.56 and 18.16 against 18.13 without.
+
+- **2026-12-10, the expert cache's split launches on the GPU kind's plain row forms (bit for bit, #123)**
+  (`zero/engine_moe.h` layer_moe `ex_for`; `zero/gemm/strategies/expert.h` plan_experts' `*_part`;
+  `zero/gemm/gemm_op.h` ExpertParams; the warm-up's `warm_split`, `zero/engine.h`):
+  - Before: a one-token layer whose experts are part cached and part missed (`ARC_XSPLIT`, on by default) ran its
+    cached and its missed experts in two launches, each with the layer's plan made for all NU experts. On the B-series
+    that plan holds the HC models' `moe_hc_*` row groups (R 4), so a launch of 1-7 experts ran a quarter of the
+    sub-groups. Andr010's B580 (#123, release .05, Qwen4 GSQ IQ3_S precise, `--n 256`): moe_down 335.1 ms with the
+    split, 277.3 with `ARC_XSPLIT=0`, tg256 37.1 / 57.2 tok/s.
+  - After: a launch over fewer than NU experts (the split's hits, its misses, or the hits alone under `ARC_XCPU`) takes
+    the kind's plain rows (`moe_gr_gu`, `moe_rl_gu`, `moe_rl_dn`); whole layers keep the plan's. Switches set by hand
+    (`ARC_MOE_GR_GU`, `ARC_MOE_RL_GU`, `ARC_MOE_RL_DN`) still set both. The warm-up runs one token with every layer
+    on the partial forms (the same results) so a first split does not build them after ready.
+  - Bit for bit, the laptop (whose kind has no `moe_hc_*`, so a build whose partial forms ignore the hand switches
+    stood in for the B-series): Qwen4 35B-A3B UD-IQ4_XS, `ARC_XCACHE_GB=4` (1,508-1,603 of 2,600 layers split), 64
+    tokens' logits, main and that build with `ARC_MOE_GR_GU=4 ARC_MOE_RL_GU=4 ARC_MOE_RL_DN=4` (whole layers R 4,
+    partial launches R 1 in the test build): precise 6CA070F8FECDDBA5 both, fast 0B365FB2967E27FC both; this branch
+    without the switches the same two hashes.
+  - Speed: the B580's own run decides (`ARC_XSPLIT=0` against the default, as above). On the laptop nothing changes
+    (no `moe_hc_*` there).
+  - The laptop's `ARC_XSPLIT` on / off with this branch (`ARC_XCACHE_GB=4`, 256 tokens, A B B A): fast 14.44 / 14.56 /
+    14.50 / 15.30 tok/s, precise 14.05 / 14.17 / 14.22 / 14.86. The split is no loss here (+2 %, with drift); the host
+    waits for the GPU once a layer either way (~1.0-1.1 ms at the routing read).
+
+- **2026-12-10, attn_fa at 8 q heads a sub-group: two passes of 4 where the driver still spills it (bit for bit,
+  #123)** (`zero/kernels/ops_attn.cl` -DFA_HP; `zero/clrt.h` narrow_form):
+  - Before: the Linux B-series' default (GQ 8 with FA_U1) builds without a spill with ocloc 26.40, but cbetti's B580
+    (#123, Linux under KVM, compute runtime 26.05, Qwen4 UD-IQ4_XS precise) spilled the QSA forms 3,392 bytes a
+    thread (`-DFA_QSA -DFA_VB`) and 4,288 (`-DFA_QSA -DFA_QSA_SPLIT`) at 256 registers, with no larger register file to
+    rebuild at. The laptop driver's compiler (32.0.101.9175) for bmg-g21 through `tools\kernel_isa.ps1 -DriverIgc`
+    shows the same: 192 / 207 scratch messages (GQ 4: 0).
+  - After: `-DFA_HP=2` runs a sub-group's 8 heads in two passes of 4, each reading the tiles' keys and values again;
+    the grid and each head's sums in the same order. The same compiler: 0 scratch messages for all three QSA forms
+    (2,063 / 1,500 / 1,287 instructions). It is the rebuild on spill's narrower form for attn_fa at GQ 8, so only a
+    driver that spills the usual form takes it. Without it the kernel's code is unchanged (4,257 / 2,926
+    instructions, as before).
+  - Bit for bit, the laptop, Qwen4 35B-A3B UD-IQ4_XS with `ARC_ATTN_PLAN=gq=8`, a 3,949-token prompt in chunks of 512
+    and 16 tokens' logits, GQ 8 / GQ 8 with `ARC_ATTN_FA_DEFS=-DFA_HP=2`: precise 370BD479F099D065 both, fast
+    B3C39C29BB37E0B2 both. (This iGPU spills GQ 8 3-12 KB a thread and keeps GQ 2 by default; there the two passes cut
+    the precise prompt 65.7 -> 19.3 s.)
+  - Speed on the B-series: the owners' run decides (the narrower form engages only where the driver spills).
+  - No extra memory.
+
+- **2026-12-10, `ARC_KV_V4R_WIN=N` (opt-in, with `ARC_KV_V4R=1`, KL-checked): the last N keys' V kept as int8 too**
+  (`zero/kernels/ops_attn.cl` -DV4W: attn_prep writes it, attn_decode / attn_dsplit / attn_split / QSA's attn_decode
+  read it; `zero/engine_setup.h` kv_v4w, `Layer::vwin`):
+  - Before: with `ARC_KV_V4R=1` every key's V in 4 bits. After: also a ring of int8 16-key blocks a layer and kv head
+    (N keys rounded up to 64), each tagged with the cache block it holds; the generation's attention reads a block's
+    int8 copy where the tag matches, else its 4-bit block, which is always written. Prompt chunks read the 4-bit cache
+    as before. Not saved with a session (the tags cleared on load, so loaded positions read 4 bits). The 27B's
+    single-token form at 6 q heads a kv head takes 2 heads a sub-group with the window: at 3 the laptop's driver
+    spilled it 5,664 bytes a thread (0 at 2; each head's sums unchanged).
+  - KL on the laptop's 125H, `runz --kl-decode` (the 480 positions of USAGE.md fed token by token), the same f32
+    reference; int8 / V4R / V4R + `ARC_KV_V4R_WIN=256` (mean, same top token without near-ties): 4B 0.00104 100 % /
+    0.00519 98.3 % / **0.00100 99.6 %**; 27B 0.00065 99.6 % / 0.00314 98.7 % / **0.00085 100 %**; 35B-A3B 0.00477
+    98.7 % / 0.00923 97.6 % / **0.00446 98.9 %**; Qwen4 fast, full attention 0.0208 / 0.0272 / 0.0215; Qwen4 fast, QSA
+    64 keys 0.0521 / 0.0582 / 0.0515. The 35B by window size: 64 keys 0.00549, 128 0.00491, 256 0.00446, 512 and up
+    0.00467. A 2-GPU split (the 4B, `ARC_TP_SIM`): 0.00453 -> 0.00088.
+  - Speed, the 27B GSQ-RCO IQ3_S, V4R alone / with the window, A B B A: 8K tg64 4.51 / 4.53 / 4.53 / 4.54 tok/s, 32K
+    4.26 / 4.28 / 4.23 / 4.23; the prompts 137.3 / 139.6 / 138.5 / 136.4 and 123.3 / 123.8 / 123.6 / 120.4. Flat. MTP
+    with it: 63-69 % of drafts accepted either way (96 tokens of code).
+  - Without the switch: `--dump-logits` the same as 2026.12.10.05's bit for bit (27B and 35B-A3B, int8 and V4R).
+  - Memory: (128 + 4.25 bytes a dim) x 16 keys a block, ~66 KB a layer and kv head at 256 keys; the 27B's 16 attention
+    layers x 4 kv heads 4.2 MB. The memory plan counts it.
+- **2026-12-10, the server drafts only while drafting is faster (#127)** (`tools/server.cpp` DraftGuard, its hooks
+  in `tools/server_chat.h`; `ARC_MTP_AUTO=0`: off):
+  - The laptop (Core Ultra 5 125H), `serverz --mtp --ctx 8192`, two answers of up to 500 tokens per server start,
+    thinking off, A B B A (each a fresh server); tok/s of the first / second answer:
+
+    | | drafting at every step (before) | plain (no `--mtp`) | the guard (after) |
+    |---|---|---|---|
+    | Qwen3.6 35B-A3B UD-IQ4_XS, temperature 1.3, `--mtp-drafts 7` (most drafts refused) | 10.0-10.2 / 11.4-11.6 | 14.8-14.9 / 14.8-15.0 | **13.5-13.8 / 14.0-14.2** |
+    | Qwen3.6 35B-A3B, greedy | 25.8 / 32.9 | 21.1 / 21.2-21.4 | **25.3-25.7 / 33.0-33.1** |
+    | Qwen3.8 27B GSQ-RCO IQ3_S, greedy | 9.2-9.3 / 13.7-13.8 | 4.6-4.8 / 4.6-4.9 | **9.2-9.6 / 13.3-13.9** |
+
+  - Where drafting loses, the guard ends 5-6 % below plain: the drafted steps before each decision and the tries
+    after 256, 512 and 1,024 steps. Where it wins, the probes' cost is within the noise (±1 %).
+  - Answers the same: in every row the reasoning and answer text were equal across the three modes (the sampled ones
+    with a fixed seed).
+  - Tried first and dropped: the average of each step's ms per token (steps whose drafts were all refused weighed as
+    much as those that commit four; the greedy 35B-A3B went off, 18-20 tok/s), a decision after 12 drafted steps at
+    a 3 % margin (its first answer went off at 21.0-21.4), probes of 3 steps every 32 (the 27B 3-5 % slower).
+
+- **2026-12-10, the B-series' one-token experts on the HC models (#121)** (`zero/gemm/kind_defaults.h`
+  moe_hc_rl_dn / moe_hc_gr_gu_2p / moe_hc_rl_gu_1p, read in `zero/gemm/strategies/expert.h` plan_experts; Qwen4 and
+  Flash Next only, one token only):
+  - Before: gate / up 1 row a sub-group, row groups of 1; after: precise (two passes) gate / up 4 rows a sub-group,
+    down row groups of 4 (`ARC_MOE_GR_GU=4` + `ARC_MOE_RL_DN=4`); fast (one pass) gate / up and down row groups of 4
+    (`ARC_MOE_RL_GU=4` + `ARC_MOE_RL_DN=4`). The fast mode does not take 4 gate / up rows: its one-pass form spilled at
+    128 registers on the B60.
+  - Measured by the owners: three Pro B60s agree on the forms; metalchef1's A B B A of the combination, Qwen4
+    UD-IQ4_XS precise, generation +1.6 %.
+  - Answers the same: the laptop (Core Ultra 5 125H), `runz --tokens-file` (480 code tokens) `--n 16 --dump-logits`,
+    `ARC_XCPU=0`, SHA256 equal to the defaults' with each switch alone and both combinations: Qwen4 UD-IQ4_XS fast
+    `23CF312ACFC758F6` (6 of 6), precise `9E40D2857928E24F` (the combinations and RL_DN alone), Qwen3.6 35B-A3B
+    `51FC2C2A1565D0D9` (6 of 6).
+  - Spills: ocloc 26.40 bmg-g21, at 128 registers, moe_gateup_q / moe_down_q with these forms and today's, IQ4_XS /
+    Q4_K / Q5_K / Q6_K, with and without the expert cache: 0 scratch lines in all 96. (The laptop's mtl builds spill at
+    128 even with today's forms, and GR_GU=4 more: there the kernels run at 256 as before; this default is the
+    B-series' only.)
+
+- **2026-12-10, the server's warm-up builds the forms a long prompt and a batched step use (#151)** (`zero/engine.h`
+  warm_up_once: with `--slots` > 1 the batched step over 2 .. slots slots; on every start a 64-row chunk (the 9-319 row
+  forms of a long prompt's last chunk); after an update, on QSA models, a prompt past the trained 2,048 keys and 1-8
+  row steps there; the marker "w3" -> "w4"):
+  - The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, `serverz --slots 2 --ctx 16384 --fast`, `ARC_KLIST=1`:
+    kernel forms first used after the server was ready. Before: 11 in a first 4,300-token prompt, 3 in the first two
+    requests at once. After, first start after an update: 0 and 0 (the warm-up 10.1-10.6 s); later starts: the
+    prompt's 23 forms come from the kernel cache (about 0.1 s in all).
+  - Answers the same: a 4,300-token prompt and two requests at once, greedy, reasoning and answer text equal to
+    main's (the marker path and the full warm-up).
+
+- **2026-12-10, Alchemist (XeHPG): `ARC_HC_W8`, `ARC_MOE_Q2_GEMM` and `ARC_MOE_Q2F_GRF=fit` by default, owner-measured**
+  (`zero/gemm/kind_defaults.h` kind_entry's XeHPG row):
+  - Before: all three off on Alchemist (`ARC_MOE_RG_KQ` on there since 2026-12-07); on by default on Xe-LPG /
+    Xe-LPG+ / the 140T, Xe2-LPG (HC_W8 and fit), the B-series and Xe3-LPG.
+  - After: all three on for Alchemist. HC_W8 and Q2_GEMM move the logits the way they do on the other kinds
+    (KL-checked as theirs); Q2F at 128 is bit for bit, the register file only.
+  - Measured by an owner, an A770 16 GB (#125, Windows 11, driver 32.0.101.9175, PCI 0x56a0), Qwen4 35B-A3B
+    UD-IQ4_XS precise on dab6c2ea:
+    - HC_W8, pp4096 A B B A: 809.8 / 809.9 -> 846.9 / 848.4 tok/s (+4.7 %), the mixers 654 -> 432 ms; KL-checked as on
+      the other kinds.
+    - Q2_GEMM, pp4096 A B B A: 810.4 / 809.3 -> 912.7 / 911.8 tok/s (+12.6 %), `moe_gateup` 1,569 -> 733 ms plus
+      `decode_w8` 18.5 -> 317 ms; bit-identical SHA256 on a 1,998-token prompt. Both together: 809.8 / 808.5 ->
+      959.1 / 961.6 tok/s (+18.7 %). 0 spills everywhere.
+    - Q2F=fit, `--bench-pp 512 --n 128 --prof-gen` A B B A: tg128 34.64 / 35.44 -> 36.72 / 36.15 tok/s (+4.0 % mean,
+      +2.8 % against the warm A2), `moe_gateup` 251.5 -> 225.5 / 222.7 ms (-10.9 %); bit-identical SHA256, 0 spills.
+      `gpu_sweep -Grf`: `moe_gateup_q` -12.1 % at 128, 0 spills.
+  - `ARC_HC_W8=0`, `ARC_MOE_Q2_GEMM=0` and `ARC_MOE_Q2F_GRF=256` turn them back. The other kinds unchanged.
+
+- **2026-12-10, JSON output and tool calls with `top_k` 0: the drawn token checked first, and bounded strings' plain
+  tokens without a parse (#145)** (`tools/sampler.h` sample_first, `tools/json_constraint.h` free_room_after,
+  `tools/server_chat.h`; `ARC_JSON_FIRST=0` the old order, `ARC_JSON_FREE=0` every candidate parsed):
+  - The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, `serverz --ctx 8192`, thinking off, 160 tokens, a
+    `json_schema` shaped like the owner's (an anyOf of two objects with a free-text string, with and without
+    `minLength` / `maxLength`), min_p 0.05, repeat_penalty 1.05, temperature 0.8, seed 7. A = main before, B = this;
+    A B B A, tok/s (A1 overlapped a CPU-heavy job, so A2 is the before):
+
+    | Row | A1 | B1 | B2 | A2 |
+    |---|---|---|---|---|
+    | `top_k` 0, bounded string | 1.70 | 15.50 | 15.52 | 1.78 |
+    | `top_k` 0, free string | 8.12 | 15.50 | 15.48 | 8.60 |
+    | `top_k` 40, bounded string | 15.17 | 16.15 | 16.17 | 16.69 |
+    | `top_k` 40, free string | 15.20 | 16.17 | 16.20 | 16.73 |
+
+    `top_k` 0 is about 9x faster with bounds and 1.8x without; `top_k` 40 is within A's drift.
+  - Answers: greedy tokens unchanged. Sampled tokens differ from before (the draw comes first, as in llama.cpp). B's
+    four answers at 1,500 tokens all finished (460-475 tokens) and passed the schema: a valid kind, the content's
+    length within its bounds. A tool call with a required array parameter came out the same and valid with
+    `ARC_JSON_FIRST` 1 and 0 at `top_k` 0 and 40.
+  - Unit tests (`tests/test_json.cpp`, `tests/test_sampler.cpp`): 9,142 plain pieces within a string's remaining
+    length all accepted by the full check, 1,148 pieces one character too long all refused; a `pattern` string
+    gets no shortcut.
+
+- **2026-12-10, one token's MoE down kernel quantizes its own input: `moe_quant`'s launch gone, opt-in
+  (`ARC_MOE_DN_QIN=1`), bit for bit** (`zero/kernels/decode_moe.cl` moe_down_q -DDN_QIN dn_q32,
+  `zero/gemm/strategies/expert.h` plan_experts; plan-b60-generation step 2 (a)):
+  - With the switch, `moe_down_q` at one token reads the slot's f32 h from `moe_gateup_q`, and each lane quantizes
+    the 32-value block it multiplies in that step with `moe_quant`'s steps (the block's amax, the same products and
+    roundings). The `moe_quant` launch goes: one launch fewer a MoE layer.
+  - Where: the one-token vector path (down rows with a vector decoder: Q4_0, Q8_0, IQ4_NL, IQ4_XS, Q6_K, MXFP4, the
+    IQ1-IQ3 codebook types), not the down through decode + GEMM with mins (q2dn, which needs `moe_quant`'s sums).
+    Left out because no model on the laptop reaches them to check bit for bit: padded expert rows (Flash Next's 640
+    in 768, Inkling's padding: `-DFV`'s packed tail) and two passes (`-DQ2F`: Gemma 4, Flash Next precise). K-quant
+    down rows keep `moe_quant` (Qwen4's UD-IQ4_XS: every layer's down rows Q4_K, so the switch changes nothing there).
+  - Logits bit for bit, `runz --dump-logits`, 48 generated tokens, =0 against =1: Qwen3.6 35B-A3B UD-IQ4_XS (its
+    IQ4_XS and Q6_K down layers). Launches a token (`ARC_LAUNCH_STATS=1`): 632 -> 592.
+  - Registers: its Q6_K form spilled 64 bytes a thread at 128 on Meteor Lake (`--spill-scan`, 4 rows), so with the
+    switch that form is built at 256 (the scan then 0 of 83 forms; the logits the same). Other kinds unscanned.
+  - Speed on the laptop's 125H (the 35B, `--bench-pp 512 --n 128 --prof-gen`, =0 / =1 / =1 / =0 / =0 / =1, before
+    the Q6_K form's 256 registers: its 128-register build spilled there, so its time is the rebuild's at 256): tg128
+    20.45 / 21.69 / 20.96 / 20.68 / 19.84 / 20.44 tok/s, =1 +3.5 % on average but inside the laptop's drift. The
+    profile is the firmer number: `moe_down` 554 -> 596 ms over 128 tokens against `moe_quant`'s 29 ms gone, the
+    kernels +0.10 ms a token (+2 %), the launches 40 fewer. So opt-in: a discrete card, where a token's launches
+    weigh more against its kernels, to measure (the B60's `--prof-gen` A B B A).
+  - A first form, h quantized once per work-group into local memory behind a barrier, was bit for bit too but
+    slower (the 35B tg128 21.66 -> 21.43, `moe_down` +10 %): dropped.
+  - Defaults unchanged (the launch budget's 35B row equal). No extra memory.
+
+- **2026-12-10, `moe_rg`'s tile in two halves when the driver says the whole tile spills, bit for bit** (`zero/clrt.h`
+  the rebuild on spill's narrower forms; #125, #151):
+  - Before: zchef2k's A770 on Linux (compute runtime 26.05) built the 16-slot `moe_rg` at 256 registers with spills:
+    896 bytes a thread for Q4_K experts (QT 12), 288 for Q5_K (QT 13). The rebuild on spill had no narrower form of it.
+  - After: the rebuild's second step lists `-DRG_TH=8` (the tile in two halves, `ARC_MOE_RG_TH=8`'s form) for the
+    DP4a `moe_rg`, used when it spills less. Not for the XMX forms or a form with `RG_TH` already set. ocloc 26.40
+    (dg2-g10, QT 12 / 13 / 21 / 23, with and without XCACHE) spills in neither form, so the users' compiler and the
+    Windows driver keep the whole tile.
+  - Speed, the owner's A770 (#151, zchef2k, Qwen4 35B-A3B Q4_K_M, `--gpus 1`, pp4096, a6630b07, A B B A):
+    `ARC_SPILL_REBUILD=0` (the whole tile, spilling) 697.6 / 705.4 and 705.3 / 706.4, mean 703.7 tok/s; the default
+    (halves for QT 12 / 13, both logged) 721.8 / 721.6 and 721.1 / 722.3, mean 721.7: **+2.6 %**, runs within 1 tok/s
+    of each other on each side.
+  - Results: bit for bit by construction (the same sums in the same order per slot, as the opt-in switch's goldens
+    showed on 2026-12-08).
+  - Memory: none.
+
+- **2026-12-10, the B-series' verification GEMV `gemv_mt_v` at 256 registers from rows x tokens 20 on, bit for bit**
+  (`zero/gemm/kind_defaults.h` gemv_mt_v_grf256_from, `strategies/gemv.h` plan_gemv_mt; #121):
+  - manoreken2's Pro B60 (Windows, .10.01, the 27B GSQ IQ3_S `--mtp --spill-scan`) printed 22 `gemv_mt_v` forms
+    spilling at 128: `-DGROWS=5` at TB 4-8, QT 16-29, 128-1,920 bytes a thread. The 2026-12-09 rule (256 from rows x
+    tokens 15) took `gemv_mt` only, since ocloc 26.40 bmg-g21 gives `gemv_mt_v` 0 at 128; that card's driver
+    compiles it differently. catduckgnaf's B50 (#154) had shown the same forms (QT 16-22, TB 5-7).
+  - The B-series now builds one-pass `gemv_mt_v` at 256 from rows x tokens 20 (5 rows x 4 tokens, the smallest
+    form that spilled), at once instead of twice through the rebuild. The fused two-pass form (`-DQ2F`) keeps 128,
+    which a B60 measured faster for MTP. `ARC_GEMV_MT_GRF=128` keeps 128 for an A B.
+  - Outside `--spill-scan` the rebuild on spill (`ARC_SPILL_REBUILD`, `zero/clrt.h` spill_rebuild, checked at every
+    kernel's creation, cached builds included) already ran these forms at 256 on that card: the change saves the
+    second build of each form and makes the scan clean. No speed change expected.
+  - The register file changes no result. The other kinds unchanged (the rule reads 0 there). No extra memory.
+- **2026-12-10, the Arc 140T / 130T: Flash Next precise mode's PLE pair as the file's weights when BF16 does not hold
+  them (#127)** (`zero/engine_load.h` ple_exact_ok, `zero/engine.h` the load's line):
+  - Precise mode loads the PLE key and value as exact rows (`load_exact`): BF16 where the values are BF16, else f32.
+    The PLE block runs those in `hc_gemm_f32` from 9 rows, and f32 rows mean `-DHC_F32`, the form that lost the 140T's
+    GPU (the mixers' rows, the item below). A Flash Next file whose PLE matrices are quantized reaches it there in
+    every prompt.
+  - On the 140T / 130T such a pair now loads as the file's own weights, the fast mode's PLE path (the int8 GEMMs),
+    with a line in the load's log; a BF16-exact pair stays as it was. The pair goes together: `ple_block` picks its
+    path from the key's type.
+  - Cost there: the PLE block as in fast mode, 0.15 % (key) and 0.45 % (value) off the two-pass reference on 83
+    tokens (2026-11-22's measurement of Q8_0 rows); the rest of precise mode unchanged.
+  - Not run: no Flash Next file fits on the laptop's drive now. The other kinds unchanged (the rule reads false), so
+    their logits are the same by construction; runz and serverz build. No extra memory (less on the 140T).
+- **2026-12-10, the Arc 140T / 130T: HC mixer rows that no Q8 form holds exactly load as Q8_0, not f32 (#127)**
+  (`zero/engine_load.h` hc_f32_rows_refused / hc_mixer_weight, `zero/engine.h` the load's line):
+  - pengsolaris's 140T (Linux, Qwen4 UD-Q4_K_XL, fast mode, `--bench-pp 4096 --n 64 --mtp`, `ARC_ZE_SYNC_EACH=1
+    ARC_GPU_WAIT_S=10`): "kernel hc_gemm_f32 did not finish within 10 s". Without `--mtp` no hang, fast or precise.
+  - The cause: the UD files' MTP block has Q5_K mixers (blk.40.hc_attn / hc_ffn up and down_inject,
+    nextn.hc_head_down / up: 6 matrices). Neither exact Q8 form holds them, so they loaded as f32 rows even where
+    12-08's rule refuses ARC_HC_Q8EXACT=0's f32 rows. With `--mtp` the MTP block's mixers run over every prompt chunk
+    in `hc_gemm_f32 -DHC_F32`, the form that lost that card's GPU on 12-08. The laptop's load: "6 as f32".
+  - Now on the 140T / 130T such a matrix is requantized to Q8_0, with a line in the load's log. The main layers of
+    this file are Q8_0 / Q6_K and stay exact.
+  - Laptop, Qwen4 UD-IQ4_XS, the rule forced (a test hook, not committed), the golden prompt `--n 128 --mtp`: tokens
+    and `--dump-logits` the same bit for bit in both modes; MTP acceptance fast 50.0 -> 48.7 %, precise 56.2 -> 57.3 %;
+    the MTP block takes the int8 mixers, so no `hc_gemm_f32` runs; the owner's bench line runs clean.
+  - Which files the rule could reach beyond the MTP block: those whose main layers' mixers are neither Q8_0 nor Q6_K
+    nor BF16 (Q5_K, Q4_K or IQ mixers in a lower quant). Emulated on the laptop by passing Qwen4's mixers through
+    Q5_0 rounding, KL against the f32 reference (480 tokens): f32 rows 0.093 / 0.116 (precise / fast), requantized
+    0.107 / 0.097, the file as is 0.0056 / 0.029. Such a file loses far more to its own mixers' rounding than to the
+    requantization.
+  - The other GPU kinds unchanged (the rule reads false there). Memory: a requantized matrix takes a quarter of its
+    f32 bytes (the MTP block's 6, about 12.6 M values: ~50 MB as f32, ~13 MB as Q8_0, ~37 MB less on the 140T).
+- **2026-12-10, the B-series' Q8_0 expert tiles on XMX at 256 registers, bit for bit** (`zero/gemm/layer.h`
+  xmx_fits128; #121):
+  - manoreken2's Pro B60 (Windows, .10.01, `--spill-scan`) printed `gemm -DACT32 -DMOE_TILES -DQTYPE=8 -DXMX -DTP=8`
+    spilling 4,544 bytes a thread at 128. Ocloc 26.40 bmg-g21 gives it 0, so 12-09's table kept the tiles of 8 at 128.
+  - The B-series (Xe2-HPG) now builds them at 256. Lunar Lake, Panther Lake and the Max keep 128 (no spill reported).
+  - Outside `--spill-scan` the rebuild on spill (`ARC_SPILL_REBUILD`) already ran this form at 256 on that card: one
+    build instead of two and a clean scan, no speed change expected. `ARC_MOE_GRF=128` still decides by hand.
+  - The register file changes no result. Other kinds unchanged. No extra memory.
+
+- **2026-12-10, `ARC_TP_ATT_QSPLIT=1` over uneven GPU counts, and the attention plan per split GPU (opt-in)**
+  (`zero/mgpu/engine_tp_shard.h` qsplit_ok / tp_range, `zero/gemm/strategies/attn.h` attn_plan; #157 by catduckgnaf):
+  - Before: the q-head split needed the GPU count to be a multiple of the kv-heads, so Qwen4 over 3 kept its attention
+    whole on every GPU. The attention plan was built before the split divided the heads.
+  - After: q-heads 4 / 4 / 8 over 3; the plan rebuilt when a GPU's q-heads per kv-head change.
+  - Speed (3 x Pro B50, Linux, Qwen4 UD-IQ4_XS, A B B A, drift under 0.25 %): pp4096 1,043 -> 1,081 (+3.6 %), tg128
+    44.8 -> 46.6 (+4.1 %), pp16384 916 -> 1,020 (+11.3 %). Ornith 35B-A3B -2.6 % / -1.5 % (it keeps `ARC_TP_ATT_KVSPLIT`).
+  - Accuracy: KL against one GPU 0.00792 / 0.00419 (prompt / decode), default split 0.00735 / 0.00343; same top token
+    98.6 % decode, 97.9 % prompt: opt-in. Without the switch, logits byte-identical to main (their runs; here: see the
+    merge check). Server logprobs = `runz` logits within 1e-13.
+  - Memory: none added.
+
+- **2026-12-10, runz ends when a split model gives up on a GPU** (`zero/mgpu/engine_tp.h` tp_gave_up_exit,
+  `zero/runz.cpp` main; #131):
+  - Before: catduckgnaf's Pro B50 (Linux), `ARC_TP_OVERLAP=1 ARC_TP_SIM=1 --gpus 3`. "no sum completed for 120 s",
+    "GPU 0 does not answer: given up on", then no exit: 215 % CPU after 11 minutes, killed by hand, dmesg clean. On
+    the 3 real cards the same run is fine.
+  - After: when the split gives up on a GPU outside serverz, runz's main ends with `_Exit` and code 5 (gpufail's
+    Other) as soon as the error is printed: no destructors or exit handlers, which can wait on the threads given up on.
+    A 20 s backstop ends the process if anything still blocks before that. serverz is unchanged.
+  - Checked on the laptop (Windows), the 4B, `ARC_TP_SIM=1 --gpus 3 ARC_TP_TIMEOUT=10 ARC_TP_HANG=1:5`, with
+    `ARC_TP_OVERLAP` 0 and 1: the error, then exit code 5 after ~30 s. On main the same runs exit with code 1 after
+    ~30 s, so the Windows path did not spin. The spin is Linux's, not reproduced here.
+  - Not reproduced: the hang itself. SIM + OVERLAP over 3 and 2 runs clean here, even with every simulated shard
+    forced onto one compute queue (a temporary local build).
+  - Speed, accuracy and memory: unchanged (only the path after a give-up).
+
+- **2026-12-10, Qwen4's precise mode batches its slots** (`zero/engine_slots.h` batch_ok; #151):
+  - Before: `batch_ok` required int8 attention, and Qwen4's default precise mode turns it off (f32 scores), so its
+    slots ran one at a time, on one GPU and on every split. zchef2k's 2 x A770 (`serverz --split layer`, no `--mtp`):
+    precise 44.6 / 42.5 / 44.9 tok/s together at 1 / 2 / 4 slots, while the fast mode went 55.5 / 68.1 / 72.3.
+    The batched pass already ran precise mode's float attention per sequence (since the precise repair of
+    2026-11-13); only the gate was closed.
+  - After: `batch_ok` also passes for an HC model in precise mode. A model with an MTP head loaded still doesn't batch
+    (an HC model's batched verification: not done).
+  - Laptop (Core Ultra 5 125H), Qwen4-35B-A3B UD-IQ4_XS, `runz --bench-batch 4 --ctx 8192`, tok/s of all slots
+    together at 1 / 2 / 3 / 4 slots (before: each slot alone, 1.0x):
+
+    | Case | 1 | 2 | 3 | 4 | 4 slots |
+    |---|---|---|---|---|---|
+    | precise, ~400-token prompt | 17.4 | 21.3 | 27.7 | 31.1 | 1.78x |
+    | precise, `ARC_QSA_TOPK=64` (sparse rows) | 17.4 | 21.4 | 27.4 | 31.4 | 1.80x |
+    | precise, ~3K tokens a slot (past 2,048 keys) | 16.5 | 19.8 | 24.9 | 28.6 | 1.73x |
+    | fast (unchanged), ~400 tokens / ~3K | 19.0 / 18.6 | 28.2 / 26.9 | 36.7 / 35.0 | 41.2 / 39.4 | 2.15x / 2.11x |
+
+  - Accuracy: **bit for bit**. In all five cases the batched steps' logits (4 slots x 8 steps) equal each slot's
+    alone. One slot is unchanged (the gate only applies with 2 or more slots).
+  - Memory: none extra (the batch rows' buffers were already made for the slots).
+
+- **2026-12-10, the tensor split's per-GPU fit check** (`zero/mgpu/engine_tp.h` fit_warnings, `zero/runz.cpp` run_tp,
+  `tools/server_load.h`; #131):
+  - Before: manoreken2's 4 x B60 on a 1 TB Windows box. Every `--ctx` given on the tensor split was taken without a
+    word. The fit check (`fits_share`) ran on one GPU and per layer-split stage only, and the split's fall-back to one
+    GPU needs a failed allocation, which WDDM doesn't give (it pages to RAM). Their 262K runs did fit (16.66 GiB a
+    GPU); the "RAM the GPU maps" there was the expert RAM tier, and the 76 s first token is a first-step cost.
+  - After: each shard is checked on its own GPU as one GPU is: a line per GPU that doesn't fit, with the `--ctx` that
+    would. `runz --must-fit` exits with code 6; serverz warns when `--ctx` is given. Under `ARC_TP_SIM` a shard
+    counts 1 / N of the one GPU, as `--ctx auto` does there.
+  - Checked on the laptop, the 4B, `ARC_TP_SIM=1 --gpus 2 --ctx 4096`: no line. With `ARC_GPU_MEM_GB=3`, a line per GPU
+    ("2.06 GiB of its 1.50 GiB share less 0.2 for the driver"), and with `--must-fit` exit 6. The one-GPU line is unchanged.
+  - Speed, accuracy and memory: unchanged (a check at load).
+
+- **2026-12-10, a split model's direct GPU-to-GPU sums: opt-in on Alchemist, and only at least as fast as host memory
+  elsewhere** (`zero/mgpu/engine_tp.h` choose_sums, `zero/clrt.h` kind_for; #156):
+  - Before: zchef2k's 2 x A770 (Linux xe, compute runtime 26.05), `serverz --gpus 2 --split tensor`. The links timed
+    9.3 GB/s direct against 10.9 through host memory, and the 0.8x rule chose direct. The whole host reset in the
+    kernel warm-up, with no kernel log. With `ARC_TP_P2P=0` it was stable on 2026.12.05.05 and 2026.12.09.09.
+  - After:
+    - on Alchemist, host memory unless `ARC_TP_P2P=1` / `=prompt`, and no direct copy timed at start;
+    - elsewhere, direct only at >= 1.0x of host memory (B-series pairs 0.98x, for #17's two B60s at 14.1 against 14.2
+      GB/s, measured +13-17 % on the 4K prompt);
+    - the 0.5-0.8x prompt-only split only on Max stacks (#48).
+  - Speed: two A770s lose nothing measured (their direct path wasn't measured faster, and it reset the host).
+    MaineTim's chipset-x4 board (#19: 2.4 host, 2.4-2.7 direct) and #17's B60s choose as before.
+  - Accuracy: **bit for bit**. The path only moves the same parts, added in rank order. Hashes from earlier runs: host,
+    direct and `=prompt` equal under `ARC_TP_SIM` (11-19); #17's `cmp` of 16 tokens' logits on two B60s. Not run on two
+    GPUs here (no second GPU); built for Windows.
+
+- **2026-12-10, Alchemist's `attn_fa` one row at a time from 3 q heads a sub-group (`u1`), bit for bit**
+  (`zero/gemm/attn_plan.h` plan_attention; #125):
+  - Before: zchef2k's A770 (Linux, compute runtime 26.05) printed `attn_fa` at GQ 4 spilling 3,296 / 3,456 bytes a
+    thread with `FA_QSA` / `FA_QSA_SPLIT`. `u1` was on only above 6 q heads.
+  - Ocloc 26.40 dg2-g10 at 256 registers, scratch messages plain / split, without -> with `FA_U1`:
+
+    | GQ | `FA_QSA` | `FA_QSA_SPLIT` |
+    |---|---|---|
+    | 2 (the default) | 0 -> 0 | 0 -> 0 |
+    | 3 | 37 -> 0 | 40 -> 0 |
+    | 4 | 128 -> 0 | 161 -> 0 |
+    | 6 | 276 -> 91 | 361 -> 161 |
+    | 8 | 797 -> 386 | 870 -> 500 |
+
+    At 128 registers GQ 4 still spills with it (277 / 309). Above 4 q heads Alchemist spills either way.
+  - After:
+    - `u1` on Alchemist from 3 q heads;
+    - `gq` at most 4 there: a larger value, by hand or from the sweep, is lowered to 4 with a note.
+
+    The default (2) is unchanged, so this applies only to `gq` set by hand or by the sweep. Speed: not measured (no
+    Alchemist here); the spill-free forms are the ones to time.
+  - Accuracy: **bit for bit** (`FA_U1` only changes the loop's unrolling). `tests/test_attn_plan` covers the new rule.
+  - Also checked: `moe_rg` Q4_K / Q5_K (QT 12 / 13) with and without `XCACHE` and `RG_IMUL` has 0 scratch on dg2-g10
+    and bmg-g21 with 26.40. Nothing changed there.
+
+- **2026-12-10, QSA's decode attention, step 2: the dense rows split too, the precise combine once a split, a cheaper
+  list, and the shard target `qsh` (opt-in); KL-checked** (`zero/engine_qwen.h` qsa_float_attention / qsa_attention /
+  qsa_seq, `zero/kernels/ops_attn.cl` qsa_fa_combine -DFA_COMB_LDS, `ops_flashnext.cl` qsa_select -DQSA_LIST and
+  qsa_tq, `zero/gemm/attn_plan.h` qsh):
+  - What changed, under `qsl` 1 (the default; `qsl=0` the way back):
+    - rows up to 2,048 keys (dense: every key read) split over the tiles toward `dsg` sub-groups too;
+    - the split count capped at half the seen tiles (2 tiles a split at least), the seen tiles counted as top-k / QR + 2;
+    - precise mode's combine: each split's max, sum and scale read and computed once, into local memory, not by each
+      of the 256 work-items. Same sums in the same order;
+    - `qsa_select`'s list built from each word's tile mask (1,944 instructions on mtl-h against step 1's 2,009);
+    - the tail's copy and the indexer's queries in one kernel, `qsa_tq`;
+    - `qsh=N` (opt-in, 0 the default): a tensor shard's own target in place of `dsg`. One GPU never reads it.
+  - Laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, A B B A of `qsl` 0 / 1 / 1 / 0, the kernels' ms over the run:
+
+    | | tok/s | attention | combine | select |
+    |---|---|---|---|---|
+    | precise 512 keys, tg128 | 17.29 / 17.68 / 17.66 / 17.65 | 169 -> 110 | – | – |
+    | precise 4K, tg64 | 16.39 / 16.62 / 16.63 / 16.55 | 251 -> 217 | 36 / 36 | 50 / 50 |
+    | precise 32K, tg64 | 14.78 / 15.35 / 15.38 / 14.88 | 536 -> 397 | 37 / 37 | 71 -> 72 |
+    | fast 512 keys, tg128 | 18.59 / 19.34 / 19.39 / 19.42 | 66 / 66 | 9 / 9 | – |
+    | fast 4K, tg64 | 18.42 / 17.20 / 18.53 / 18.47 | 73 -> 58 | 28 -> 18 | 49 -> 54 |
+    | fast 32K, tg64 | 17.43 / 17.70 / 17.88 / 17.55 | 152 -> 105 | 34 -> 18 | 70 -> 75 |
+
+    (fast 4K's 17.20: one slow run, its kernels the same as the next run's; fast 512 has no dense split, the first
+    run cold.) The precise combine, a build without `FA_COMB_LDS` against one with it, 32K tg64, A B B A: 14.79 /
+    15.30 / 14.99 / 15.25 tok/s, combine 81.0 (cold) / 25.8 / 25.8 / 39.1 ms: -34 % against the warm run.
+  - The B60 (Andr010, step 1 at 32K precise: select 74, combine 62, attention 48 ms) is the card this was for: its
+    numbers to come from a run of this build.
+  - Accuracy:
+    - bit for bit with `qsl=0` in both modes (topk 64 hashes = main), the 4B and 27B = main, `FA_COMB_LDS` = the
+      combine before it (c1fca41406a576b7);
+    - against f32, 480 positions, `qsl=2` (the list checked every step, 0 rows differ): precise KL 0.01057, max 0.747
+      (pos 327, margin 0.71), 99.1 % the same top token without near-ties; fast 0.0343, max 0.991 (pos 229), 94.6 %;
+    - against `qsl=0`, 128 decoded: precise 512 0.00007 / max 0.0089, 4K 0.00007 / 0.0054, 32K 0.00088 / 0.0193,
+      100 % without near-ties; fast 4K 0.0064 / 0.073, 32K 0.0050 / 0.087. The 32K max comes from the text: step 1's
+      build (main) on the same text gives the same numbers (0.00088 / 0.01931, 121 / 121).
+    - `qsh`: on one GPU not read (precise topk 64, `qsh=128` = c1fca41406a576b7). On a 2-GPU tensor split
+      (`ARC_TP_SIM=1`, precise, a 4,096-token prompt, 64 tokens generated, logit dumps compared row by row up to the
+      first different top token), against `qsl=0`: `qsl=1` KL mean 0.00023 / max 0.0072, the top tokens first apart at
+      row 55 of 65; `qsh=128` 0.00000 / 0.00018, the same top token at all 65 rows (by the formula, the earlier split's
+      32 splits of 8 tiles); `qsh=256` as `qsl=1` to 5 decimals. Four different hashes. Speed under `ARC_TP_SIM` says
+      nothing (one GPU runs both shards).
+    - Launch budget: 6 models, 0 over.
+  - Spills (ocloc 26.40), 0 scratch messages: `qsa_select`'s list and `qsa_tq` on mtl-h / arl-h / dg2-g10 / bmg-g21;
+    both combines on mtl-h / dg2-g10 / bmg-g21 / ptl-h.
+  - Memory: none added (the combine's 4 KB of local memory a work-group).
+
+- **2026-12-09, the B-series' verification GEMV `gemv_mt` at 256 registers from rows x tokens 15 on, bit for bit**
+  (`zero/gemm/kind_defaults.h` gemv_mt_grf256_from, `strategies/gemv.h` plan_gemv_mt):
+  - catduckgnaf's Pro B50 (#154, the kit's MTP set, the 27B IQ3_S, .09) printed `gemv_mt -DQT=10 -DGROWS=5` at TB
+    7 / 6 / 5 / 3 spilling 2,304 / 1,984 / 1,664 / 960 bytes a thread at 128, QT=12 at TB 7 / 6 / 5 1,600 / 1,280 / 960.
+    .09's rebuild on spill then built each of them twice.
+  - Ocloc 26.40 bmg-g21, scratch messages at 128 / 256: QT=10 5 rows TB 3 / 5 / 6 / 7 25 / 95 / 116 / 141 -> 0, QT=12
+    TB 5 / 6 / 7 53 / 76 / 95 -> 0. Over QT 10 / 12 / 13 / 14 / 20, rows 1-5 and 2-8 tokens at 128: none below rows x
+    tokens 15; from 15 on all but four forms spill (QT=10 4 x 6 13, 5 x 3 25; QT=13 5 x 3 5; QT=12 4 x 8 12). So the
+    B-series builds gemv_mt at 256 from 15 on; `ARC_GEMV_MT_GRF=128` keeps 128 for an A B.
+  - `gemv_mt_v` (QT 16-22, TB 5-7: 128-896 bytes on that B50) gives 0 at 128 with ocloc 26.40: left to the rebuild
+    where a driver spills.
+  - The register file changes no result. Speed: the B-series owners to measure (MTP tg, A B B A with
+    `ARC_GEMV_MT_GRF=128`). The other kinds unchanged. No extra memory.
+- **2026-12-09, QSA's decode attention split over the tiles each row sees (the attention plan's `qsl`, default 1;
+  KL-checked)** (`zero/kernels/ops_flashnext.cl` qsa_select -DQSA_LIST, `ops_attn.cl` attn_fa -DFA_QLIST and
+  attn_decode -DQLIST, `engine_qwen.h` qsa_seq / qsa_float_attention / qsa_attention, `zero/gemm/attn_plan.h`):
+  - Qwen4 / Flash Next with QSA sparse (past 2,048 keys at the trained top-k), up to 8 rows: qsa_select writes each
+    row's seen 16-key tiles (its selected blocks and the incomplete tail block). The decode attention splits that list
+    toward the plan's dec_sg sub-groups (at most 512 splits a row, so fa_part_ / apart_ don't grow), instead of equal
+    shares of every key, of which QSA leaves ~94 % unseen at 32K. `ARC_ATTN_PLAN=qsl=0` is the earlier split;
+    `qsl=2` checks each decode step's list against the mask on the host (a test; it found the last tile of rows ending
+    on a block boundary listed when none of its blocks was selected, harmless, fixed).
+  - The plan's expected: ~1 ms a token of attention on a B60 at 4K instead of 3.6 (docs/plan-b60-generation.md).
+    Measured on the laptop's 125H (tg64, A B B A qsl 0 / 1 / 1 / 0, Qwen4-35B-A3B UD-IQ4_XS):
+    | mode | depth | tok/s | attention ms / 64 tokens | qsa_select | combine |
+    |---|---|---|---|---|---|
+    | precise | 4K | 16.21 / 16.43 / 16.50 / 16.46 | 252 -> 217 | 46 -> 59 | 22 -> 37 |
+    | precise | 32K | 14.61 / 15.14 / 15.10 / 14.66 | 535 -> 397 | 68 -> 88 | 38 -> 38 |
+    | fast | 4K | 17.61 / 16.70 / 18.62 / 18.64 | 67 -> 58 | 45 -> 59 | 19.5 -> 18.5 |
+    | fast | 32K | 17.18 / 17.37 / 17.51 / 17.31 | 153 -> 105 | 67 -> 88 | 34 -> 18.6 |
+    At 512 keys (tg128) the same within noise (precise 17.10 / 17.40 / 17.44 / 17.61, fast 18.77 / 19.04 / 19.14 /
+    19.17): below 2,048 keys QSA is dense and the list unused. The list's ~0.2-0.3 ms a token in qsa_select is step 2's
+    (score and select in one launch). The B60 to measure.
+  - KL against f32 (480 positions of USAGE.md, decode path, ARC_QSA_TOPK=64, ref_sparse64), qsl=0 -> 2: precise mean
+    0.01051 -> 0.01059, max 0.742 -> 0.734, the same top token without near-ties 98.9 -> 99.1 %; fast 0.0293 -> 0.0309,
+    max 0.520 -> 1.103, 94.6 -> 95.7 %. Against the old split on the GPU (128 tokens decoded after 4K / 32K, the
+    trained 2,048 keys): precise mean 0.00007 / 0.00002, max 0.0054 / 0.00055, 100 %; fast 0.0064 / 0.0079, max
+    0.073 / 0.097, 97.5 / 96.9 %. Fast mode moves as much under any change of the sums' order: the list against itself
+    with only the split count changed (dsg=256) gives 0.0077, max 0.167, 96.7 %. The check mode: 0 rows differ in every
+    run.
+  - Logits (the printing-press text, --n 120 --chunk 16, ARC_QSA_TOPK=64): qsl=0 = main in both modes (precise
+    01ab463e39a704dc, fast ca56b87f4e570ae1); qsl=1 precise 5b934fc788acd183, fast 65044e816e5c746e. The 4B and the 27B
+    (no QSA) bit for bit against main (6d74c67e01c76e20, 786d217ed37d83f9). Launch budget: 0 over.
+  - Ocloc 26.40: no new spill on bmg-g21, arl-h, mtl-h and dg2-g10 (attn_fa's list form the same or fewer scratch
+    messages than without; attn_decode and qsa_select 0).
+  - Memory: the tile lists, 8 x (ctx / 16 + 2) ints on QSA models (0.5 MB at 256K), counted in the slot plan.
+- **2026-12-09, the XMX start-up check without its MoE tile cases on dense models (start-up only; the logits bit for
+  bit)** (`zero/engine_setup.h` xmx_check_moe, `zero/engine.h` the cached result's key): the 100 / 101 / 8 "moe" cases
+  only where the model has experts. Before: a dense model built and ran them, QTYPE 8's tile spilling on cbetti's
+  B580 at every start. After: not built; the dense GEMMs' cases as before, so XMX on or off the same as before unless
+  only a MoE tile differed. The per-device cache keyed by whether they ran: a MoE model after a dense one in a server
+  checks its tiles (before, any second model took the first one's result). Not measured: the laptop has no XMX, the
+  check never runs there; the start-up times and the "XMX on" line to come from a B580 / B60 log.
+- **2026-12-09, the 140T preset's `gemm_x8` at 256 registers but for H8R: its spills removed, bit for
+  bit** (`zero/engine_setup.h` p140_g128):
+  - The 140T preset's XMX form (`gemm_x8.cl`, 32 tokens, 2 column groups) was built at 128 registers for every layout;
+    now 128 only for H8R (111), 256 for the others. ocloc 26.40 arl-h / dg2-g10, scratch messages at 128 / 256: 111
+    0 / 0; 110 297 / 0; 100-103 133-677 / 0 with and without `-DACT32`, the same or fewer instructions at 256. tof06's
+    140T (#127, driver 26.44, gpu_sweep --grf) printed those forms spilling 1,568-9,984 bytes a thread. They run where
+    `gemm_xw8` does not take a chunk's shape, and in the start-up check; the 140T to measure.
+  - And `gemm` QTYPE 101 (IQ3-class W8) without `-DACT32`, on DP4a at 16 tokens, on the 8-lane kinds: `-DTP=8` (8
+    tokens a step instead of 16). ocloc 26.40 mtl-h / arl-h / dg2-g10 at 256: 15 scratch messages -> 0, 1,793 / 1,792
+    instructions (tof06's 140T, driver 26.44: 288 bytes a thread). Bit for bit: each token's sums keep their order.
+    The laptop's 125H (its driver spills neither), the 27B GSQ-RCO IQ3_S `--act256` pp4096, A B B A (TP 16 / 8 / 8 / 16):
+    111.5 / 137.6 / 127.0 / 109.4 tok/s, gate + up + down 23.7 / 17.8 / 19.8 / 23.9 s.
+  - No extra memory.
+- **2026-12-09, the rebuild on spill (`ARC_SPILL_REBUILD`, on by default), bit for bit** (`zero/clrt.h` spill_rebuild,
+  narrow_form):
+  - Before: a kernel the driver spilled was said in the log and run as it was. After: one built at 128 registers that
+    the driver says spills is built again at 256 and used if it spills less; one that still spills, or was built at
+    256, takes its narrower form where `zrt::narrow_form` lists one (`gemm` QTYPE 101 without `-DACT32`: `-DTP=8`).
+    One log line each.
+  - Bit for bit: `ARC_SPILL_REBUILD=2` (a test: every kernel taken as spilling, both steps used where they build) on
+    the laptop's 125H, the 27B GSQ-RCO IQ3_S: 42 kernels rebuilt at 256, logits 786d217ed37d83f9 as `=0` and the
+    default; with `--act256` (QTYPE 101 without `-DACT32`) the narrower form used, logits 9eeab57d8634a984 as `=0`.
+  - TP 8 against TP 16 on QTYPE 101 without `-DACT32`, the laptop (whose driver spills neither): the 27B `--act256`
+    pp4096, A B B A (`ARC_GEMM_DEFS` unset / `-DTP=8` / `-DTP=8` / unset) 111.5 / 137.6 / 127.0 / 109.4 tok/s, gate +
+    up + down 23.7 / 17.8 / 19.8 / 23.9 s. (An earlier "-3.1 %" without `--act256` compared two identical kernels:
+    the 27B builds 101 with `-DACT32` there.)
+  - No extra memory beyond the sources kept for the programs that may need a rebuild (one copy per distinct source).
+- **2026-12-09, `ARC_KV_V4R=1` (opt-in, KL-checked): the int8 KV cache's V rotated per head and stored in 4 bits**
+  (`zero/kernels/ops_attn.cl` attn_prep / the V readers / attn_gate_quant -DV4R, `zero/engine_setup.h` kv_v4r):
+  - Before: V as int8, 16-key blocks, 520 bytes a position and kv head with K. After: V rotated (a fixed sign per dim,
+    then Walsh-Hadamard, / 16) and stored as 4-bit codes (scale amax / 7 per key, 15 levels), unpacked to int8 where
+    each reader loads it, so the DP4a / DPAS products are unchanged; rotated back once a head before the gate. 392
+    bytes a position and kv head (-25 %). The 27B, the 4B, the 35B-A3B and Qwen4's fast mode; not Qwen4's precise mode
+    (f16 rows) or Gemma. Off by default.
+  - KL on the laptop's 125H, 480 positions of USAGE.md, the same f32 reference and positions with and without
+    (mean / max / same top token without near-ties): 4B 0.00166 / 0.0226 / 99.8 % -> 0.00510 / 0.0917 / 98.7 %;
+    35B-A3B 0.00423 / 0.0708 / 98.3 % -> 0.00880 / 0.1598 / 97.6 %; 27B 0.00065 / 0.0219 / 99.6 % -> 0.00284 / 0.0369
+    / 98.9 %; Qwen4 fast, full attention 0.0289 / 2.24 / 94.4 % -> 0.0302 / 0.587 / 94.0 %, QSA 64 keys 0.0341 / 1.23
+    / 95.2 % -> 0.0341 / 0.524 / 93.7 %. The 35B's 97.6 % (under the 98 % rule) keeps it opt-in.
+  - Speed, the 27B GSQ-RCO IQ3_S at 8K, A B B A (V4R 0 / 1 / 1 / 0): pp8192 126.2 / 129.3 / 131.9 / 128.4 tok/s, tg64
+    after it 4.42 / 4.62 / 4.52 / 4.57 tok/s, the attention's GPU time 398 / 346 / 359 / 395 ms (-11 %).
+  - Memory: the KV cache 25 % smaller with it (the memory plan counts it); none extra.
+- **2026-12-09, `ARC_BATCH=64` by default on the Arc 140T / 130T, bit for bit** (`zero/clrt.h` batch_default_kind):
+  - Before: kernels appended to the immediate list one by one on every iGPU (the default 64 only on Alchemist).
+  - After: lists of up to 64 kernels on the 140T / 130T (Xe-LPG+ by device ID), Windows and Linux; `ARC_BATCH=0`
+    the way back. The same commands in the same order: the same results.
+  - Measured by an owner, a 140T on Linux (xe driver, 26.05; #127), Qwen4 35B-A3B UD-Q4_K_XL, `--bench-pp 512 --n 64
+    --prof-gen` on 2026.12.09.02, A B B A (0 / 64 / 64 / 0): tg64 14.13 / 21.17 / 21.18 / 14.67 tok/s (+48 %), the GPU
+    idle 14.5 of 70.8 and 12.7 of 68.2 ms a token at 0, none at 64; pp512 409.0 / 438.8 / 437.7 / 410.3 (+7 %). 16:
+    20.24, 128: 21.46 tok/s. Windows not measured.
+  - Not taken for Xe-LPG: the laptop's 125H (Windows), Qwen4 35B-A3B UD-IQ4_XS, the same command, A B B A (0 / 64 /
+    64 / 0): tg64 16.99 / 16.15 / 16.30 / 17.37 tok/s (-5.5 %), pp512 208.3 / 197.2 / 205.4 / 207.3; its GPU idles
+    under 0.1 ms a token unbatched, 2.4-2.8 ms batched. Logits of the golden prompt + 64 tokens the same at 0 and 64
+    (38C37B74F1D5CB37).
+- **2026-12-09, three owner-measured defaults missed before: the 140T's `ARC_MOE_RG_KQ` and small expert forms at 128,
+  the B-series' attention `vb`** (`zero/gemm/kind_defaults.h`, `zero/gemm/strategies/expert.h` s256):
+  - The 140T, `ARC_MOE_RG_KQ` on (KL-checked, as on Xe-LPG / Alchemist / the B-series / Xe3-LPG): tof06 (#127, comment
+    7523858697, .08.14, Linux), Qwen4 UD-IQ4_XS precise pp4096 A B B A 203.4 / 202.8 -> 320.9 / 317.1, 320.8 / 316.4
+    -> 204.3 / 204.4 tok/s (+57 %); moe_gateup 7,002 -> 1,729 ms, moe_down 4,542 -> 2,050 ms. The owner's driver
+    (26.05) printed a 224-byte spill in `moe_rg -DQT=23`; ocloc 26.40 arl-h builds it clean at 256 with `-DXCACHE`:
+    the 26.05 compiler, which the rebuild on spill covers.
+  - The 140T, the per-tile expert kernels' 1-8 token forms at 128 (bit for bit): tof06 (#127, comments 7512632045 /
+    7513720836, .05, Qwen4 fast, `--chunk 128`, default / 128 / 128 / default) tg16 13.24 / 17.26 / 16.61 / 14.76
+    tok/s, `--mtp --n 256` 16.12 / 17.98 / 17.55 / 16.50; pp within noise. ocloc 26.40 arl-h, 420 forms: the 1-8
+    token forms (`-DGU_TWO`) 0 scratch messages at 128 for every type, TM and flag; without `-DGU_TWO` (a prompt
+    chunk's tiles) the K-quants' TM 4 / 8 and every TM 8 down tile spill 5-174, so those stay at 256
+    (`moe_small256_chunks`). Alchemist keeps 256 for all.
+  - The B-series, the attention plan's `vb` on (bit for bit; already on Xe-LPG, the 140T, Xe3-LPG): cbetti's B580
+    (#123, comment 7522452694, .08.05, Linux), Qwen4 precise pp16384, vb 0 / 1 / 1 / 0: attention 4,859.86 /
+    3,555.52 / 3,550.08 / 4,856.00 ms (-27 %, drift 0.1 %); the pp itself storage-bound. The B60 / B70 to confirm.
+
+- **2026-12-09, Lunar Lake (Xe2-LPG): `ARC_MOE_RG_KQ` and `ARC_HC_W8` by default, KL-checked**
+  (`zero/gemm/kind_defaults.h` kind_entry's Xe2LPG row):
+  - Before: both off on Lunar Lake; on by default on Xe-LPG, Xe3-LPG and the B-series (and RG_KQ on Alchemist, HC_W8
+    on the 140T) since 2026-12-08.
+  - After: both on for Lunar Lake. The same kernels and arithmetic as on those kinds: their KL against f32 (Qwen4
+    precise, docs/before-after.md 2026-12-08) applies here.
+  - Measured by an owner, a1ex4's 140V (#128, Windows, driver 32.0.101.9175, 2026.12.07.22), Qwen4 35B-A3B
+    UD-IQ4_XS precise, `--bench-pp 4096 --prof`, runs 0 / 1 / 2: defaults 146.5 / 147.3 / 147.0 tok/s; HC_W8 156.4 /
+    155.3 / 154.9 (+5.6 %, `hc_gemm_f32` 2,336 -> 125 ms); RG_KQ 290.0 / 278.1 / 279.0 (+90 %, `moe_gateup` + `moe_down`
+    19,414 -> 5,792 ms); both 336.1 / 309.8 / 304.2 (2.1x). One order, not A B B A. Measured 2026-12-08 and missed
+    then.
+  - `ARC_HC_Q8EXACT` (the same run, tg128 off / on / on / off 17.37 / 22.91 / 22.61 / 18.18, +27 %): already on by
+    default on every kind (since before 2026.12.07.22); the owner's "on" runs were the default. The load line, which
+    said "(ARC_HC_Q8EXACT=0: neither Q8 form)", now says the Q8 forms are the default.
+
+- **2026-12-09, Lunar Lake (Xe2-LPG): the experts' kernels at 128 registers, bit for bit** (`zero/gemm/kind_defaults.h`
+  moe_rg_grf128 and q2f_fit, `zero/gemm/strategies/expert.h` moe_rg):
+  - Before: `moe_rg` (a prompt chunk's experts) always at 256 registers; precise mode's one-token expert tile at 256
+    on Lunar Lake.
+  - After: `moe_rg`'s DP4a form at 128 on Lunar Lake (`ARC_MOE_RG_GRF`); the one-token tile at 128 for the types
+    that fit (`ARC_MOE_Q2F_GRF=fit`, as on Xe-LPG and the 140T). ocloc 26.40 lnl-m: every `moe_rg` form (8 types,
+    with and without `-DRG_IMUL` and `-DXCACHE`) 0 scratch messages at 128, the same instructions as at 256.
+  - Measured by an owner, a 140V (#128, driver 26.40, Qwen4 35B-A3B UD-IQ3_S precise), the `-Grf` sweep's per-kernel
+    list against the defaults, A B B A: pp4096 195.5 -> 221.6 tok/s (+13 %), pp512 193.5 -> 222.3 (+15 %), tg64 27.33
+    -> 28.13 (+2.9 %). Of the list's 31 entries these two carry the gain: prompt `moe_gateup` 6,657 -> 5,110 ms and
+    `moe_down` 4,106 -> 3,036 ms (`moe_rg`); generation's `moe_down` 221.5 -> 181.9 ms and `moe_gateup` 298.2 ->
+    277.3 ms over 64 tokens (the one-token tile). No other kernel moved by more than 3 ms. Not taken: `gemm=128`
+    (the fits-128 table decides it), the forms that spill at 128. The exact build waits for the owner's A B B A.
+  - The laptop (Xe-LPG, unchanged by default): `ARC_MOE_RG_GRF=128` forced gives the same logits as 256 and the
+    default (golden prompt + 16 tokens, 50C7814142361C7A), but its driver spills `moe_rg` there (IQ4_XS 1,760 bytes a
+    thread, Q4_K 15,552). The same 64 forms with ocloc 26.40 on the other kinds: bmg-g21 / bmg-g31 all fit 128 (the
+    same instructions, IQ4_XS slightly fewer); ptl-h Q4_K / Q5_K spill at 128 (96-165 scratch messages), the rest fit;
+    mtl-h all spill, arl-h / dg2-g10 24 of 32. Those kinds keep 256 until measured.
+  - Also the per-tile expert kernels' prompt tiles (`moe_gateup_q` / `moe_down_q`: precise TM 4 / 8 with `-DQ2F`,
+    fast TM 8 / 16) at 128 on Lunar Lake (gemm::GpuDefaults::moe_tiles128), where the other types and fast mode
+    still run them. ocloc 26.40 lnl-m, the 8 types, with and without `-DXCACHE` / `-DASCT` / `-DGU_TWO`, 1 and 4
+    down rows: 352 forms, 0 scratch messages at 128, the same instructions as at 256 within 6; IQ4_NL's down at TM 4
+    and 4 rows has the compiler's own spill note at 128 and stays at 256. a1ex4's 140V (#128, before RG_KQ) had
+    measured these at 128: `moe_gateup` 11,959 -> 9,035 ms, `moe_down` 7,711 -> 5,848 ms (precise pp4096); with
+    `ARC_GRF=all=256` gate / up 20.5 s. `ARC_MOE_GRF=256` / `ARC_MOE_Q2F_GRF=256` give 256 back.
+  - Golden (the laptop, Xe-LPG, where none of this applies): Qwen4 base / short / mtp / fusion equal to main
+    fdf578bf.
+
+- **2026-12-09, the register file of the forms that spill at 128: the XMX prompt GEMM's fits-128 table and the
+  8-lane two-row GEMVs, bit for bit** (`zero/gemm/layer.h` xmx_fits128, `zero/engine_setup.h` gemm_kernel,
+  `zero/gemm/strategies/expert.h` moe_gemm_grf and plan_experts, `zero/gemm/strategies/gemv.h`):
+  - Before: on the 64-byte-register kinds every 16-lane XMX GEMM form built at 128. QTYPE 102 (with and without
+    `-DACT32`), 14, 100 and the expert tiles 14 / 100 spilled: ocloc 26.40 17-201 scratch messages; the B60's and the
+    B580's drivers 768-4,288 bytes a thread (#121, #123), the B50's 4,160 (#124). On the 8-lane kinds, the fused
+    two-pass GEMV at 2 rows (Q5_K, Q4_K, gemv_v Q6_K) and Xe-LPG's Q3_K / Q5_K one-token down tile without
+    `-DXCACHE` built at 128 and spilled (mtl-h 2-32, arl-h / dg2-g10 3; the 140T's driver: 64 bytes, #127).
+  - After: those forms at 256, 0 scratch messages on every kind checked (bmg-g21, bmg-g31, lnl-m, ptl-h, pvc; mtl-h,
+    arl-h, dg2-g10); the rest unchanged. Table: [kernel-limits.md](kernel-limits.md).
+  - Measured by owners, the 27B pp4096 with the GEMMs at 256 (`-Grf` sweep, A B B A): B60 2,015 -> 2,064 (+2.4 %),
+    B580 1,995 -> 2,032 (+1.9 %), generation unchanged. The exact build of this branch waits for the B-series owners.
+  - The laptop (Xe-LPG: no XMX, so only the GEMV rule applies; one form changes, `-DQT=14 -DGROWS=2 -DQ2F` at 256),
+    Qwen4 35B-A3B UD-IQ4_XS precise, against main 5843bc9c: logits of the golden prompt + 64 tokens the same in
+    precise and fast mode (38C37B74F1D5CB37 / 4F10634FFDFD1BA5); `gemm_golden.ps1` base 50C7814142361C7A, mtp
+    CA02665EBB044BBF; launch budget 0 over. `--n 128 --prof-gen`, main / branch / branch / main: 15.22 / 15.71 / 15.70
+    / 16.06 tok/s, the GEMV rows within 1 %. This model has no 2-row Q5_K GEMV and keeps its experts behind the
+    cache, so the other two rules don't run here.
+
+- **2026-12-09, `ARC_HC_LFUSE`: the FFN combine inside the next layer's mixer (Qwen4 / Flash Next, one token), bit
+  for bit** (`zero/engine.h` run_layer, `zero/engine_flashnext.h` hc_lfuse_ok):
+  - Before: a layer ended with `hc_combine_rms`, the FFN block's output added to the streams, a launch of its own
+    (40 a token).
+  - After: the next layer's attention mixer does it (`hc_down1` / `hc_up1 -DHC_CMB`, the forms `ARC_HC_CFUSE` uses
+    for the attention combine), except after the last layer and before the PLE layer. Also not in the chunked prompt
+    loop or with DFlash2's capture. Launches a token 852 -> 814 (`test_launch_budget`, row lowered).
+  - Bit for bit: `--dump-logits` of the golden prompt + 64 tokens, `ARC_HC_LFUSE=0` vs 1, the same hash in precise
+    and fast mode. `gemm_golden.ps1`: base 50C7814142361C7A and mtp CA02665EBB044BBF unchanged. Kernel forms with it
+    on: 44 against 45 (no new form; `hc_down1 -DHC_RINV` no longer used). The `-DHC_CMB` forms for every mixer weight
+    type (Q8_0, Q8S, BF16, f32) on mtl-h, arl-h, dg2-g10, bmg-g21 and ptl-h, ocloc 26.40: 0 scratch messages.
+  - The laptop (Xe-LPG), Qwen4 35B-A3B UD-IQ4_XS precise, the golden prompt, `--n 128 --prof-gen`, off / on / on / off:
+
+    | | off | on | on | off |
+    |---|---|---|---|---|
+    | tok/s | 14.82 | 16.07 | 16.24 | 15.87 |
+    | `hc_combine_rms` ms (launches) | 44.3 (5,120) | 2.4 (256) | 2.4 (256) | 44.8 (5,120) |
+    | `hc_down1` ms | 481.5 | 493.6 | 492.9 | 481.1 |
+    | `hc_up1` ms | 712.3 | 704.0 | 702.0 | 717.5 |
+
+    Without the profiler, 64 tokens: precise 15.83 -> 16.79, fast 17.54 -> 18.63 tok/s.
+
+- **2026-12-09, prompt checkpoints for DeltaNet models** (#147; `tools/server_chat.h`, `prepare_prefix`,
+  `zero/engine_slots.h` `ckpt_*`, `ARC_PROMPT_CKPT_GB`):
+  - Before: a DeltaNet hybrid resumed a cached prompt at the system prompt's end or a turn start only. A request
+    that changed past the system prompt processed everything after it again.
+  - After: host snapshots at the chunk boundaries after the system prompt (every `max(--chunk, 2048)` tokens, at the
+    chunks' own splits), up to the next turn's cut, under 1 GiB of host RAM by default (all slots together; thinned
+    evenly past it). `prepare_prefix` resumes at the last one before the request diverges.
+  - The laptop, serverz, Qwen4 35B-A3B UD-IQ4_XS (precise mode), `--chunk 2048 --ctx 32768 --no-prefix-cache`. A 10K-token system
+    prompt (330 rules), then a user message growing by ~900 tokens a request (a coding agent's steps to classify), 8
+    tokens at temperature 0. The first answer's time in seconds, and the cached tokens:
+
+    | request | 1 | 2 | 3 | 4 | 5 | 6 |
+    |---|---|---|---|---|---|---|
+    | prompt tokens | 11,388 | 12,271 | 13,176 | 14,086 | 14,996 | 15,906 |
+    | before (`ARC_PROMPT_CKPT_GB=0`) | 61.3 | 10.8 (10,480) | 16.2 (10,480) | 20.6 (10,480) | 26.1 (10,480) | 31.2 (10,480) |
+    | after | 60.9 | 10.8 (10,480) | 16.0 (10,480) | 8.6 (12,528) | 14.1 (12,528) | 8.4 (14,576) |
+
+    The answers: the same top token at all 48 positions, and the top-10 log-probs the same at every one (KL 0),
+    with checkpoints and without. The same with 2 slots and 0.15 GiB (one 73 MiB checkpoint a slot, the deepest).
+    Taking them: no cost seen (request 1, 60.9 against 61.3 s). Host RAM: 73 MiB a checkpoint for the 35B. A 1 GiB
+    budget holds 14, which covers ~28K tokens at 2,048 apart. Longer prompts thin them evenly.
+  - Memory: the budget is planned at load, for a model with DeltaNet layers only. An automatically sized RAM tier is
+    1 GiB smaller, so the tier and the checkpoints together take the room the tier had before. A hand-set tier is
+    capped at the free RAM less 2 GiB and the budget. At the end of the load the budget is capped to the RAM free
+    then, less 2 GiB for the system and the tier's part not filled yet, and a line says the result ("prompt
+    checkpoints: up to 1.00 GiB of host RAM (... the RAM free now, 4.0 GiB, less 2 for the system)" on the laptop).
+    No GPU memory. `ARC_PROMPT_CKPT_GB=0` gives the tier its old size.
+
+- **2026-12-09, CPU experts for K-quants** (#146; `zero/cpu/cpu_experts.h` `dot_kq`, `zero/cpu/engine_xcpu.h`
+  `xcpu_q2`):
+  - Before: `ARC_XCPU` had no kernels for Q2_K-Q6_K experts. On Q3_K_M / Q4_K_M MoE files the CPU took none of the
+    misses: every miss was read and copied to the GPU.
+  - After: AVX2 kernels for the five types, in the GGUF layout and the GPU's padded form (`test_cpu_kquants`: 750
+    rows against `dequant_row` in double, both forms bit for bit the same). Qwen4's precise mode runs both passes on
+    the CPU by default (`ARC_XCPU_Q2`; other models keep one pass).
+  - The laptop, Qwen4 35B-A3B UD-IQ4_XS (gate / up IQ4_XS, down Q4_K in all 40 layers: the down products on the new
+    Q4_K kernel; Q2_K / Q3_K / Q5_K / Q6_K checked by `test_cpu_kquants` only, no K_M file on the laptop), a 22 % cache
+    (`ARC_XCACHE_GB=3.3`), `--kl-decode` over 480 positions against f32, every miss on the CPU through the test
+    switch `ARC_XCPU_GGUF=1` (an iGPU has no RAM tier):
+
+    | | KL prose (max) | top token | KL code (max) | top token |
+    |---|---|---|---|---|
+    | GPU experts (`ARC_XCPU=0`) | 0.00126 (0.035) | 100 % | 0.00124 (0.024) | 100 % |
+    | CPU, one pass (the old rule) | 0.01099 (0.383) | 96.8 % | 0.01377 (0.332) | 96.5 % |
+    | CPU, both passes (the new default) | 0.00380 (0.198) | 99.1 % | 0.00143 (0.021) | 100 % |
+    | fast mode: GPU / CPU | 0.01566 / 0.01802 | 96.1 / 96.1 % | | |
+
+    (top token: without the reference's near-ties.) The CPU: 0.44 ms an expert, 9 threads, 16,522 experts over 64
+    tokens. Speed on a B-series card with a RAM tier is for the owners to measure.
+
+- **2026-12-09, the RAM tier evicts nothing on prompt chunks** (#123; `zero/xcache.h` demote, `ARC_XTIER_SCAN`):
+  - Before: in complement mode a full tier took the record of the expert demoted longest ago for every demotion. A
+    prompt chunk sweeps the layers in order, so it evicted what the next chunk read again (a B580, the 35B, ~7x the
+    shortfall a chunk: 31.7 GB over three chunks, 12,073 evicted).
+  - After: on a prompt chunk with the tier full, the demotion is dropped ("on prompts" in the experts line);
+    generation keeps the two-level LRU.
+  - `bench/xtrace_sim --tier` (now with these rules and the prompt's reads apart) on a laptop trace: Qwen3.6 35B-A3B
+    UD-IQ4_XS, 15,396 prompt tokens in chunks of 2,048, then 256 tokens, a 22 % cache (`ARC_XCACHE_GB=3.3`), SSD reads
+    of records, old rule -> this:
+
+    | Tier (cache + tier) | All | Prompt | Generation's second half | Re-reads |
+    |---|---|---|---|---|
+    | 0.30 (52 %) | 24,845 -> 20,535 | 16,623 -> 12,371 | 3,251 -> 3,251 | 17,100 -> 12,790 |
+    | 0.50 (72 %) | 20,328 -> 13,800 | 16,559 -> 10,291 | 1,105 -> 1,112 | 12,583 -> 6,055 |
+    | 0.63 (85 %) | 17,398 -> 10,242 | 16,300 -> 8,988 | 338 -> 298 | 9,653 -> 2,497 |
+    | 0.68 (90 %) | 12,917 -> 9,214 | 12,493 -> 8,461 | 97 -> 136 | 5,172 -> 1,469 |
+    | 0.73 (95 %) | 8,288 -> 7,872 | 8,030 -> 7,570 | 14 -> 20 | 543 -> 127 |
+
+    Evicting the newest record on prompts instead gave the same within 0.3 %; dropping the demotion is simpler.
+  - The laptop (an iGPU, no tier): the same trace's run A B B A with `ARC_XTIER_SCAN=0` / `1`, logits 7E3DDA604DCC836E
+    in all four. A B580 owner's run measures the real tier.
+
+- **2026-12-09, Qwen4: the system-prompt cut covers the request's system messages** (#147; `system_end`,
+  `tools/server.cpp`):
+  - Before: the cut ended after Qwen4's own first system turn (the effort line, the tools), 13 tokens without tools, so
+    the request's system message was processed on every request.
+  - After: a run of system turns counts as one system prompt; the host snapshot and the prefix file sit after all of
+    them. Other templates write one system turn: their cut is the same.
+  - The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS, serverz `--fast --slots 1`, a 3.7K-token system message (7.6K with a
+    developer message and tools), requests that differ only in the user message, time to first token:
+    - one system message: cached 13 -> 3,756 of 3,772 tokens, 10.3 / 10.5 -> 0.41 / 0.35 s;
+    - system + developer + tools: cached 147 -> 7,633 of 7,646, 21.4 -> 0.38 s;
+    - another conversation in between, then the first system message again: cached 0 -> 3,756 (prefix file loaded in
+      0.11 s), 10.8 -> 0.48 s;
+    - `--slots 2` (each request in an empty slot): the prefix file loaded each time, 3,756 / 7,633 cached, 0.47-0.87 s.
+  - Memory: each prefix file holds the whole system prompt now (115 MB at 3.7K tokens, 158 MB at 7.6K), under
+    `--prefix-cache-gb` as before. Logits unchanged (the cut moves only where the prompt is cached).
+
+- **2026-12-09, precise mode's MoE down projection through decode + GEMM with the mins, opt-in** (`ARC_MOE_Q2_DOWN=1`;
+  `zero/gemm/strategies/expert.h`, `gemm.cl` MOE_TILES with 102 / 103, `moe_quant -DMSUM`):
+  - Before: Qwen4's Q4_K / Q5_K down projection of a long prompt chunk on `moe_rg`, even with `ARC_MOE_Q2_GEMM`.
+  - After (opt-in): decoded once per group of experts to the W8 layout with mins, then the expert GEMM in two passes
+    (values, residual), each with the min term from per-16 activation sums. About 4 MiB more VRAM (the sums), only
+    with the switch.
+  - The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS precise, `--bench-pp 4096 --n 0 --prof`, A B B A (runs 1 / 2 of each):
+    262.8 / 260.9 -> 269.3 / 267.3 -> 259.4 / 252.8 -> 242.6 / 246.2 tok/s (A drifted 7 %). By GPU time: `moe_down`
+    2,663 / 2,699 -> 1,937 / 1,994 ms, `decode_w8` 731 / 768 -> 1,192 / 1,224 ms: about -265 ms of ~16 s (+1.7 %).
+  - KL against f32 over 480 positions, moe_rg -> this: prose 0.00350 (max 0.191) -> 0.00569 (max 0.112), the same top
+    token 99.8 -> 98.1 %; code 0.00176 (max 0.063) -> 0.00331 (max 0.050), 100 -> 98.7 %. Within the 0.015 limit, but
+    twice moe_rg's for a gain inside the noise: opt-in until an owner measures more.
+  - Not taken (kept out on purpose): the Q4_K one-token down at 2 rows and 128 registers on Xe-LPG. Bit for bit and no
+    spills, but `moe_down` 341 / 332 -> 382 / 381 ms over 64 tokens, A B B A (docs/kernel-limits.md).
+
+- **2026-12-09, precise mode's one-token expert tile at 128 registers on Xe-LPG and the 140T** (`q2f_t1_fits128`
+  and the register-file rule in `zero/gemm/strategies/expert.h` `plan_experts`; `gemm::GpuDefaults::q2f_fit` in
+  `zero/gemm/kind_defaults.h`; `ARC_MOE_Q2F_GRF`):
+  - Before: `moe_gateup_q` / `moe_down_q -DQ2F -DTM=1` at 256 registers on every kind (since 2026-12-08).
+  - After: on Xe-LPG and the 140T, at 128 for the expert types that spill nothing there (ocloc 26.40). Qwen4 35B
+    UD-IQ4_XS: IQ4_XS gate / up at 128, its Q4_K down still at 256.
+  - The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS precise mode, the golden prompt in chunks of 512 then 64 generated
+    tokens; before = `ARC_MOE_Q2F_GRF=256`, A B B A:
+    - `--prof-gen`: `moe_gateup` 443.4 / 440.8 -> 410.6 / 405.8 ms (-8 %; 70-71 % -> 77 % of bandwidth);
+      `moe_down` 337.4 / 335.8 -> 328.5 / 325.9 ms; the 64 tokens 4,094 / 4,048 -> 4,077 / 4,010 ms.
+    - Plain generation, two A B B A rounds: 16.94 / 16.73 / 17.02 / 17.02 -> 16.05 (the first run of the series) /
+      17.13 / 17.07 / 16.98 tok/s. About 1 % a token, the size of the run-to-run noise.
+  - Logits: precise 50C7814142361C7A, fast 73B43D2E7F77DB23, `--mtp` CA02665EBB044BBF at both register files (bit
+    for bit).
+  - The 256 forms tried in its place, all slower and all bit for bit: [kernel-limits.md](kernel-limits.md). The 140T
+    follows the 125H, not measured on its own yet (#127). No extra memory.
+
+- **2026-12-08, the B390's attention reads value rows as block reads by default (`vb`)** (`zero/gemm/kind_defaults.h`:
+  `kAttnXe3LPG`, the Xe3LPG row):
+  - Before: Xe3-LPG took `kAttnXmx16`, `vb` off.
+  - gee456's B390 (#126), Qwen4 35B pp16384 on 2026.12.08.11, A B B A with `vb=0` / `vb=1` by hand: 409 / 390 ->
+    434 / 423 tok/s (about +7 %).
+  - Logits: bit for bit (`vb` reads the same values). Xe2-LPG (Lunar Lake) keeps `kAttnXmx16` until measured. No
+    extra memory.
+
+- **2026-12-08, the 140T's Qwen4 defaults: `HC_W8`, `MOE_Q2_GEMM` and attention's `vb` on** (`zero/gemm/kind_defaults.h`:
+  `kAttnXeLPGPlus`, the XeLPGPlus row, `moe_q2_gemm`):
+  - Before: the 140T ran the mixers in f32, precise mode's gate / up on `moe_rg` and attention without `vb`.
+  - tof06's 140T (#127), Qwen4 35B precise mode pp4096 on 2026.12.08.10, A B B A with the three switches set by hand:
+    177.2 / 178.9 -> 196.9 / 197.7 tok/s (+10.9 %). `MOE_RG_KQ` stays off there.
+  - Logits: each form's own check (`HC_W8` and `MOE_Q2_GEMM` KL-checked, `vb` bit for bit); the defaults give the same
+    logits as the switches set by hand. No extra memory.
+
+- **2026-12-08, the server's sampling without top-k and JSON output in free strings (#145)** (`Sampler::draw_wide`
+  / `allowed_wide` in `tools/sampler.h`; `Checker::free_string_after` / `plain_prefix` in `tools/json_constraint.h`;
+  the JSON predicate's plain tokens and tails in `tools/server_chat.h`; `ARC_JSON_FREE`):
+  - Before: with `top_k` 0 every token sorted the whole vocabulary (pairs of logit and id); under a `json_schema`,
+    every candidate token ran the checker on its bytes.
+  - After:
+    - The logits alone go through a radix sort (11 / 11 / 10 bits); only the drawn prefix gets its ids. Equal logits
+      inside that prefix take the old path. The sum is added in the same order as before, so the same tokens come out.
+    - In a string value bound by no `pattern`, `format`, `maxLength` or `allOf`, a plain token is accepted at once;
+      any other token is judged by its rest after the plain start, one check per distinct rest a step.
+  - Checks: `tests/test_sampler.cpp` (720 draws and 600 constrained draws against the old path, 0 differ);
+    `tests/test_json.cpp` (474 states, 112 free; 22,288 plain pieces kept, 0 wrong; 15,792 rests, 0 differ).
+  - The sampler alone, a 248K vocabulary with `top_k` 0: 20.5 -> 5.5 ms a token.
+  - The laptop (125H), Qwen4 35B-A3B UD-IQ4_XS, `serverz`, #145's settings (temperature 0.8, `min_p` 0.05,
+    `repeat_penalty` 1.05, seed 7), 120 tokens, the same texts before and after:
+
+    | request | before tok/s | after tok/s |
+    |---|---|---|
+    | `top_k` 40 | 17.6 | 17.6 |
+    | `top_k` 0 | 13.7 | 16.2-16.4 |
+    | `top_k` 40, `json_schema` | 14.6-15.8 | 15.7 |
+    | `top_k` 0, `json_schema` | 4.9 | 8.1 |
+
+  - No extra GPU memory; host memory: one byte a vocabulary entry for the plain flags and four arrays of the row's
+    size for the radix sort.
+
+- **2026-12-08, `--prof`'s bytes and operations for MoE experts, attention, `hc_gemm_f32` and `h8_decode`**
+  (`launch_bytes` / `launch_flops` at their launches: `zero/gemm/strategies/expert.h`, `zero/engine_qwen.h`,
+  `zero/engine.h` `attn_ops` / `attn_f_bytes`, `zero/gemm/strategies/f32.h`, `zero/engine_h8.h`; the chunk's slots per
+  expert read after routing, `zero/engine_moe.h`, only when profiling; the f32 peak probe `f32_tflops`, the
+  operation kinds and the note in `zero/runz.cpp`):
+  - Before: these kernels printed time only ("-"): 63-78 % of a Qwen4 prompt in the owners' logs
+    ([kernel-limits.md](kernel-limits.md)).
+  - What is counted:
+    - Experts: each launch's experts' weight rows once, the slots' activation rows (two passes where precise mode
+      takes two), the outputs (read and written where they accumulate); operations 2 x slots x N x K a pass, slots
+      padded to the tile.
+    - Attention: the K / V of every position up to the chunk's end once, the query and output rows; operations
+      4 x head dim x q heads a (row, key) pair, a row's keys up to its position, at most the window or QSA's top keys.
+      int8 routes on DP4a or XMX, float routes as f32 or f16 on XMX.
+    - `hc_gemm_f32`: the rows, the inputs and the f32 outputs; 2 x M x N x K. `h8_decode`: as `decode_w8`.
+  - The laptop (125H), Qwen4 35B IQ4_XS, README.md (8,172 tokens), 2,048-token chunks, `--prof`:
+    - Precise mode: `attention` 9,532 ms, 82.7 MB a call, 0.25 TFLOPS f32 (7 % of the probed 3.58); `moe_down`
+      337.6 MB a call, 29 % of bandwidth, 2.04 TOPS (16 %); `moe_gateup` 88.2 MB, 79 %, 5.04 TOPS (39 %);
+      `hc_gemm_f32` 79.7 MB, 0.46 TFLOPS (13 %).
+    - Fast mode: `attention` 47.3 MB a call, 3.27 TOPS on DP4a (25 %); `moe_gateup` 87.4 MB, 71 %, 5.31 TOPS (41 %);
+      `moe_down` 101.2 MB, 72 %, 4.61 TOPS (36 %).
+  - Logits: the 35B's golden 50C7814142361C7A with and without `--prof`. No extra memory; the slots' read (one
+    small read a MoE layer) only when profiling.
+
+- **2026-12-08, the RAM tier in slots where record sizes are close, no slivers elsewhere, and its size checked
+  (#133)** (`ExpertStore::set_complement` / `tier_bytes` in `zero/expert_store.h`, `TierFree::set_sizes` in
+  `zero/tier_free.h`, `fit_tier_to_complement` and the hand-set cap in `zero/engine_stream.h`; host model
+  `tests/test_tier_free.cpp` case 8):
+  - Before: in complement mode, a free record was a range merged with its neighbours, and a record was cut from the
+    best fit. StealthDrifter's B580 (the 35B Q3_K_M, records of 1.38 and 1.51 MB, a 6.85 GiB complement) showed:
+    - `--expert-ram-gb 7.5`: free 0.39 GB in 1,157 ranges, the largest 1.38 MB, ~0.39 GB waiting, the tier full and
+      evicting;
+    - `--expert-ram-gb 8.5`: free 1.10 GB in 1,437 ranges.
+  - After:
+    - Record sizes within an eighth of each other: every record takes a slot of the largest size.
+    - Sizes further apart: the best-fitting range that leaves nothing, or at least the smallest record (else the
+      plain best fit).
+    - One record size: neither applies. Every choice is the one of before, call for call (case 6).
+  - The model (5,086 experts, 1 GiB pieces, 300,000 cache events, xcache.h's eviction). Idle: bytes counted as the
+    tier's that hold no expert, the mean over the second half. End: the free bytes and ranges at the end, as in the
+    room line:
+
+    | tier, mix of sizes | merged (before) | no slivers | slots at 1.51 MB (now, for these sizes) | his run |
+    |---|---|---|---|---|
+    | 7.5 GiB, steady 50 / 50 | idle 0.18 GB; end 0.19 GB in 802 ranges; 0 evicted | 0.13; 0.13 in 109; 0 | 0.34; 0 | free 0.39 GB in 1,157 ranges, evicting |
+    | 7.5 GiB, moving 90 / 10 to 10 / 90 | 0.76; 0.91 in 1,628; 3,157 evicted | 0.80; 0.91 in 1,455; 4,377 | 0.32; 0 | |
+    | 8.5 GiB, steady | 0.18; 0.19 in 802 | 0.13; 0.13 in 109 | 0.34 | free 1.10 GB in 1,437 ranges |
+    | 8.5 GiB, moving | 1.26; 1.49 in 1,641 | 1.24; 1.47 in 1,050 | 0.32 | |
+
+    His two states sit between the model's two mixes, nearer the moving one (at 8.5 GiB: 1.10 GB in 1,437 ranges
+    against the model's 1.49 GB / 1,641 moving and 0.19 GB / 802 steady). The model leaves out the waiting records,
+    which split ranges too.
+  - Slots cost a fixed ~0.33 GB here (each 1.38 MB record pads to 1.51) whatever the mix. No-sliver is better on a
+    steady mix (0.13) but no help on a moving one. Slots apply only where the padding is at most an eighth.
+  - Tried and dropped: slabs, one record size per 1 GiB piece with a piece back to the pool once empty. Idle 0.28 GB
+    steady, but 2.13 GB on the moving mix with 58,376 evictions: a piece rarely empties.
+  - Waiting records: a demotion's record holds its expert while the copy runs, so it is room the complement uses.
+    Only records freed and not yet given back (`tc_free_`, given back at the next `settle_imm`) hold none. The end
+    line now gives that part on its own, and the slot size with its padding.
+  - The tier's size:
+    - `--expert-ram-gb` / `ARC_XRAM_GB` above the RAM free at load less 2 GiB is lowered to it, with a line (his 7.5
+      with 6.9 free paged Windows out: now 4.9; their 8.5 with 11.0 free, the run that stopped their SSD reads, stays);
+    - the automatic size is lowered to the complement (in slot bytes where slots apply) plus max(1 GiB, an eighth),
+      never raised, with a line when RAM leaves it short.
+  - Memory: never more pinned RAM than before: the automatic size only shrinks, a hand-set size only where the RAM
+    is not there. Speed: to be measured by the owner (the room line and the SSD's bytes, A B B A).
+  - The laptop (125H, which has no tier): golden 50C7814142361C7A, also with `ARC_XRAM_GB=64`.
+
+- **2026-12-08, the MoE expert tiles on 8-lane XMX in wide tiles, opt-in (`ARC_MOE_XW8=1`; #125 / #127)**
+  (`zero/kernels/moe_xw8.cl`, new: 16 slots × 32 columns a sub-group for the per-32 layout 101, × 16 for the per-16
+  layout 100, two column sub-groups a work-group, the next weights chunk prefetched; `zero/gemm/strategies/expert.h`
+  `moe_xw8_shape` / `moe_xw8_kernel` and moe_gemm's launch; `zero/engine_setup.h` xmx_check's moe_xw8 cases,
+  `moe_xw8_ok_`). For the A770 / A750 / A580 and the 140T, whose `ARC_MOE_X8` tiles are 16 × 8:
+  - Before: `ARC_MOE_X8`'s 16 × 8 tile, or the DP4a tile kernel.
+  - After: the same 16 slots a weight load, but each activation load feeds four times the columns (101) or twice
+    (100), with fewer sub-groups re-reading them. `=16` takes 16 columns for 101 too, for the owners' A B; 64 columns spill (653 bytes) and are not built.
+  - Registers, ocloc 26.40 at 256 (arl-h and dg2-g10 alike): 101 at 32 columns 241 in use, at 16 columns 228; 100 at
+    16 columns 230; no spill in any. The first-use check's line to compare an owner's log against: "the MoE expert
+    GEMMs on 8-lane XMX, wide tiles (moe_xw8, ARC_MOE_XW8=1): the same results as DP4a bit for bit".
+  - The laptop, DPAS emulated (`ARC_XMX_TRY=2 ARC_140T=1`), the 35B UD-IQ4_XS, README.md as the prompt (8,172 tokens),
+    `--chunk 2048 --n 8 --dump-logits`: the DP4a tiles, `=1` and `=16` wrote the same logits, SHA-256 A39EE3F5...;
+    the start check passed in all eight cases (100 / 101, plain / SwiGLU, one and two column sub-groups). The
+    emulation is no speed figure (179.5 and 186.4 tok/s against 86.2 for the DP4a run, which compiled its kernels
+    first); the emulated 32-column form spills 160 bytes with the laptop's driver (none with ocloc 26.40 on mtl-h),
+    the test's form only. `ARC_XMX_TRY=3` (a wrong DPAS) fails all eight cases and keeps the other kernels, and the
+    unused-switch line names `ARC_MOE_XW8`. Switch unset: the golden 50C7814142361C7A as before.
+  - On an 8-lane iGPU whose XMX stays off for the dense GEMMs (the 140T without its preset or `ARC_XMX_FORCE`, as
+    for Qwen4), `ARC_MOE_XW8=1` alone is enough: its tiles are checked by themselves and used, the dense GEMMs staying
+    on DP4a; the start line then says "alone, the dense GEMMs stay on DP4a". The laptop, as such a GPU
+    (`ARC_MOE_XW8_TEST=2`, the DPAS emulated, no `ARC_XMX_TRY`), the same prompt: the check passes; precise mode's logits
+    A39EE3F5... with DP4a, `=1` and `=16`; fast mode (`ARC_FN_PRECISE=0`) 285181B1... with DP4a and `=1`, its plan
+    line `moe_gateup` / `moe_down` -> moe_xw8; `ARC_MOE_XW8_TEST=3` fails the check, which keeps DP4a.
+  - Which Qwen4 chunks reach these tiles (`ARC_GEMM_PLAN=1`, 2,048-token chunks): fast mode, gate / up and down
+    through decode + GEMM on every kind; precise mode, gate / up only where `ARC_MOE_Q2_GEMM` is on (the default on
+    Xe-LPG only; `=1` on the 140T and Alchemist), its down always on moe_rg. Without it, precise mode's experts stay
+    on moe_rg (the laptop with `ARC_MOE_Q2_GEMM=0`: the same logits, A39EE3F5...).
+  - Speed: an A770 and a 140T to measure (`bench\gpu_sweep` row `ARC_MOE_XW8`, `=16` against `=1`).
+
+- **2026-12-08, structured output: what llama.cpp enforces enforced, other keywords refused (#144)**
+  (`tools/json_regex.h`, new: a pattern compiled once per schema node into an NFA over code points, run without
+  backtracking; `tools/json_constraint.h` `str_value`, `int_value`, `all_of`, prefixItems in `array`, `utf8_len`,
+  `unsupported`; `tools/server_chat.h` the 400 and the tool schemas' warning):
+  - Before: a string's minLength / maxLength and pattern, an integer's bounds, allOf, prefixItems and format were
+    ignored without a word; raw bytes in a string were not checked as UTF-8.
+  - After: the string bounds are counted in code points of the decoded string; a string that can no longer match its
+    pattern (or format: date / time / date-time / uuid, llama.cpp's grammars) within maxLength is refused at its first
+    character; an integer whose digits can no longer end inside its bounds likewise; allOf's object parts merged into
+    one object; strings only valid UTF-8. A keyword not enforced gets a 400 naming it and its path (tool schemas: one
+    log warning a request).
+  - The server on the laptop (Qwen3.5 4B, 2026.12.08.08 = faa13b86 against this branch): the #144 owner's prose
+    field with maxLength 4000 and a 400-item list asked for: before, 3,072 tokens, no closing quote
+    (`finish_reason: length`, the answer not JSON); after, 4,000 code points, closed, 884 tokens, `stop`. The owner's
+    pattern asked for actor_0003 / record 17 / the current turn: before actor_0003, 17, $CURRENT_TURN; after
+    direct_current_turn, record_17, direct_current_turn. Format and a lookahead: before 200, after 400. Integer
+    10..20 asked for 500 / -3 / 15: 10 / 10 / 15. A tool's tries (1..3) asked for 9: 3.
+  - Cost per checked candidate, the CPU (`bin\test_json.exe`, a 3,000-byte answer checked prefix by prefix as the
+    sampler does, the answer so far set as the prefix each step): 2.0 us with no bound, 5.9 us with maxLength 4000,
+    9.6 us with maxLength and a pattern. The pattern's states are kept every 16 bytes, so a check re-runs only the last
+    few characters: without that, 485 us a check at the same length.
+  - Answers: generation without a schema takes none of this code: the 4B's greedy 200-token answer byte for byte the
+    same as faa13b86's, and runz's Qwen4 35B-A3B precise golden 50C7814142361C7A. The checker's tests in
+    `tests\test_json.cpp` (bounds at 0 / 1 / N with UTF-8, escapes and surrogate pairs; patterns accepted and refused;
+    dead prefixes; overlong and invalid UTF-8; integer bounds at both int64 ends; allOf merged and joined; prefixItems;
+    the four formats; the 400's messages; arrays, anyOf, `$ref`).
+
+- **2026-12-08, the Arc 140T / 130T no longer take `ARC_HC_Q8EXACT=0`'s f32 mixer rows** (#127; `Engine::hc_q8exact`
+  in `zero/engine_load.h`):
+  - Before: `ARC_HC_Q8EXACT=0` gave Qwen4's HC mixers f32 rows on every GPU. On tof06's 140T (Linux xe, 30.8 GiB),
+    that run lost the GPU in `hc_gemm_f32` twice: layer 33 of a 4,096-token chunk (30.8 s in), then layer 1 of a
+    later 512-token chunk (191.7 s in). The default run (exact Q8 rows) passed.
+  - After: on `gemm::Kind::XeLPGPlus` the switch is refused with one line, and the exact Q8 rows run. They give the
+    same sums as the f32 rows, so the prompt loses nothing. Other GPUs keep `=0` as before.
+  - The cause is not settled. No out-of-range access, no register spills (ocloc arl-h / mtl-h / dg2-g10). The f32
+    run held ~1 GiB more GPU buffers (6.11 vs 5.18 GiB), had 5.70 vs 7.30 GiB of RAM free, and showed 18-21 GB
+    gpu_active at the reset. So memory pressure on xe's residency is as likely as the f32 rows themselves.
+  - The laptop (125H, not affected): default golden 50C7814142361C7A unchanged. `ARC_HC_Q8EXACT=0` still runs the f32
+    rows (162 matrices), golden 11598FA4405DC423, and pp4096 completes (warm 206 tok/s) with
+    `ARC_ZE_SYNC_EACH=1`.
+  - Speed and memory: none on any GPU's default path.
+
+- **2026-12-08, `ARC_MOE_RG_TM=32` / `64`: moe_rg's XMX form in tiles of 32 / 64 slots (opt-in, bit for bit)**
+  (`zero/kernels/decode_moe.cl` `RG_TM` / `RG_TK` / `RG_S`; `zero/kernels/moe.cl` moe_scan `-DTM2`;
+  `zero/gemm/strategies/expert.h` `moe_rg_tm_want`, `moe_rg`; `zero/gemm/kind_defaults.h` `moe_rg_tm`; item 7 step 1):
+  - Before: moe_rg's 16-lane XMX form took tiles of 16 slots, so each expert weight row was decoded once per 16
+    slots.
+  - After, with `ARC_MOE_RG_TM=32` / `64`: tiles of 32 / 64 slots for that form only. Lane l holds slots l, l + 16,
+    ...; each slot's steps are the 16-slot tile's. `moe_scan -DTM2` writes those tiles as a second list in the same
+    launch. Every other kernel, and the DP4a form that checks the XMX one at its first use, keep the 16-slot tiles.
+    Only on 16 lanes with whole tiles (not the 8-lane form, not `ARC_MOE_RG_TH=8`). IQ4_XS reads its blocks with
+    vblock in the larger tiles: its superblock copy spilled there.
+  - Registers, ocloc 26.40, 256 registers: 0 scratch messages at 32 and 64 on bmg-g21 / bmg-g31 / lnl-m / ptl-h for
+    every XMX expert type. That covers IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, Q4_K, Q5_K and the per-32 types (NVFP4 and
+    AR4_128 included), the fold, XCACHE and the emulated form. The first version spilled (IQ4_XS at 32: 69, 4
+    with vblock; IQ3_S at 32: 69; IQ4_XS at 64: 146). The cause was the store loop's `break`, which kept it rolled, so the per-slot scales went to
+    private memory; `continue` unrolls it. The emulated test form spills at 64 on mtl-h (a test form only).
+  - The 16-slot forms keep the code they had: the same ISA as before, byte for byte (asm compared on mtl-h /
+    dg2-g10 / bmg-g21 / ptl-h: the DP4a, XMX, fold and `RG_TH=8` forms).
+  - Accuracy: **bit for bit**. The laptop, Qwen4 35B-A3B UD-IQ4_XS, `--dump-logits` on the golden prompt (`--chunk 512
+    --n 16`): 50C7814142361C7A with the defaults and with the emulated XMX form (`ARC_NO_SG8=1 ARC_MOE_RG_XMX=1
+    ARC_MOE_RG_XEMU=1`) at 16, 32, 32 with `ARC_MOE_RG_FOLD=1`, and 64. The first-use checks said "the same results as
+    DP4a bit for bit" for IQ4_XS and Q4_K, on 384 tile work-groups at 32 against 512.
+  - Found on the way: a first version put the kind default's field before `hc_w8` in the positional kind rows. It
+    took `hc_w8`'s value (the tile 1, which the kernel refuses, and the int8 mixers off on Xe-LPG, Xe3-LPG and the
+    B-series). The laptop's first-use check caught it ("does not build"); the field is last now.
+  - Speed: the XMX forms cannot be timed on the laptop. The B-series and B390 owners to measure: Qwen4 precise pp4096 /
+    pp16384 with `ARC_MOE_RG_TM=32` and `=64` against unset (moe_rg XMX at 16, the B-series default) and against
+    `ARC_MOE_Q2_GEMM=1`. Also Qwen3.6 with `ARC_MOE_RG_XMX=1` at 16 / 32 / 64 against decode + GEMM.
+  - Memory: only with the switch, the second tile list: (1 + 3 x (slots / 32 + experts)) x 4 bytes, ~6 KiB at 16K
+    slots.
+
+- **2026-12-08, the RAM tier's free records merged across record sizes (#133)** (`zero/tier_free.h`;
+  `zero/expert_store.h` comp_new / give_back / ram_bump; `zero/xcache.h` tier_evict, cache_real_bytes;
+  `zero/engine_stream.h` xbuf_auto and the end line):
+  - Before: in complement mode a record freed when the cache took its expert back went on a list for its own size,
+    and only a demotion of that size took it again; a full tier evicted only experts of the demotion's size.
+    StealthDrifter's B580 (the 35B Q3_K_M, a 6.90 GiB cache, a 7.5 GiB tier over a 6.85 GiB complement): the tier full
+    by request 5 and evicting all session (32,661 evictions, 0.07-0.28 GB from the SSD a request); its counters leave
+    ~0.69 GB of the tier allocated but holding no expert.
+  - After: a free record is a range of its piece, merged with the free ranges beside it (never across pieces), and a
+    record of any size is cut from the smallest range that holds it; a full tier evicts the oldest of the same size as
+    before, else the oldest of any size, each freed into the merged space until a range holds the record (at most
+    64). A piece's end too short for a record is free space for a smaller one. The choices follow the calls, not the
+    pieces' addresses (run to run the same). With one record size the tier holds the same experts as before (only
+    where their records sit in RAM differs).
+  - Host test (`tests/test_tier_free.cpp`): two sizes 10 % apart, the cache's mix of them moving from 90 % to 10 % and
+    back, a tier of 1,800 records + 9 %: of 400,000 demotions 153,662 found no room with free lists per size, 13,580
+    with the merged space.
+  - "GPU cache + RAM tier" (xbuf_auto) counts the cache's expert bytes without its pools' padding (files with more than
+    two record sizes; with one or two, as before).
+  - The end line adds a "RAM tier room" line: the tier's free bytes, their ranges and the largest, how many records of
+    each size they hold now; the most bytes at once in records waiting to be published or given back (ensure's chain
+    until its copies ran, a deep prefetch's or a fill's demotions until they settle); and the experts held by both the
+    cache and the tier. The next owner's run shows which part of the gap is left; the waiting records are sized from
+    it before anything changes there.
+  - Not measured on a card yet: the laptop's iGPU has no RAM tier. The same output bit for bit by construction (which
+    expert a GPU slot holds and the bytes copied are unchanged; only where a tier record sits in RAM). No extra memory.
+
+- **2026-12-08, `ARC_HC_W8` on by default on Xe-LPG (KL-checked)** (`zero/gemm/kind_defaults.h` the XeLPG row's `hc_w8`):
+  - Before: Qwen4's mixers of prompt chunks in f32 on Meteor Lake iGPUs unless `ARC_HC_W8=1`.
+  - After: int8 GEMMs in two passes there by default (the B-series and Xe3-LPG took it earlier the same day).
+  - Speed, Qwen4 35B-A3B UD-IQ4_XS pp4096, A B B A: the laptop's 125H (the Researcher's run) fast 432 / 463 / 443 / 410
+    tok/s (+7.6 %), precise 216 -> 238 in the clean pair (+10 %); dramaDM's 125H (#129, driver 9175) precise 183.27 ->
+    199.38 tok/s (+8.8 %; the slowest B 5 % above the fastest A), the mixers 4,053 -> 620 / 542 ms.
+  - KL against f32, 480 tokens, mean / max / the same top token without near-ties:
+    - precise, on: prose 0.00350 / 0.191 / 99.8 %, code 0.00176 / 0.063 / 100 %; off: prose 0.00440 / 0.119 / 98.5 %,
+      code 0.00126 / 0.027 / 100 %;
+    - fast, on: prose 0.01844 / 0.874 / 95.7 %, code 0.02017 / 0.348 / 94.4 %; off: prose 0.01826 / 0.511 / 95.7 %, code
+      0.02118 / 0.417 / 95.0 % (fast mode's budget ~0.05).
+  - Not the 140T (Xe-LPG+) until its owner measures it. No extra memory.
+
+- **2026-12-08, attn_fa at 8 q heads a sub-group without spills: its loops one row at a time (bit for bit)**
+  (`zero/gemm/attn_plan.h` the plan's `u1`; `zero/engine_setup.h` fa_u1_def; `-DFA_U1`, `zero/kernels/ops_attn.cl`):
+  - Before: the B-series' Linux default (gq 8, 2026-12-07) built attn_fa with its key and value loops two rows at a
+    time; ocloc 26.40 at 256 registers, scratch messages a thread, plain / FA_QSA / FA_QSA_SPLIT: 169 / 197 / 198 on
+    bmg-g21, and FA_QSA 197 on bmg-g31, lnl-m and ptl-h.
+  - After: above 6 q heads a sub-group the loops run one row at a time (FA_U1: the same fma chains in the same order),
+    0 on all four for every form (FA_QSA with FA_VB too). GQ 6 is 0 either way and keeps two rows; the kinds' other
+    defaults (2 and 4) are unchanged.
+  - Speed: not measured; the Linux B-series' gq 8 gains (+3.4 % to +7.4 % at 32K) were measured with the spills. The
+    owners' A B B A: `ARC_ATTN_PLAN=u1=0` (the spilling form) against the default, and against `gq=4`.
+  - Accuracy: the laptop's golden prompt in chunks of 512, 50C7814142361C7A by default (gq 2), with `u1=1` and with
+    `gq=8` (u1 on by itself; the prompt, QSA and split builds all at GQ 8 with FA_U1).
+
+- **2026-12-08, attn_fa's value rows as sub-group block reads on Xe-LPG (bit for bit)** (`zero/kernels/ops_attn.cl`
+  `-DFA_VB`; the attention plan's `vb`, `zero/gemm/attn_plan.h`; the kind's `fa_vb`, `zero/gemm/kind_defaults.h`):
+  - Before: attn_fa's P·V loop read a value row with `vload_half16` at 16 x lane, one address a lane (a gather), and
+    wrote the output the same way.
+  - After: two `intel_sub_group_block_read_us8` a row (lane l holds dims 16 i + l) and two block writes of the output;
+    each dim's sum in the same order. Not in the QSA decode's key split (its parts keep the old layout).
+  - Speed, the laptop's 125H, Qwen4 35B-A3B UD-IQ4_XS precise pp4096 `--prof`, forms in order then reversed: plain 271.3
+    / 272.3 tok/s, attention 2,567 / 2,595 ms; vb 285.0 / 289.3 tok/s, 1,876 / 1,902 ms (-27 %, +5.7 %). Tried in the
+    same round and dropped: the QSA block as a constant (`-DFA_QR=4`, the divisions as shifts) 272.1 / 273.0 tok/s, 2,569
+    / 2,588 ms, no gain; GQ 4 + FA_U1 + vb 289.6 / 292.6, 2,050 / 1,969 ms, slower attention than GQ 2 + vb.
+  - Accuracy: the golden prompt in chunks of 512, 50C7814142361C7A with vb on and off; fast mode 73B43D2E7F77DB23
+    (untouched).
+  - Spills, ocloc 26.40 at 256 registers: 0 at the kinds' GQ (plain and FA_QSA) on mtl-h, arl-h, dg2-g10, bmg-g21,
+    lnl-m, ptl-h; GQ 4 on the 64-byte-register kinds 0. (Seen in passing: the B-series' Linux GQ 8 spills 197 scratch
+    messages without vb, 195 with it, bmg-g21 / g31.)
+  - Xe-LPG only by default; other kinds with `ARC_ATTN_PLAN=vb=1` until measured. No extra memory.
+
+- **2026-12-08, `ARC_MOE_Q2_GEMM`: precise mode's expert gate / up through decode + GEMM on Xe-LPG (bit for bit)**
+  (`zero/gemm/strategies/expert.h` plan_experts' `q2gemm`, moe_gemm's two passes; the kind's default in
+  `zero/gemm/kind_defaults.h`):
+  - Before: a two-pass model's (Qwen4 precise mode's) prompt chunks ran every expert on moe_rg, which decodes an
+    expert's rows again for each 16-token tile.
+  - After: in chunks of 1,280+ tokens (where a one-pass model takes decode + GEMM) gate / up are decoded once per group
+    of experts and the GEMM runs on the values, then on their residual, added; silu(gate) x up after both. Gate / up of
+    types with mins (Q2_K / Q4_K / Q5_K), which decode_w8 requantizes for the GEMM, stay on moe_rg, and so does the down
+    projection of every type: Qwen4's Q4_K down through the GEMM gave KL 0.0104 / 0.0088 (prose / code) against 0.0035 /
+    0.0018 and the same top token 97.4 / 96.3 %, and no local file has a down of another type to check it on.
+  - Speed, the laptop's 125H, Qwen4 35B-A3B UD-IQ4_XS precise pp4096, A B B A (`ARC_MOE_Q2_GEMM` 0 / 1 / 1 / 0): 238.1 /
+    278.9 / 278.9 / 238.4 tok/s (+17 %); moe_gateup 4,913 -> 1,808 ms, decode_w8 41 -> 676 ms, moe_down 2,243 ms as
+    before. Generation unchanged (tg16 14.0-14.9 both ways).
+  - Accuracy: the logits bit for bit (the golden prompt, 999 tokens in chunks of 512 with `ARC_MOE_RG_MAX=256
+    ARC_MOE_GEMM_MIN=256` so they take the GEMM: 50C7814142361C7A both ways); KL against f32 over 480 tokens the same
+    as moe_rg's (prose 0.00350, code 0.00176). Fast mode untouched (one pass).
+  - Xe-LPG only; the other kinds keep moe_rg until measured (`ARC_MOE_Q2_GEMM=1` on them). No extra memory: the W8
+    area of decode + GEMM is there for fast mode already.
+
+- **2026-12-08, decode_w8_sb's loops unrolled on the 16-lane kinds (bit for bit)** (`zero/kernels/decode.cl`
+  `-DW8_UNROLL`; `zero/gemm/kind_defaults.h` `w8sb_unroll` / `w8sb_q4k256`; `zero/engine.h` `w8sb_defs`; `ARC_W8SB_UNROLL`):
+  - Before: the superblock decode loops rolled (but Q5_K's requantization), so the copy of the superblock was read at
+    run-time offsets and went to private memory. ocloc 26.40 bmg-g21 / bmg-g31 / lnl-m / ptl-h, scratch messages: Q6_K
+    22, IQ4_XS 18, Q4_K with mins 34, requantized Q4_K 82, Q2_K 62, the same at 256 registers.
+  - After, on the kinds with 16-lane sub-groups: unrolled, 0 on all four for every type checked (Q2_K-Q6_K, Q4_1, IQ3_XXS,
+    IQ3_S, IQ4_NL, IQ4_XS, Q4_K with mins, the XCACHE forms); requantized Q4_K / Q2_K at 256 registers on the B-series
+    and Lunar Lake (0; 15-22 at 128), at 128 on Panther Lake (0; 2-19 at 256).
+  - Bit for bit, checked on the laptop with the unroll forced (`ARC_W8SB_UNROLL=1`): Qwen3.5 9B UD-Q4_K_XL (Q4_K /
+    Q5_K / Q6_K through decode_w8_sb) 5E65E3BD605C2168 both, Qwen4 35B-A3B UD-IQ4_XS (Q5_K with mins) 9B99C79E1BE920F6
+    both. The laptop's default is unchanged: unrolled, mtl-h / dg2-g10 spill 14-16 in requantized Q4_K (rolled 0).
+  - Speed: the B-series / Lunar Lake / Panther Lake owners to measure (decode_w8 in `--prof`, `ARC_W8SB_UNROLL=0` against
+    the default). No extra memory.
+
+- **2026-12-08, the per-tile expert kernels' smaller forms at 256 registers on the 140T and Alchemist (bit for bit)**
+  (`zero/gemm/strategies/expert.h` `gu_grf256` / `dn_grf256`; `zero/gemm/kind_defaults.h` `moe_small256`;
+  `ARC_MOE_SMALL_GRF`):
+  - Before: `moe_gateup_q` / `moe_down_q` at 128 registers below 16 tokens a tile (fast mode; precise mode's fused two
+    passes were at 256 already). An A770's logs (#125, driver 26.40): gate / up TM 8 1,056-1,216 bytes a thread, down
+    TM 8 1,024-1,696. ocloc 26.40 at 128, scratch messages (dg2-g10 / arl-h / mtl-h): gate / up TM 8 the K-quants
+    22-68 and the other types 0 / 0 / 21-46, TM 4 the K-quants 0-37, TM 1 Q3_K / Q5_K 16-42; down TM 8 every type
+    67-219, TM 4 every type on mtl-h 14-88 and the K-quants on dg2-g10 / arl-h 16-42, TM 1-2 Q3_K / Q5_K 10-36.
+  - After, on the 140T and Alchemist: those forms at 256 (gate / up TM 8, the K-quants from TM 4, Q3_K / Q5_K at any
+    TM; down from TM 4, the K-quants from TM 2, Q3_K / Q5_K at any TM): 0 scratch messages on all three, every type.
+  - Bit for bit (the register file only): Qwen4 35B-A3B UD-IQ4_XS on the laptop with the forms at 256, the hashes
+    the same as before for fast mode with `--mtp` (6FD05C36C51036BD), fast at 128-token chunks (4FC8EF7D8258DBA3),
+    `ARC_MOE_RG_KQ=0` fast (4FC8EF7D8258DBA3), precise at 128-token chunks (9B99C79E1BE920F6) and precise `--mtp`
+    (E096BC6D27E9B94B); the plan lines showed the forms at 256.
+  - Speed: the laptop's 125H (Windows driver 9175, whose compiler does not spill these as much), fast mode pp512 at
+    128-token chunks, A B B A: 203.6 / 207.7 -> 196.7 / 195.2 tok/s (-4 %), so not Xe-LPG's default
+    (`ARC_MOE_SMALL_GRF=256` to try). The 140T / A770 owners to measure: fast mode with `--mtp`, and prompts at
+    `--chunk 128`, with `ARC_MOE_SMALL_GRF=128` against the default.
+  - No extra memory.
+
+- **2026-12-08, the B-series and Xe3-LPG's MoE and mixer defaults from the owners' runs** (`zero/gemm/kind_defaults.h`
+  `moe_rg_kq`, `moe_rg_xmx`, `moe_rg_fold`, `hc_w8`; read by `zero/gemm/strategies/expert.h`,
+  `zero/xe2/engine_moe_xw.h`, `zero/engine_flashnext.h`):
+  - Before: `ARC_MOE_RG_KQ`, `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` and `ARC_HC_W8` off on both kinds unless set.
+  - After: on the B-series (B60 / B580 / B70) all four on; on Xe3-LPG (the B390, Panther Lake) `ARC_MOE_RG_KQ` and
+    `ARC_HC_W8`. Each switch, 0 or 1, still wins. The XMX default applies only where moe_rg runs anyway (a two-pass
+    model's chunks, chunks under 1,152 tokens, down projections); moe_rg in place of decode + GEMM stays
+    `ARC_MOE_RG_XMX=1`'s, since a Pro B70's 35B was slower that way (2026-11-17, #27).
+  - The owners' numbers, Qwen4 35B-A3B UD-IQ4_XS, precise mode:
+    - a B60 (#121, MaineTim, Linux, driver 26.40, A B B A): 4K 805 tok/s with KQ, 841 + XMX, 912 + XMX + FOLD; 16K
+      706 / 733 / 786;
+    - a B580 (#123, cbetti, driver 26.05; experts over NFS, so kernel times, not tok/s), 4K: the mixers 900 -> 231 ms
+      with HC_W8, the experts 5,767 -> 2,964 ms with KQ, all kernels 8,479 -> 5,017 ms with both;
+    - a B390 (#126, gee456, Windows 9175, one order): 276 tok/s default, 289 HC_W8, 460 KQ, 497 both; the experts
+      9,648 -> 3,696 ms.
+  - Accuracy: KQ and HC_W8 are KL-checked changes (rows 2026-12-08 below: KQ 0.0044 / 0.0013, HC_W8 0.0038 / 0.0017
+    against f32); XMX and FOLD are bit for bit moe_rg's results (the B60 run: both IQ4_XS and Q4_K on XMX, the
+    first-use checks passed). The laptop (Xe-LPG) is unchanged: the goldens precise 9B99C79E1BE920F6, fast
+    5AE479342CDF24CF, `--mtp` E096BC6D27E9B94B, `ARC_MOE_RG_KQ=0` A509AFA87F48CDF2, the same before and after.
+  - No extra memory (moe_rg's first-use check holds one copy of a layer's output, freed after it, as with the switch).
+  - The B60's A B B A against the old default (#121, MaineTim, 2026-12-08, 4K, the same in both orders): 446.7 tok/s
+    before; 913 with KQ + XMX + FOLD (+104 %); 1,110 with HC_W8 too (+148 %, the new default).
+  - The B390's on one order only (+66 % / +80 %, far above run-to-run noise, as with the A770's KQ default): an A B B A
+    is asked on #126; if it disagrees, the Xe3-LPG defaults go off again.
+
+- **2026-12-08, `ARC_MOE_RG_TH=8`: moe_rg's tile in two halves (opt-in, bit for bit)** (`zero/kernels/decode_moe.cl`
+  `RG_TH`; `zero/gemm/kind_defaults.h` `moe_rg_th`; `zero/gemm/strategies/expert.h` `moe_rg_th`):
+  - Before: the 16-lane moe_rg held its 16 slots' sums for the whole row. With the users' compiler (ocloc 26.40, 256
+    registers, the default 4 tokens a step) the 32-byte-register kinds spilled in many expert types: arl-h (the 140T) up
+    to 28 scratch messages (IQ4_XS, IQ2_S, IQ3_S, IQ3_XXS among them), dg2-g10 (the A770) up to 92, mtl-h up to 94.
+    Smaller steps (2 / 1 tokens) moved the spills between types without removing them.
+  - After, with `ARC_MOE_RG_TH=8`: the tile in two halves of 8 slots, each over the whole row; half the sums live, the
+    weights decoded twice. Every type with and without XCACHE: 0 scratch messages on arl-h, dg2-g10 and mtl-h, but mtl-h
+    Q4_1 (10 -> 189). Xe-LP (tgllp) spills with both forms.
+  - Bit for bit: Qwen4 35B-A3B UD-IQ4_XS goldens with halves the same as without (precise 9B99C79E1BE920F6, fast
+    5AE479342CDF24CF, `--mtp` E096BC6D27E9B94B, `ARC_MOE_RG_KQ=0` A509AFA87F48CDF2, `ARC_MOE_RG_FOLD=1`; the emulated
+    XMX form's first-use check bit for bit for IQ4_XS and Q4_K).
+  - Speed, the laptop (Core Ultra 5 125H, whose driver builds the whole tile without a spill), Qwen4 UD-IQ4_XS precise
+    pp4096, A B B A: 16 slots 204.9 / 214.8 tok/s, halves 168.2 / 176.2: 18 % slower. So off by default on every kind;
+    a 140T and an A770 to measure it. With `ARC_MOE_RG_FOLD=1` too the laptop's driver spills (1,632 bytes, IQ4_XS).
+  - Memory: none.
+
+- **2026-12-08, Q4_K / Q5_K experts on XMX (`ARC_MOE_RG_XMX=1`, 16 lanes), and `ARC_MOE_RG_FOLD=1`: a two-pass
+  model's moe_rg in one launch (opt-in)** (`zero/kernels/decode_moe.cl` `RG_MIN` under `RG_XMX`, `-DRG_Q2A` /
+  `-DRG_Q2S`; `zero/xe2/engine_moe_xw.h` `rgx_type`; `zero/gemm/strategies/expert.h` `moe_rg`):
+  - Before: moe_rg's XMX form took only the types with one scale per 32 values. In Unsloth's UD files a Q4_K down
+    projection (Qwen4 35B-A3B UD-IQ4_XS: every layer) kept the whole layer off XMX: with `ARC_MOE_RG_KQ=1` a B60's
+    Qwen4 prompt ran its experts on DP4a moe_rg. And a two-pass model (Qwen4) launched moe_rg twice a matrix (the
+    values, then their residual) plus `moe_gelu_mul`: 7 launches a layer against the per-tile kernels' 2 (the launch
+    budget's Qwen4 row, 1,688 -> 1,888 at a 512 chunk).
+  - After:
+    - Q4_K / Q5_K on 16-lane XMX where `ARC_MOE_RG_KQ` sends them to moe_rg: the integer sums as DPAS, and the mins'
+      activation sums as a DPAS against ones (every column gets the row's sum); the float steps are the DP4a form's.
+      Not on 8-lane XMX (Alchemist, the 140T): those keep DP4a moe_rg.
+    - `ARC_MOE_RG_FOLD=1`: both passes in one launch, each weight block decoded once for both, each pass's sums kept
+      apart and added at the store as the two launches did; and silu(gate) x up in the up pass's store. 7 launches a
+      layer -> 3 where all three matrices take it. Not Q4_K / Q5_K (their folded DP4a form, the XMX
+      form's first-use reference, spills on ptl-h) nor the 8-lane XMX form.
+    - Under `ARC_MOE_RG_XEMU` (the DPAS emulated, a test) a launch per 16 experts: the laptop's GPU was reset once in
+      a whole-chunk emulated launch of the folded Q4_K check, with the bug below.
+    - Fixed in review: the DP4a Q4_K / Q5_K branch named its activation sum `ps`, shadowing the pass index, so
+      `res[ps]` was written out of bounds (the default path on Xe-LPG and Alchemist; the laptop's compiler gave the
+      right logits by chance). Renamed; the out-of-bounds write may be what reset the GPU.
+  - Accuracy: **bit for bit**. `--dump-logits` on the golden prompt (`--chunk 512 --n 16`), the laptop: precise
+    9B99C79E1BE920F6, fast 5AE479342CDF24CF, `--mtp` E096BC6D27E9B94B with the defaults and with
+    `ARC_MOE_RG_FOLD=1`. The XMX forms emulated (`ARC_NO_SG8=1 ARC_MOE_RG_XMX=1 ARC_MOE_RG_XEMU=1`, with and without
+    the fold): the first-use checks "the same results as DP4a bit for bit" for IQ4_XS and Q4_K, precise
+    9B99C79E1BE920F6.
+  - Registers, ocloc 26.40, scratch messages: the XMX forms of IQ4_XS / Q4_K / Q5_K, with and without the fold and
+    the expert cache, 0 on bmg-g21 and ptl-h. The DP4a Q4_K / Q5_K form (the default on Xe-LPG and
+    Alchemist) 0 on mtl-h / arl-h / dg2-g10 / bmg-g21 / ptl-h, with and without the expert cache; folded 0 there but
+    ptl-h 34-37: not used. (With the shadowing bug: 68-168 folded on every kind.)
+  - Speed, the laptop (DP4a, Qwen4 UD-IQ4_XS precise, pp512, `--prof`): the fold made the IQ4_XS gate / up 829 ->
+    1,764 ms (200 -> 80 launches), so it stays opt-in; the XMX forms cannot be timed on the laptop. The B60 / B70
+    owners to measure: `ARC_MOE_RG_KQ=1 ARC_MOE_RG_XMX=1`, with and without `ARC_MOE_RG_FOLD=1`, pp4096 / pp16384.
+  - Memory: none.
+  - Found on the way, already on main: moe_rg's DP4a form spills on ocloc 26.40 for several types and kinds (IQ4_XS
+    on mtl-h 64 / arl-h 8 / dg2-g10 with the expert cache 58; IQ2_S, IQ3_S, IQ3_XXS on arl-h and dg2-g10), at every
+    step size on some; queued (a step size per GPU kind).
 
 - **2026-12-08, attn_fa (Qwen4 / Flash Next's precise mode) at 2 q heads a sub-group on the 140T and Alchemist, 1 on
   Xe-LP: their spill gone** (`zero/gemm/kind_defaults.h` `kAttnXeLPGPlus`, `kAttnDp4a`, `kAttnXeLP`, `kAttnXeLPG`):
@@ -3435,6 +4967,16 @@ That property is what every speed change is held to:
 | before 10-10 | Gemma 4: one int8 scale per 64 dims for q/K/V instead of per row | code KL 0.23 with flipped predictions | **0.018** | accuracy fix (Gemma's attention 1.5-1.8x slower) |
 
 ### What did not pay off (kept out on purpose)
+
+- The RAM tier's prompt rule per request ("epoch", 2026-12-09, #123): a full tier on a prompt chunk would evict its
+  oldest record demoted by an earlier request and drop the demotion only when every record is this request's, so a
+  repeated or new prompt could refresh the tier. `bench/xtrace_sim --tier` (`--repeat N`, `--relabel` added for it), the
+  laptop's Qwen3.6 35B trace (15K-token prompt in chunks of 2,048, 256 tokens), SSD records read, the rule before
+  `ARC_XTIER_SCAN` / today's scan / epoch: tier 0.63, one prompt 17,398 / 10,242 / 10,496; the same prompt twice
+  28,654 / 13,996 / 16,434; two different prompts 28,843 / 14,402 / 16,627; three times 39,910 / 17,765 / 22,372.
+  Tier 0.30: 24,845 / 20,535 / 20,758; 47,707 / 38,912 / 40,231; 47,838 / 39,047 / 40,299; 70,569 / 57,289 / 59,704.
+  Scan is best in every pattern: generation's oldest-first eviction turns the tier over between requests, and
+  evicting during a prompt's sweep only re-reads. Not built in the engine.
 
 - Every Q4_K / Q5_K one-token GEMV through `gemv_v` by default (2026-11-26): bit-identical, but 2-5 % slower than
   `gemv` for the 4B's Q4_K gate / up and the 9B's Q4_K down / qkv on the 125H. `gemv`'s reads, not its decode, set its

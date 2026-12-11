@@ -3,7 +3,6 @@
 // Used to measure how close inferzero and llama.cpp are to the unquantized-activation result.
 // usage: ref_forward model.gguf 1,2,3|@ids_file [out_logprobs_file|-] [compare_logprobs_file]
 #include "../src/gguf.h"
-#include "../src/autoround_revision.h"
 #include "../src/quants.h"
 #include <cmath>
 #include <cstdio>
@@ -74,8 +73,6 @@ static void open_package(const std::string& gguf) {
   if (!PX->f) { zlog::eprintf("cannot open %s\n", path.c_str()); exit(1); }
   struct { uint32_t magic, version; uint64_t fp, layers, experts, bytes; } h{};
   if (fread(&h, sizeof h, 1, PX->f) != 1 || h.magic != 0x58435241u) { zlog::eprintf("not an expert file: %s\n", path.c_str()); exit(1); }
-  try { check_autoround_expert_revision(*F, h.fp); }
-  catch (const std::exception& e) { zlog::eprintf("%s\n", e.what()); fclose(PX->f); PX->f = nullptr; exit(1); }
   PX->layers.resize(h.layers);
   if (fread(PX->layers.data(), sizeof(PackExperts::Layer), h.layers, PX->f) != h.layers) { zlog::eprintf("short expert file header\n"); exit(1); }
   zlog::eprintf("ref_forward: experts from the package's expert file %s\n", path.c_str());
@@ -88,11 +85,6 @@ static void gguf_sb(uint32_t type, const uint8_t* src, uint8_t* dst) {
       dst[17 * b] = src[b];
       memcpy(dst + 17 * b + 1, src + 8 + 16 * b, 16);
     }
-    return;
-  }
-  if (type == GGML_AR4_128) {
-    memcpy(dst, src, 2); memcpy(dst + 2, src + 4, 64);
-    memcpy(dst + 66, src + 2, 2); memcpy(dst + 68, src + 68, 64);
     return;
   }
 
@@ -1610,7 +1602,10 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc < 3) { zlog::eprintf("%s", usage); return 1; }
-  GgufFile f(argv[1]);
+  std::unique_ptr<GgufFile> fp;
+  try { fp = std::make_unique<GgufFile>(argv[1]); }  // (a file that cannot be read: its reason, not an abort)
+  catch (const std::exception& e) { zlog::eprintf("ref_forward: %s\n", e.what()); return 1; }
+  GgufFile& f = *fp;
   F = &f;
   A = f.get_str("general.architecture");
   open_package(argv[1]);

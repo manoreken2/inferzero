@@ -1116,10 +1116,16 @@ static void files_api(const HttpRequest& rq, HttpResponse& rs) {
       if (q("download")) {
         // (the name as it is on disk: on Linux it may hold a quote, CR or LF, which would end the header and start
         //  another one; those, other control bytes and the backslash become '_', audit 2026-11-18)
-        std::string nm = i.name;
-        for (char& ch : nm)
-          if ((unsigned char)ch < 0x20 || ch == 0x7f || ch == '"' || ch == '\\') ch = '_';
-        rs.extra += "Content-Disposition: attachment; filename=\"" + nm + "\"\r\n";
+        // A header's bytes are read as Latin-1, so a UTF-8 name (a Chinese title) arrived as "AI____...": the name
+        // also as filename*=UTF-8'' percent-encoded (RFC 6266 / 5987), which browsers take first, and an ASCII
+        // filename for the rest, every other byte '_' (as the transcripts' download, server_whisper.h; issue #158)
+        std::string ascii, enc;
+        for (unsigned char c : i.name) {
+          ascii += (c >= 0x20 && c < 0x7F && c != '"' && c != '\\') ? (char)c : '_';
+          if (isalnum(c) || c == '-' || c == '_' || c == '.') enc += (char)c;
+          else { char b[4]; snprintf(b, sizeof b, "%%%02X", c); enc += b; }
+        }
+        rs.extra += "Content-Disposition: attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + enc + "\r\n";
       }
       // (a page or drawing the model wrote, opened at its own address: its scripts must not run as this server's page,
       //  which can drive the tools and the remote access settings. mime_of gives these text/plain with nosniff, so they

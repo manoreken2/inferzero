@@ -3,7 +3,8 @@
 //
 // The output projections' partial sums meet in host memory: GPUs that cannot reach each other's memory all reach
 // pinned host memory of the one context. Which way is chosen from the driver, not the OS (choose_sums: peer access
-// reported and the direct copy timed at least 0.8x the host's; ARC_TP_P2P overrides); in practice Windows takes host
+// reported and the direct copy timed at least as fast as the host's, 0.98x on B-series; never on Alchemist unless
+// ARC_TP_P2P=1, #156; ARC_TP_P2P overrides); in practice Windows takes host
 // memory (its B60s report no peer access, docs/multi-gpu.md) and Linux can take P2P. Each shard copies its
 // part there, waits for its GPU, meets the others at a barrier, then adds every shard's part to its residual stream
 // in rank order (the same float sum on every GPU, so their x_ stay identical). Parts alternate between two halves of
@@ -53,6 +54,15 @@ struct TpComm {
   std::vector<char*> inbox;
   size_t half_b = 0;
   std::vector<int> half;   // per shard: the half its next part goes to
+  std::vector<float> mtp_max;
+  std::vector<int> mtp_id, vocab_start;
+  // The split MTP draft step (Engine::mtp_draft_split): GPU 0 runs the MTP layer and publishes its last row here
+  // (n_embd floats, host memory); every shard applies its slice of the head, then the per-shard max / id / sum of
+  // exponentials meet in mtp_max / mtp_id / mtp_den and GPU 0 publishes stop / continue in mtp_ctl.
+  std::vector<double> mtp_den;
+  std::vector<float> mtp_row;
+  int mtp_ctl = 0;
+  bool mtp_on = false;  // (GPU 0 loaded the MTP layer: set once after the load; false = copy drafting only)
   std::atomic<int> arrived{0}, gen{0};
   // GPU-side sums (ARC_TP_DEVSYNC=1, 2026-11-18; direct sums of a generated token, tp_reduce_at): no host wait and no
   // host barrier per sum. Every GPU k holds sem[k][s], one 64-byte slot per sender s in its own memory: the number of the
@@ -854,6 +864,54 @@ inline void Engine::tpo_abandon() {
   } catch (...) {  // (a destructor's caller: the pass's own error goes on)
   }
 }
+// The MTP row GPU 0 made, in mtp_row_scratch_ (n_embd floats), to every shard's scratch through TpComm's host memory.
+inline void Engine::mtp_row_exchange(bool publish) {
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank;
+  if (publish) memcpy(c.mtp_row.data(), mtp_row_scratch_.data(), (size_t)hp.n_embd * 4);
+  c.barrier(r);
+  if (!publish) memcpy(mtp_row_scratch_.data(), c.mtp_row.data(), (size_t)hp.n_embd * 4);
+  c.barrier(r);  // (GPU 0 writes the next row only after every shard copied this one)
+}
+// Called right after mtp_global_argmax (c.mtp_max[r] is this slice's max). Every shard publishes its slice's sum of
+// exponentials; GPU 0 combines them into the chosen token's global probability and publishes stop (1) or continue (0).
+inline bool Engine::mtp_stop_agree(float local_max, double local_den) {
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank;
+  c.mtp_max[r] = local_max;
+  c.mtp_den[r] = local_den;
+  c.barrier(r);
+  if (r == 0) {
+    float gmax = -INFINITY;
+    for (int j = 0; j < c.n; ++j) gmax = std::max(gmax, c.mtp_max[j]);
+    double Z = 0;
+    for (int j = 0; j < c.n; ++j) Z += c.mtp_den[j] * std::exp((double)c.mtp_max[j] - (double)gmax);
+    c.mtp_ctl = 1.0 / Z < opt.mtp_min_p ? 1 : 0;  // (the chosen token's probability: its logit is the global max)
+  }
+  c.barrier(r);
+  const bool stop = c.mtp_ctl != 0;
+  c.barrier(r);  // (GPU 0 sets the flag again only after every shard read it)
+  return stop;
+}
+inline int Engine::mtp_global_argmax(float local_max, int local_id, bool reduced) {
+  if (!tp_on() || opt.tp_size <= 1 || !tp_) return local_id;
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank;
+  const int id = local_id + (reduced ? 0 : c.vocab_start[r]);
+  c.mtp_max[r] = local_max;
+  c.mtp_id[r] = id;
+  c.barrier(r);
+  float best = -INFINITY;
+  int token = -1;
+  for (int k = 0; k < c.n; ++k) {
+    const float value = c.mtp_max[k];
+    const int candidate = c.mtp_id[k];
+    if (value > best || (value == best && (token < 0 || candidate < token))) best = value, token = candidate;
+  }
+  c.barrier(r);
+  return token;
+}
+
 inline void Engine::tpo_loop() {
   TpOverlap& o = *tpo_;
   TpComm& c = *tp_;
@@ -920,6 +978,28 @@ inline void Engine::tpo_free() {
   tpo_ = nullptr;
 }
 
+// A split model that gave up on a GPU outside serverz (runz, the tools): the process ends, with the error said and
+// gpufail's code 5. The threads given up on are left running (detached at shutdown), and the way out after the error
+// could block on them: catduckgnaf's B50, ARC_TP_OVERLAP=1 under ARC_TP_SIM=1 --gpus 3, said "given up on" and spun
+// at 215 % CPU for 11 minutes without exiting (#131, 2026-12-10). The call's error still goes to its caller, which
+// says it and returns (runz's main ends at once when tp_gave_up() is set); if the process is still here 20 s later,
+// it ends from here. serverz keeps running: its split model is broken until loaded again, and the request gets the
+// error.
+inline std::atomic<bool>& tp_gave_up() {
+  static std::atomic<bool> v{false};
+  return v;
+}
+inline void tp_gave_up_exit() {
+  if (tp_gave_up().exchange(true)) return;
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(20));
+    LOG_ERR("inferzero: the split model gave up on a GPU and the process did not end within 20 s: ended here\n");
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(gpufail::Other);
+  }).detach();
+}
+
 // N shards of one model, each on its own GPU and thread; forward() runs them together and joins their logits.
 class TpEngine {
  public:
@@ -936,6 +1016,37 @@ class TpEngine {
   TpEngine& operator=(const TpEngine&) = delete;
   int gpus() const { return n_; }
   Engine& shard(int r) { return *shards_[r]; }
+  // A shard whose GPU cannot hold its part (Engine::fits_share, as one GPU's and a layer split's stage are checked):
+  // one line each, empty when every shard fits. The split falls back to one GPU only when an allocation fails, and on
+  // Windows one past the card's memory succeeds (WDDM pages it to RAM): manoreken2's four B60s on a 1 TB box took
+  // every --ctx given without a word (#131, 2026-12-10). Under ARC_TP_SIM every shard is on the one GPU: each is
+  // checked against 1 / N of its share and of the driver's part, as --ctx auto counts there (engine.h), with no context
+  // suggested (max_fitting_ctx counts a whole GPU).
+  std::vector<std::string> fit_warnings() {
+    std::vector<std::string> out;
+    const bool sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0;
+    struct Back {  // (device_mem reads the thread's GPU: restored even if a string throws)
+      zrt::Dev* s;
+      ~Back() { zrt::cur = s; }
+    } back{zrt::cur};
+    const double GiB = 1073741824.0;
+    for (int r = 0; r < n_; ++r) {
+      zrt::cur = zrt::devs[r];
+      const Engine& e = *shards_[r];
+      const double share = (double)e.device_mem() / (sim ? n_ : 1), slack = Engine::driver_slack() / (sim ? n_ : 1);
+      if (sim ? (double)e.gpu_bytes <= share - (e.host_weight_bytes() > 0 ? 0.0 : slack) : e.fits_share()) continue;
+      const int fit = sim ? 0 : e.max_fitting_ctx();
+      const std::string hint = sim ? "ARC_TP_SIM: every part on one GPU"
+                               : fit > 0 ? "this GPU fits --ctx " + std::to_string(fit) + "; --ctx auto takes the smallest over the GPUs"
+                                         : "no context fits this GPU: more GPUs, or a smaller model";
+      char b[512];
+      snprintf(b, sizeof b, "does not fit on GPU %d (its part of the tensor split): %.2f GiB of its %.2f GiB share less %.1f "
+                            "for the driver for a context of %d; expect paging there and far lower speeds (%s)",
+               r, e.gpu_bytes / GiB, share / GiB, slack / GiB, e.ctx, hint.c_str());
+      out.push_back(b);
+    }
+    return out;
+  }
   TpComm& comm() { return comm_; }
   int vocab() const { return (int)logits_.size(); }
   // Feeds tokens on every shard; the full vocabulary's logits of the last one (each shard's rows in rank order).
@@ -962,6 +1073,15 @@ class TpEngine {
   void reset() {  // (the bound slot)
     run_all([&](int r) { shards_[r]->reset(); });
     std::fill(comm_.half.begin(), comm_.half.end(), 0);
+  }
+  // runz --spill-scan's depth pass: every shard reset, its context buffers zeroed (Engine::zero_context) and its
+  // position set to p, so the next pass runs the forms past p's depth with finite values (#131 item 5)
+  void at_position(int p) {
+    reset();
+    run_all([&](int r) {
+      shards_[r]->zero_context();
+      shards_[r]->pos = p;
+    });
   }
   // serverz --gpus: shard 0 becomes the server's engine, its state-changing calls mirrored on the other shards
   // (zero/mgpu/tp_mirror.h); call before the first request
@@ -1025,6 +1145,52 @@ class TpEngine {
   int batch_rows() const { return shards_[0]->batch_rows(); }
   bool batch_ok() const { return shards_[0]->batch_ok(); }
   void bind(int s) { run_all([&](int r) { shards_[r]->bind(s); }); }
+  // One drafting step on every shard (runz --spill-scan): a token forwarded, mtp_draft, the verification pass of the
+  // drafts, verify_done(0). Every shard makes the same calls, as they meet at the barriers. Only when GPU 0 placed the
+  // MTP layer (mtp_drafting()); returns the number of drafts made.
+  bool mtp_drafting() const { return comm_.mtp_on; }
+  // runz --gpus N --mtp: one speculative step. Every shard drafts (the same drafts: GPU 0's MTP row, the head slices'
+  // agreed tokens, or copy drafting from `hist`) and runs the verification pass of [tok, drafts]. Returns the T = 1 +
+  // drafts rows of the full vocabulary's logits, each shard's slice in rank order (as TpMirror joins them).
+  const std::vector<float>& draft_verify(int tok, int max_drafts, const std::vector<int>* hist, std::vector<int>& drafts,
+                                         bool& copied) {
+    std::vector<std::vector<int>> d(n_);
+    run_all([&](int r) {
+      Engine& s = *shards_[r];
+      d[r] = s.mtp_draft(tok, max_drafts, hist);
+      s.verify(tok, d[r]);  // (no drafts: the one row of the token itself, as the one-GPU loop)
+    });
+    for (int r = 1; r < n_; ++r)
+      if (d[r] != d[0]) throw std::runtime_error("--gpus: the shards drafted different tokens");
+    drafts = d[0];
+    copied = shards_[0]->last_draft_copied();
+    const size_t V = logits_.size(), T = 1 + drafts.size();
+    if (batch_logits_.size() < V * T) batch_logits_.resize(V * T);
+    size_t at = 0;
+    for (int r = 0; r < n_; ++r) {
+      const size_t per = (size_t)shards_[r]->n_logits();
+      const std::vector<float>& l = shards_[r]->spec_rows_host();
+      for (size_t b = 0; b < T; ++b) std::copy(l.begin() + b * per, l.begin() + (b + 1) * per, batch_logits_.begin() + b * V + at);
+      at += per;
+    }
+    return batch_logits_;
+  }
+  void verify_done_all(int accepted) {
+    run_all([&](int r) { shards_[r]->verify_done(accepted); });
+  }
+  int draft_step(int tok, int max_drafts) {
+    std::vector<int> n(n_, 0);
+    run_all([&](int r) {
+      Engine& s = *shards_[r];
+      s.forward(&tok, 1);
+      const std::vector<int> d = s.mtp_draft(tok, max_drafts);
+      n[r] = (int)d.size();
+      if (d.empty()) return;
+      s.verify(tok, d);
+      s.verify_done(0);
+    });
+    return n[0];
+  }
   // One generation step of several slots (row b: the next token of slots[b]), as Engine::forward_batch: a step's sums
   // carry B rows for the latency of one. Returns B rows of the full vocabulary's logits.
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
@@ -1056,6 +1222,10 @@ class TpEngine {
     zlog::eprintf("inferzero: %d GPUs%s\n", n, sim ? " (ARC_TP_SIM: all on GPU 0)" : "");
     comm_.n = n;
     comm_.half.assign(n, 0);
+    comm_.mtp_max.assign(n, -INFINITY);
+    comm_.mtp_id.assign(n, -1);
+    comm_.mtp_den.assign(n, 0.0);
+    comm_.vocab_start.assign(n, 0);
     comm_.wait_ms.assign(n, 0.0);
     comm_.reduces.assign(n, 0);
     // (5 s to an hour: a huge value made the nanoseconds' cast below undefined, self audit MG5)
@@ -1124,6 +1294,11 @@ class TpEngine {
                                  (shards_[r]->w8_resident ? "resident" : "just-in-time") + ", chunk " +
                                  std::to_string(shards_[r]->max_chunk) + ", ctx " + std::to_string(shards_[r]->ctx) +
                                  "): give --budget, --chunk and --ctx");
+    for (int r = 1; r < n; ++r) comm_.vocab_start[r] = comm_.vocab_start[r - 1] + shards_[r - 1]->n_logits();
+    comm_.mtp_on = e0.mtp_placed();
+    for (int r = 0; r < n; ++r) shards_[r]->mtp_split_on_ = comm_.mtp_on;
+    comm_.mtp_row.assign((size_t)e0.hp.n_embd, 0.0f);
+    if (o.mtp) zlog::eprintf("inferzero: MTP drafting on the split: %s\n", comm_.mtp_on ? "on (the MTP layer is on GPU 0)" : "off (copy drafting only)");
     comm_.slot_floats = (size_t)e0.max_chunk * e0.hp.n_embd;
     zrt::oom_throws = true;
     try {
@@ -1295,7 +1470,7 @@ class TpEngine {
   }
   // How the sums cross between GPUs on this machine, from its links timed once here (16 MB copies, one GPU at a time):
   // through pinned host memory, which every GPU reaches, or straight into the other GPUs' memory (TpComm::p2p) when
-  // the driver reports peer access between every pair and the slowest direct copy is at least 0.8x the slowest
+  // the driver reports peer access between every pair and the slowest direct copy is at least as fast as the slowest
   // direction of the host links. Both, and the choice, go to the log. (Why direct wins at equal links: through host
   // memory a GPU's kernels read the other GPUs' parts across PCIe while they compute; direct, they read their own
   // memory. Two Pro B60s at 14.1 GB/s direct and 14.2 through host, issue #17: the 27B's 4K prompt 1,384-1,442 ->
@@ -1314,12 +1489,28 @@ class TpEngine {
     const int want = prompt_only ? 1 : e && *e ? atoi(e) : -1;
     std::vector<int> all;
     for (int r = 0; r < n; ++r) all.push_back(r);
+    // (the GPUs' kinds: Alchemist takes the direct path only when asked; the tolerance below and the prompt-only split
+    //  apply only where an owner measured them)
+    bool alch = false, all_b = n > 0, any_hpc = false;
+    for (int r = 0; r < n; ++r) {
+      const gemm::Kind k = zrt::kind_for(zrt::devs[r]->dev);
+      alch = alch || k == gemm::Kind::XeHPG;
+      all_b = all_b && k == gemm::Kind::Xe2HPG;
+      any_hpc = any_hpc || k == gemm::Kind::XeHPC;
+    }
+    // (Alchemist, 2026-12-10: two A770s on Linux (xe, compute runtime 26.05) reset the whole host, no kernel log, in
+    //  the kernel warm-up the first time the split took the direct path, chosen by the 0.8x rule at 9.3 GB/s direct
+    //  against 10.9 through host memory; with ARC_TP_P2P=0 stable on 26.05 and 26.09; llama.cpp's Vulkan row split
+    //  reset that host too, #156. So there neither the direct path nor its timing copies unless ARC_TP_P2P=1 / =prompt)
+    const bool alch_off = alch && want != 1 && !sim;
     bool peer = sim || zeDeviceCanAccessPeer != nullptr;
     for (int i = 0; i < n && peer && !sim; ++i)
       for (int j = 0; j < n && peer; ++j) {
         uint8_t v = 0;
         if (i != j && (zeDeviceCanAccessPeer(zrt::devs[i]->dev, zrt::devs[j]->dev, &v) != ZE_RESULT_SUCCESS || !v)) peer = false;
       }
+    const bool peer_reported = peer;
+    if (alch_off) peer = false;  // (no direct copy at all, the timing's included)
     // the links, timed (not under ARC_TP_SIM: one GPU's copies to itself say nothing)
     const size_t tb = std::min((size_t)16 << 20, (size_t)2 * n * comm_.slot_floats * 4);
     std::vector<char*> tmp(n, nullptr);
@@ -1386,13 +1577,18 @@ class TpEngine {
       }
       zlog::eprintf("%s\n", line.c_str());
     }
-    bool use = want == 1 ? peer : want == 0 ? false : (peer && timed && direct >= 0.8 * host);
+    // (by the links: direct only when it times at least as fast as host memory (#156, 2026-12-10; before, 0.8x). The
+    //  one tolerance, 0.98 on B-series pairs, is an owner's run: two Pro B60s at 14.1 GB/s direct against 14.2, issue
+    //  #17, the 27B's 4K prompt 1,384-1,442 -> 1,578-1,630 tok/s, generation 36.1 -> 37.8)
+    const double tol = all_b ? 0.98 : 1.0;
+    bool use = want == 1 ? peer : want == 0 ? false : (peer && timed && direct >= tol * host);
     // (by the links, 2026-11-19: direct between 0.5 and 0.8 of host memory takes the prompt's sums direct and leaves
     //  generated tokens' in host memory, ARC_TP_P2P=prompt's split. hibagus's 4 Max 1550 stacks, 31 GB/s direct
     //  against 46 (0.67), 27B, 5 rounds: 512-token prompt 2,204-2,239 (host) -> 2,676-2,697 tok/s, generation 47.0-47.2
-    //  -> 46.8-47.3 (=1 had 44.8-45.1); the logits the same either way. Below 0.5 of host memory: host memory, as before)
+    //  -> 46.8-47.3 (=1 had 44.8-45.1); the logits the same either way. Below 0.5 of host memory: host memory, as before.
+    //  Since 2026-12-10 (#156) on Max stacks only, where it was measured)
     bool prompt_auto = false;
-    if (want < 0 && !use && peer && timed && direct >= 0.5 * host) use = prompt_auto = true;
+    if (want < 0 && !use && peer && timed && any_hpc && direct >= 0.5 * host) use = prompt_auto = true;
     // (ARC_TP_DEVSYNC=1 needs the direct path for generated tokens: with the link check alone, a host path measured
     //  faster sent them through host memory and DEVSYNC did nothing; hibagus's 27B on 2 B70s was on in 2 of 3 runs
     //  (#90). A generated token's sums are small and latency-bound, so set, they go direct where the GPUs can reach
@@ -1408,6 +1604,9 @@ class TpEngine {
     std::string why;
     char b[160];
     if (want == 0) why = "ARC_TP_P2P=0";
+    else if (alch_off)
+      why = peer_reported ? "Alchemist: direct sums only with ARC_TP_P2P=1, after a host reset on two A770s (#156)"
+                          : "the driver reports no peer access between them";
     else if (refused) why = "peer access reported, but a direct copy was refused";
     else if (!peer) why = zeDeviceCanAccessPeer ? "the driver reports no peer access between them" : "this Level Zero has no peer query";
     else if (want == 1) why = sim ? "ARC_TP_P2P=1, ARC_TP_SIM" : "ARC_TP_P2P=1";
@@ -1601,6 +1800,7 @@ class TpEngine {
               " (it hangs?); restart (or load the model again)"));
           zlog::eprintf("inferzero: GPU %d does not answer: given up on\n", r);
         }
+      if (!comm_.served) tp_gave_up_exit();  // (runz and the tools: the process ends, below)
       pending_ = 0;
       comm_.fault = true;
       broken_ = true;
@@ -1808,15 +2008,15 @@ inline void TpMirror::finish() {
       std::copy(s.begin(), s.begin() + per, l.begin() + at);
       at += per;
     }
-  } else if (g_ == kBatch) {
-    std::vector<float>& l = e.batch_logits_host_;
+  } else if (g_ == kBatch || g_ == kSpecLogits) {
+    std::vector<float>& l = g_ == kBatch ? e.batch_logits_host_ : e.spec_logits_host_;
     const size_t n0 = (size_t)e.n_logits(), B = (size_t)rows_;
     if (l.size() < V * B) l.resize(V * B);
     for (size_t b = B; b-- > 0;) memmove(&l[b * V], &l[b * n0], n0 * 4);  // (rows of n0 -> rows of V, last first)
     size_t at = n0;
     for (int r = 1; r < t.gpus(); ++r) {
       const size_t per = (size_t)t.shard(r).n_logits();
-      const std::vector<float>& s = t.shard(r).batch_logits_host();
+      const std::vector<float>& s = g_ == kBatch ? t.shard(r).batch_logits_host() : t.shard(r).spec_logits_host_;
       for (size_t b = 0; b < B; ++b) std::copy(s.begin() + b * per, s.begin() + (b + 1) * per, l.begin() + b * V + at);
       at += per;
     }

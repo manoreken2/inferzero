@@ -111,7 +111,11 @@
 //  prompt chunk, 2026-12-07), and 102 -DACT32 at TP 8 89. TP 8 / 4 spill nothing. Each token's sums keep their terms
 //  and order, so the results are the same bit for bit. -DW8M_TP_KEEP (the host, on the kinds with 64-byte registers,
 //  where they never spilled): the former TP below)
-#if SC32
+// (MOE_TILES, the two-pass down's expert tile, TP 2: at TP 4 103 / 102 spilled 132 / 115 scratch messages on mtl-h and
+//  128 / 97 on arl-h at 256 registers, TP 2 none (ocloc 26.40, 2026-12-09); the same sums, bit for bit)
+#if defined(MOE_TILES)
+#define TP 2
+#elif SC32
 #define TP 8
 #elif defined(ACT32)
 #define TP 4
@@ -179,8 +183,13 @@ inline float gemm_situ(float g, float u) {
 #else
 #define GEMM_SITU_ARG
 #endif
-#if defined(MOE_TILES) && (TM != 16 || HAS_MIN || !defined(ACT32))
-#error "MOE_TILES needs TM 16, -DACT32 and a weight layout without mins"
+// (MOE_TILES with mins, 102 / 103, 2026-12-09: a two-pass model's Q4_K / Q5_K down projection, the per-16 sums gathered
+//  per lane by its slot as the scales are (moe_quant -DMSUM); DP4a only, no XMX check covers that tile)
+#if defined(MOE_TILES) && (TM != 16 || !defined(ACT32))
+#error "MOE_TILES needs TM 16 and -DACT32"
+#endif
+#if defined(MOE_TILES) && HAS_MIN && defined(XMX)
+#error "MOE_TILES with mins: DP4a only"
 #endif
 
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -379,10 +388,18 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       int b0[TMV], b1[TMV], b2[TMV], b3[TMV];
 #pragma unroll
       for (int v = 0; v < TMV; ++v) {
+#ifdef MOE_TILES  // (moe_quant -DMSUM's [K / 64][M][4]: the lane's slot's four sums in one 8-byte read)
+        const ushort4 q4 = vload4(0, absum + (((size_t)s * 4 + j) * M + tokl) * 4);
+        b0[v] = (short)q4.s0;
+        b1[v] = (short)q4.s1;
+        b2[v] = (short)q4.s2;
+        b3[v] = (short)q4.s3;
+#else
         b0[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 0) * M + m0 + 16 * v);
         b1[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 1) * M + m0 + 16 * v);
         b2[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 2) * M + m0 + 16 * v);
         b3[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 3) * M + m0 + 16 * v);
+#endif
       }
 #endif
 #endif

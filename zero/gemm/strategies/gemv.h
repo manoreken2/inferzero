@@ -413,10 +413,14 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
   //  With 128 its two sets of sums and activations spill there (ocloc 26.24, dg2-g10 and mtl alike, scratch messages
   //  a thread: gemv Q5_K 36, Q3_K 35, Q6_K 23, Q2_K 12, Q4_K / Q8_0 6; gemv_v Q5_K / Q6_K 28; Qwen4's precise qkvz
   //  is Q5_K); with 256 none, and Q5_K's hot loop 716 -> 689 instructions. 16-lane GPUs' registers are twice as wide:
-  //  no spill, unchanged. The codebook types and 1-2 rows do not spill (but Q5_K at 2 rows, 3 messages: left). A
-  //  register file: bit-identical. ARC_GEMV_GRF=128 keeps 128 (2026-12-07, the 99 % row's step 3))
+  //  no spill, unchanged. The codebook types and 1 row do not spill. A register file: bit-identical. ARC_GEMV_GRF=128
+  //  keeps 128 (2026-12-07, the 99 % row's step 3))
+  // (and at 2 rows the types that spill there, ocloc 26.40 2026-12-09, scratch messages at 128: gemv Q5_K mtl-h 25,
+  //  arl-h / dg2-g10 3 (pengsolaris's 140T printed 64 bytes a thread, #127); Q4_K mtl-h 20; gemv_v Q6_K mtl-h 2.
+  //  None at 256, nor at 128 for Q8_0, Q2_K, Q3_K, Q6_K's gemv and the codebook types' gemv_v)
   static const bool grf128 = getenv("ARC_GEMV_GRF") && std::string(getenv("ARC_GEMV_GRF")) == "128";
-  g.grf256 = grf256 || (g.fused && cl_.sg8 && g.srows >= 4 && !grf128);
+  const bool two_spills = g.srows == 2 && (g.vk ? w.type == GGML_Q6_K : (w.type == GGML_Q4_K || w.type == GGML_Q5_K));
+  g.grf256 = grf256 || (g.fused && cl_.sg8 && (g.srows >= 4 || two_spills) && !grf128);
   // (ARC_GV_DEEP / ARC_GEMV_WIDE: 256 registers where their 128 form spills. ocloc 26.40, scratch messages at 128 with
   //  4 rows: the kinds with 32-byte registers (mtl-h / dg2-g10) GV_DEEP=4 25 / 0, =8 105 / 80, GEMV_WIDE=1 139 / 125;
   //  the 64-byte ones (bmg-g21 / bmg-g31 / lnl-m / ptl-h) none up to GV_DEEP=8 and GEMV_WIDE=2, GV_DEEP=16 23. At 256
@@ -457,6 +461,13 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   //  scratch messages a thread, 2 rows and 8 tokens 21-55; 16 or fewer none. Kept at 128 until a B60 / B70 MTP A B with
   //  ARC_GEMV_MT_GRF=256 decides: 128 measured faster for MTP there (2026-12-07, docs/spills.md))
   m.grf256 = gemv_mt_grf256();
+  // (the kind's gemv_mt_grf256_from / gemv_mt_v_grf256_from: the forms that spill at 128 built at 256 at once, not
+  //  twice through the rebuild; ARC_GEMV_MT_GRF=128 keeps 128 for an owner's A B)
+  {
+    static const char* e = getenv("ARC_GEMV_MT_GRF");
+    const int from = m.vk ? (m.fused ? 0 : gemm_defaults().gemv_mt_v_grf256_from) : gemm_defaults().gemv_mt_grf256_from;
+    if (from > 0 && m.rows * m.tb >= from && !(e && std::string(e) == "128")) m.grf256 = true;
+  }
   m.head = &w == &lm_head_;  // (its softcap in the epilogue, head_defs)
 }
 

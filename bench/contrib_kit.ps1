@@ -297,7 +297,7 @@ if ($SelfTest) {
   . ([scriptblock]::Create($fd.Extent.Text))
   $root = Split-Path $PSScriptRoot -Parent
   foreach ($c in @(@{ what = "the 125H's 4B (dense h8 mtp)"; a = "PCI id 0x7d55`nplatform `"Intel(R) OpenCL Graphics (integrated)`"`nmodel words: dense h8 mtp"
-                       in = @("defaults", "ARC_BATCH=0"); out = @("ARC_XCPU", "ARC_FN_PRECISE", "ARC_TP_P2P", "ARC_XBUF") },
+                       in = @("defaults", "defaults --mtp", "ARC_BATCH=0"); out = @("ARC_XCPU", "ARC_FN_PRECISE", "ARC_TP_P2P", "ARC_XBUF") },
                    @{ what = "a B60's 35B (moe moe_std)"; a = "PCI id 0xe211`nmodel words: moe moe_std"
                        in = @("defaults", "ARC_XCPU=0"); out = @("ARC_H8", "ARC_GEMV_GU", "ARC_FN_PRECISE", "ARC_MTP_VOCAB") })) {
     $gs = Get-SpillSets $c.a
@@ -540,6 +540,9 @@ function Get-SpillSets([string]$aOut) {
   $words = @()
   $mw = [regex]::Match("$aOut", '(?m)^model words: (.+?)\r?$')
   if ($mw.Success) { $words = @($mw.Groups[1].Value -split ' ' | Where-Object { $_ }) }
+  # (a model with MTP: the defaults with --mtp too, so the drafter's own forms are scanned: the scan loads the MTP head
+  #  only with --mtp, and a 140T owner's only spill warnings came from serverz --mtp; #127, #131 item 6)
+  if ($words -contains "mtp") { $sets["defaults --mtp"] = @{} }
   $swOk = $false
   try { . (Join-Path $root "scripts\launcher-switches.ps1"); $swOk = $words.Count -gt 0 } catch {}
   $st = @{ words = $words; pc = $pc; gpus = 1; drafting = ($words -contains "mtp"); choice = @{} }
@@ -613,7 +616,10 @@ function Invoke-SpillScan([string]$m, [string]$aOut) {
     #  so 18 sets on a 125H stay minutes, not an hour. The other sets --spill-dry: their passes' kernels made, not run)
     # (@(...) around it: a one-element array from $(if) comes out a string, and a splatted string broke gpu_guard's
     #  arguments: the defaults' run failed, "the value of argument name is not valid", 2026-12-01)
-    $sa = @(if ($s -eq "defaults") { "--spill-scan" } else { "--spill-scan", "--spill-depth", "0", "--spill-dry" })
+    # (the --mtp set runs its passes, without the depth pass (the defaults' run has those forms): the drafting passes
+    #  read the drafts back, so they are not made dry)
+    $sa = @(if ($s -eq "defaults") { "--spill-scan" } elseif ($s -eq "defaults --mtp") { "--spill-scan", "--spill-depth", "0", "--mtp" }
+            else { "--spill-scan", "--spill-depth", "0", "--spill-dry" })
     $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS $StepLimit -- $runz $m @sa 2>&1 | Out-String
     $code = $LASTEXITCODE
     $sum = [regex]::Match($o, '(?m)^spill-scan: (\d+ kernel forms .*?)\r?$')
@@ -622,7 +628,8 @@ function Invoke-SpillScan([string]$m, [string]$aOut) {
       #  slot, so the card's forms are still had; the Researcher's review)
       Add-Line "set $s : the scan failed (exit code $code); again without the depth pass and the second slot"
       foreach ($l in (($o -split "`r?`n") | Where-Object { $_.Trim() -and -not (Test-Dropped $_) } | Select-LastLines 4)) { Add-Line "  $($l.TrimEnd())" }
-      $sa2 = @("--spill-scan", "--spill-depth", "0", "--spill-no-batch") + @(if ($s -ne "defaults") { "--spill-dry" })
+      $sa2 = @("--spill-scan", "--spill-depth", "0", "--spill-no-batch") +
+             @(if ($s -eq "defaults --mtp") { "--mtp" } elseif ($s -ne "defaults") { "--spill-dry" })
       $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS $StepLimit -- $runz $m @sa2 2>&1 | Out-String
       $code = $LASTEXITCODE
       $sum = [regex]::Match($o, '(?m)^spill-scan: (\d+ kernel forms .*?)\r?$')

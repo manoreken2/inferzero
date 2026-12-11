@@ -613,19 +613,6 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
     }
     return;
   }
-  if (type == GGML_AR4_128) {
-    if (K % 128) throw std::runtime_error("AR4_128 row is not divisible by 128");
-    for (int b = 0; b < K / 128; ++b) {
-      const uint8_t* p = row + (size_t)b * 66;
-      const float d = fp16_to_f32(rd16(p));
-      for (int c = 0; c < 4; ++c) for (int j = 0; j < 16; ++j) {
-        const uint8_t q = p[2 + c * 16 + j];
-        out[b * 128 + c * 32 + j] = d * (float)((q & 15) - 8);
-        out[b * 128 + c * 32 + 16 + j] = d * (float)((q >> 4) - 8);
-      }
-    }
-    return;
-  }
   if (type == GGML_MXFP8) {  // blocks of 32: E8M0 scale, then 32 E4M3 (fn) codes
     for (int b = 0; b < K / 32; ++b) {
       const uint8_t* p = row + (size_t)b * 33;
@@ -782,15 +769,15 @@ inline void quantize_act_cpu(const float* x, int M, int K, int8_t* aq, float* as
 // "superblocks" by the GPU (144 / 72 bytes). A row whose K is not a multiple of 256 (Qwen3.8 Flash Next down
 // projections: K = 640) is padded to the next multiple with zero blocks (scale 0, dequantizing to zeros).
 inline bool is_small_block_type(uint32_t t) {
-  return t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 || t == GGML_AR4_128 || t == GGML_Q5_1 || t == GGML_NVFP4 ||
+  return t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 || t == GGML_Q5_1 || t == GGML_NVFP4 ||
          t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1;  // (since 2026-11-23, #88: on the GPU, no longer requantized to Q8_0 on the CPU)
 }
-// Types with a float scale per 32-block (their own block of 32, or AR4_128's per 128): decoded into the W8 GEMM's
+// Types with a float scale per 32-block (their own block of 32): decoded into the W8 GEMM's
 // native Q8_0 form (w8_variant 4), regrouped on the GPU (scales first), read by moe_rg. The kernels' list of the same
 // types: PER32 in zero/kernels/decode.cl. (Q5_1: kept in its GGUF layout on the GPU, each block requantized to int8
 // with its own scale as it is decoded, since the per-32 form has no offset: decode.cl decode32.)
 inline bool is_per32_type(uint32_t t) {
-  return t == GGML_Q8_0 || t == GGML_Q4_0 || t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 || t == GGML_AR4_128 ||
+  return t == GGML_Q8_0 || t == GGML_Q4_0 || t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 ||
          t == GGML_Q5_1 || t == GGML_NVFP4 || t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1;  // (NVFP4: its per-16 scales folded per 32, nvfp4_block32_w8; Q4_1 as Q5_1)
 }
 inline int padded_k(int K) { return (K + 255) / 256 * 256; }
@@ -807,7 +794,6 @@ inline void pad_small_block_rows(uint32_t type, const uint8_t* src, int N, int K
 
 inline bool is_w8_type(uint32_t t) {
   switch (t) {
-    case GGML_AR4_128:
     case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ2_XXS: case GGML_IQ2_XS:
     case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ4_XS: case GGML_Q8_0: case GGML_Q4_0:
     case GGML_IQ4_NL: case GGML_Q2_0: case GGML_MXFP4: case GGML_Q5_1: case GGML_NVFP4: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q8_1: return true;
@@ -876,12 +862,6 @@ inline void gpu_raw_sb(uint32_t type, const uint8_t* src, uint8_t* dst) {
       memcpy(dst + 4 * b, src + 36 * b, 4);
       memcpy(dst + 16 + 32 * b, src + 36 * b + 4, 32);
     }
-    return;
-  }
-  if (type == GGML_AR4_128) {
-    memcpy(dst, src, 2); memcpy(dst + 2, src + 66, 2);
-    memcpy(dst + 4, src + 2, 64); memcpy(dst + 68, src + 68, 64);
-    memset(dst + 132, 0, bp - 132);
     return;
   }
   if (type == GGML_Q4_0 || type == GGML_Q8_0 || type == GGML_IQ4_NL || type == GGML_Q2_0) {

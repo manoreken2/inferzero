@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -192,15 +194,72 @@ class Sampler {
     out = draw(c, k);
     return true;
   }
+  // A full row compacted on the CPU (#151), in the GPU's form: every token at or above a cut, and the touched()
+  // tokens' raw logits. sample_sparse() then gives sample()'s token and draws, or says it can't, for any cut. The cut:
+  // the largest raw logit of the tokens adjusted() leaves alone, less 40 T (sample()'s threshold is at or above it:
+  // the adjusted best is at least that maximum), raised with a top k to the (k + 1 + touched)-th largest raw logit,
+  // so at least k + 1 untouched tokens stay above it for sample_sparse's top-k rule. At T 0.7 the 40 T window alone
+  // held nearly the whole vocabulary (4.9 ms a token against sample()'s 2.3 on 248,320 tokens). Two passes reading
+  // the row (the first keeps the m largest in a small heap), without adjusted()'s copy. A NaN: incomplete. No top k
+  // (top_k < 0): incomplete at once, sample() on the full row as before (its window is the 40 T one, nearly the whole
+  // vocabulary: 32.9 against sample()'s 30.2 ms at T 1.5). Timed on the laptop, 248,320 logits, sample() / this +
+  // sample_sparse: top k 20, T 0.7 2.35 / 0.65 ms; top k 0 (256), top p 1.0, T 1.5 2.11 / 0.82 ms, with presence 1.0
+  // and 200 recent tokens 2.43 / 0.91 ms
+  void compact_row(const std::vector<float>& raw, const std::vector<int>& recent, SparseRow& s) {
+    const int V = (int)raw.size();
+    s.V = V;
+    s.cand.clear();
+    s.extra.clear();
+    s.complete = false;
+    if (V <= 0 || p_.temperature <= 0.0f || p_.top_k < 0) return;
+    const std::vector<int> tch = touched(recent, V);
+    const int k = p_.top_k > 0 ? std::min(p_.top_k, V) : std::min(256, V);
+    const size_t m = (size_t)k + 1 + tch.size();
+    std::vector<float>& h = cut_heap_;  // (a min-heap of the m largest raw logits)
+    h.clear();
+    float mu = -std::numeric_limits<float>::infinity();
+    bool nan = false, any = false;
+    size_t j = 0;
+    for (int i = 0; i < V; ++i) {
+      const float v = raw[(size_t)i];
+      if (m && (h.size() < m || v > h.front())) {
+        if (h.size() == m) {
+          std::pop_heap(h.begin(), h.end(), std::greater<float>());
+          h.back() = v;
+        } else {
+          h.push_back(v);
+        }
+        std::push_heap(h.begin(), h.end(), std::greater<float>());
+      }
+      if (j < tch.size() && tch[j] == i) { ++j; continue; }
+      nan = nan || std::isnan(v);
+      if (v > mu) mu = v;
+      any = true;
+    }
+    if (nan || !any || !std::isfinite(mu)) return;
+    s.cut = mu - 40.0f * p_.temperature;
+    if (m && h.size() == m && h.front() > s.cut) s.cut = h.front();
+    for (int i = 0; i < V; ++i)
+      if (raw[(size_t)i] >= s.cut) s.cand.push_back({i, raw[(size_t)i]});
+    for (int t : tch) {
+      if (std::isnan(raw[(size_t)t])) return;
+      s.extra.push_back({t, raw[(size_t)t]});
+    }
+    s.complete = true;
+  }
   float temperature() const { return p_.temperature; }
   // a penalty may change some recent token's logit (touched() then names recent tokens, not the bias's alone)
   bool penalizes() const { return p_.frequency_penalty != 0.0f || p_.presence_penalty != 0.0f || rp_on(); }
   const char* sparse_why() const { return sp_why_; }  // (why the last sample_sparse() needed the full row)
+  int wide_draws() const { return wide_n_; }  // (draws without the sort of every candidate: tests)
+  void set_wide(bool on) { wide_on_ = on; }   // (off: every draw sorts as before, the tests' reference)
 
  private:
   bool rp_on() const { return p_.repeat_penalty != 1.0f && p_.repeat_penalty > 0.0f && p_.repeat_last_n != 0; }
   // sample()'s draw from its candidates `c` (at least k): the top k by partial_sort, top_p / min_p, one random draw
   int draw(std::vector<std::pair<float, int>>& c, int k) {
+    int wide = -1;  // (no top-k over many candidates: the sort of every one of them was most of a token, #145)
+    if (wide_on_ && k >= 2048 && (size_t)k == c.size() && !bans_ && draw_wide(c, wide)) return wide;
     std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
     if (bans_)  // (banned tokens are in the top k only when few others are: never drawn)
       while (k > 1 && c[k - 1].first <= kBanned) --k;
@@ -227,8 +286,146 @@ class Sampler {
     }
     return c[n - 1].second;
   }
+  // draw() over all of `c` (k = c.size()) without sorting the pairs: the same token and the same random draw (#145,
+  // 2026-12-08: top_k 0 at temperature 0.8 kept most of the vocabulary, and partial_sort over ~200K pairs per token made
+  // generation 3.5x slower). draw()'s normalizer z is the sum of every candidate's term in descending order of value;
+  // equal values are equal terms, so the values alone, radix-sorted, give the same sum. min_p / top_p then keep the
+  // first n as in draw(), and only those n tokens are sorted. false (nothing drawn, draw() sorts as before) when the
+  // values at positions 0..n are not all different: there partial_sort's order of equal values picks the tokens.
+  bool draw_wide(const std::vector<std::pair<float, int>>& c, int& out) {
+    const size_t K = c.size();
+    // keys in descending order of value (a float's bits made to sort as unsigned, then inverted), LSD radix 11 / 11 / 10
+    wk_.resize(K);
+    wt_.resize(K);
+    for (size_t i = 0; i < K; ++i) {
+      uint32_t u;
+      std::memcpy(&u, &c[i].first, 4);
+      wk_[i] = ~((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    }
+    for (int pass = 0, sh = 0; pass < 3; ++pass, sh += 11) {
+      const uint32_t bits = pass == 2 ? 10 : 11, mask = (1u << bits) - 1;
+      size_t cnt[2048 + 1] = {};
+      for (size_t i = 0; i < K; ++i) ++cnt[((wk_[i] >> sh) & mask) + 1];
+      for (uint32_t b = 0; b < mask + 1; ++b) cnt[b + 1] += cnt[b];
+      for (size_t i = 0; i < K; ++i) wt_[cnt[(wk_[i] >> sh) & mask]++] = wk_[i];
+      wk_.swap(wt_);
+    }
+    wv_.resize(K);
+    for (size_t i = 0; i < K; ++i) {
+      const uint32_t a = ~wk_[i], u = (a & 0x80000000u) ? (a & 0x7FFFFFFFu) : ~a;
+      std::memcpy(&wv_[i], &u, 4);
+    }
+    // draw()'s arithmetic on the sorted values
+    const float mx = wv_[0];
+    double z = 0;
+    wp_.resize(K);
+    for (size_t i = 0; i < K; ++i) z += wp_[i] = std::exp((wv_[i] - mx) / p_.temperature);
+    size_t n = K;
+    double cum = 0;
+    for (size_t i = 0; i < K; ++i) {
+      wp_[i] /= z;
+      if (p_.min_p > 0 && wp_[i] < p_.min_p * wp_[0]) { n = std::max<size_t>(1, i); break; }
+      cum += wp_[i];
+      if (cum >= p_.top_p) { n = i + 1; break; }
+    }
+    for (size_t i = 0; i < n && i + 1 < K; ++i)
+      if (!(wv_[i] > wv_[i + 1])) return why("equal logits in the drawn prefix");
+    // the n tokens: the values >= the n-th, all different, so one order
+    std::vector<std::pair<float, int>> top;
+    top.reserve(n);
+    for (const auto& e : c)
+      if (e.first >= wv_[n - 1]) top.push_back(e);
+    if (top.size() != n) return why("the drawn prefix not found");
+    std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    double tot = 0;
+    for (size_t i = 0; i < n; ++i) tot += wp_[i];
+    std::uniform_real_distribution<double> u(0.0, tot);
+    double r = u(rng_);
+    for (size_t i = 0; i < n; ++i) {
+      r -= wp_[i];
+      if (r <= 0) { out = top[i].second; ++wide_n_; return true; }
+    }
+    ++wide_n_;
+    out = top[n - 1].second;
+    return true;
+  }
+  // sample_allowed() with no top-k (#145): the loop below tests every token down to 40 temperatures under the first
+  // allowed one, from a sort of the whole vocabulary, and draws over all the allowed ones. The same tokens are tested
+  // here (the head, in its order, then, unless the rest is negligible, every other token within the 40 T), in place
+  // of the sort, and the allowed ones drawn by draw_wide(): the same token and the same random draw. false when the
+  // head holds no allowed token (the first one decides the window) or draw_wide() needs the sorted order: the loop
+  // below then runs as before (the predicate is called again: its verdicts do not change).
+  bool allowed_wide(const std::vector<float>& logits, const std::function<bool(int)>& ok, int head, int& out) {
+    const int V = (int)logits.size();
+    const float T = p_.temperature;
+    aw_.clear();
+    float l0 = 0.0f;
+    bool cut = false;
+    for (int r = 0; r < head; ++r) {
+      const int t = heap_[r];
+      if (!aw_.empty() && (l0 - logits[t]) / T > 40.0f) { cut = true; break; }
+      if (bans_ && logits[t] <= kBanned) continue;
+      if (ok(t)) {
+        if (aw_.empty()) l0 = logits[t];
+        aw_.push_back({logits[t], t});
+      }
+    }
+    if (aw_.empty()) return why("no allowed token among the most likely");
+    if (!cut && head < V && !((l0 - logits[heap_[head - 1]]) / T > 20.0f)) {
+      inh_.assign((size_t)V, 0);
+      for (int r = 0; r < head; ++r) inh_[(size_t)heap_[r]] = 1;
+      for (int t = 0; t < V; ++t) {
+        if (inh_[(size_t)t] || (l0 - logits[t]) / T > 40.0f) continue;
+        if (bans_ && logits[t] <= kBanned) continue;
+        if (ok(t)) aw_.push_back({logits[t], t});
+      }
+    }
+    if (aw_.size() == 1) {  // (as the loop: one allowed token is taken, no draw)
+      out = aw_[0].second;
+      ++wide_n_;
+      return true;
+    }
+    return draw_wide(aw_, out);
+  }
+  std::vector<std::pair<float, int>> aw_;  // allowed_wide: the allowed tokens
+  std::vector<uint8_t> inh_;               // allowed_wide: 1 for the head's tokens
+  bool wide_on_ = true;
+  int wide_n_ = 0;                 // draw_wide: its draws (tests)
+  std::vector<uint32_t> wk_, wt_;  // draw_wide: the keys, a radix pass's output
+  std::vector<float> wv_;          // draw_wide: the values, descending
+  std::vector<double> wp_;         // draw_wide: their terms, then probabilities
+  SparseRow cpu_row_;              // sample_first: a full row compacted on the CPU (compact_row, #151)
+  std::vector<float> cut_heap_;    // compact_row: the m largest raw logits
 
  public:
+  // A token the predicate allows, in llama.cpp's order (#145, 2026-12-10): the whole chain's draw as sample() makes
+  // it, kept when the predicate allows it (one test a step); only when it doesn't, sample_allowed() over the allowed
+  // tokens. Greedy: sample_allowed() itself (it tests the most likely first, so one test there too, and ties keep
+  // its order: the same tokens as before). A seeded draw can differ from sample_allowed()'s, as llama.cpp's grammar
+  // sampling does. -1 when no token is allowed
+  int sample_first(const std::vector<float>& raw, const std::vector<int>& recent, const std::function<bool(int)>& ok) {
+    return sample_first(nullptr, [&]() -> const std::vector<float>& { return raw; }, recent, ok);
+  }
+  // (#151, 2026-12-10: the same with the step's compacted row, sp, when there is one: the whole chain's draw from it
+  //  where sample_sparse() can make it (the same token and the same random draws as sample() on the full row), the
+  //  full row (full(), read from the GPU then) only for sample() when it cannot, or for sample_allowed() when the
+  //  drawn token is refused. zchef2k's 2x A770, sampled json_object: 54.3 -> 52.9 tok/s from .03 to .05, every step
+  //  then reading the full row and running sample() over all of it before the allowed tokens' draw. The same tokens)
+  int sample_first(const SparseRow* sp, const std::function<const std::vector<float>&()>& full,
+                   const std::vector<int>& recent, const std::function<bool(int)>& ok) {
+    if (p_.temperature <= 0.0f) return sample_allowed(full(), recent, ok);
+    int t = -1;
+    if (!sp) {  // (no compacted row: the full row compacted here, compact_row, then the same draw)
+      compact_row(full(), recent, cpu_row_);
+      sp = &cpu_row_;
+    }
+    if (!sample_sparse(*sp, recent, t)) t = sample(full(), recent);
+    bool banned = false;  // (sample() draws a banned token only when nothing else is left; never kept here)
+    if (bans_)
+      for (const auto& [bt, b] : p_.logit_bias) banned = banned || (bt == t && b <= -100.0f);
+    if (t >= 0 && !banned && ok(t)) return t;
+    return sample_allowed(full(), recent, ok);
+  }
   // A token the predicate allows (constrained output), drawn like sample() from the allowed ones: candidates are
   // tested from the most likely down until top_k (1 when greedy) are found. -1 when no token is allowed. Banned
   // tokens are never tested.
@@ -254,6 +451,10 @@ class Sampler {
         replace_top(i, gt);
       }
     std::sort_heap(heap_.begin(), heap_.end(), gt);
+    if (wide_on_ && p_.top_k < 0 && p_.temperature > 0.0f) {
+      int t = -1;
+      if (allowed_wide(logits, ok, head, t)) return t;
+    }
     std::vector<int> c;
     for (int r = 0; r < V && (int)c.size() < need; ++r) {
       if (r == head) {  // too few allowed among them: the rest of the vocabulary, sorted (scratch buffer)

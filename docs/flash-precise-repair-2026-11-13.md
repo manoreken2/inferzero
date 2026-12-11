@@ -25,7 +25,7 @@ is the correctness part of the repair of precise mode (`--precise`, `ARC_FN_PREC
   the pull request does not open that perplexity configuration, which was never supported.
 
 **Not part of it**, and not needed for it to build: his build's native mixer compression, expert XMX, the private
-AutoRound types (pull request #22 since, [autoround.md](autoround.md)), virtual KV and local API / Pi changes.
+AutoRound types (pull request #22 since; AutoRound support removed 2026-12-10), virtual KV and local API / Pi changes.
 
 ## The author's checks at submission
 
@@ -43,7 +43,7 @@ AutoRound types (pull request #22 since, [autoround.md](autoround.md)), virtual 
 ## Measured on his B70 build before the pull request
 
 Not results of the rebased branch. The model: **UD-Q4_K_XL with Q5_1 expert-down tensors**, with its Q4_0 MTP head;
-these are not AutoRound measurements (those are in [autoround.md](autoround.md), with another expert quant). The f32
+these are not AutoRound measurements (with another expert quant; AutoRound support was removed 2026-12-10). The f32
 reference decodes the same quantized weights, not the BF16 ones.
 
 | Prompt | Before | After |

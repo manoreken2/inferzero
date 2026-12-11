@@ -27,11 +27,18 @@ enum GgmlType : uint32_t {
   // Unsloth's llama.cpp fork for DeepSeek-V4.1 (its Engram table): 32 E4M3 (fn) values sharing one E8M0 scale, 33
   // bytes. Upstream ggml gives 43 to plain F8_E4M3 (1 byte a value, no scale), which no model this engine runs uses.
   GGML_MXFP8 = 43,
-  // Private inferzero package type, not a standard GGML/GGUF quant identifier.
-  // 128 values: source F16 scale + four Q4_0-order nibble blocks; zero point is 8.
-  GGML_AR4_128 = 0x41523447u,
   GGML_Q2_0 = 42,  // blocks of 64: f16 scale + 2-bit codes, value (q - 1) * d (Qwen3.8 Flash Next down projections)
 };
+
+// The message for an AutoRound package (Intel's INT4 experts imported by setup -Models flash-ar4): support removed
+// 2026-12-10, less code to keep; the folder holding it, and the way out
+inline std::string autoround_gone(const std::string& path) {
+  const size_t s = path.find_last_of("\\/");
+  const std::string dir = s == std::string::npos ? std::string(".") : path.substr(0, s);
+  return "AutoRound packages are no longer supported (removed 2026-12-10): " + path +
+         ". Use a GGUF of the model instead (Flash Next: setup -Models flash, shortcut flash); the folder " + dir +
+         " can be deleted";
+}
 
 inline const char* ggml_type_name(uint32_t t) {
   switch (t) {
@@ -42,7 +49,6 @@ inline const char* ggml_type_name(uint32_t t) {
     case GGML_IQ4_NL: return "IQ4_NL"; case GGML_IQ4_XS: return "IQ4_XS"; case GGML_BF16: return "BF16";
     case GGML_IQ2_XXS: return "IQ2_XXS"; case GGML_IQ2_XS: return "IQ2_XS"; case GGML_IQ3_XXS: return "IQ3_XXS";
     case GGML_IQ1_S: return "IQ1_S"; case GGML_IQ3_S: return "IQ3_S"; case GGML_IQ2_S: return "IQ2_S"; case GGML_IQ1_M: return "IQ1_M";
-    case GGML_AR4_128: return "AR4_128";
     case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0";
     case GGML_NVFP4: return "NVFP4";
     case GGML_Q8_1: return "Q8_1"; case GGML_Q8_K: return "Q8_K"; case GGML_TQ1_0: return "TQ1_0"; case GGML_TQ2_0: return "TQ2_0";
@@ -58,7 +64,6 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_I8: blk = 1; bytes = 1; return;
     case GGML_I32: blk = 1; bytes = 4; return;
     case GGML_Q4_0: blk = 32; bytes = 18; return;
-    case GGML_AR4_128: blk = 128; bytes = 66; return;
     case GGML_Q4_1: blk = 32; bytes = 20; return;
     case GGML_Q5_0: blk = 32; bytes = 22; return;
     case GGML_Q5_1: blk = 32; bytes = 24; return;
@@ -87,7 +92,9 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_Q8_K: blk = 256; bytes = 292; return;
     case GGML_TQ1_0: blk = 256; bytes = 54; return;
     case GGML_TQ2_0: blk = 256; bytes = 66; return;
-    default: throw std::runtime_error("unsupported ggml type " + std::to_string(t));
+    // (0x41523447: AutoRound's AR4_128, removed 2026-12-10)
+    default: throw std::runtime_error(t == 0x41523447u ? "AutoRound packages are no longer supported (AR4_128 experts)"
+                                                       : "unsupported ggml type " + std::to_string(t));
   }
 }
 
@@ -124,6 +131,10 @@ class GgufFile {
       parse();
       open_parts();
       split_fused();
+      // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10, when AutoRound support was removed: refused
+      //  with the way out; the catalog lists it with this note, ModelInfo::note)
+      if (has("inferzero.autoround.model") || has("inferzero.autoround.revision"))
+        throw std::runtime_error(autoround_gone(path));
       add_virtual();
       // (a package or a GSQ conversion from before 2026-11-10, keyed arcinferzero.*: refused with the way out,
       //  not loaded without its experts' format or with experts that are not there)
@@ -261,13 +272,34 @@ class GgufFile {
     // (no real model has more than a few dozen parts; the part number is written with 5 digits)
     if (n > 1024) throw std::runtime_error("gguf: " + path + ": split.count " + std::to_string(n) + " is not a real model's (at most 1,024 parts)");
     const size_t at = path.rfind("-00001-of-");
-    if (at == std::string::npos) return;  // (a later part opened on its own: only its own tensors)
+    char cnt[8];
+    snprintf(cnt, sizeof cnt, "%05d", (int)n);
+    if (at == std::string::npos) {
+      // (a later part opened on its own: only its own tensors. Part 1 renamed (split.no 0, no -00001-of- in its name)
+      //  was loaded without its other parts: a Qwen4 GSQ file lost its n-gram table, issue #121; now refused with the
+      //  names its parts must keep)
+      if (get_int("split.no", 0) != 0) return;
+      const size_t s = path.find_last_of("\\/"), b = s == std::string::npos ? 0 : s + 1;
+      size_t e = path.rfind(".gguf");
+      if (e == std::string::npos || e < b) e = path.size();
+      const std::string stem = path.substr(b, e - b);
+      throw std::runtime_error("gguf: " + path + " is part 1 of a model split into " + std::to_string(n) +
+                               " files, but its name does not end in -00001-of-" + cnt + ".gguf, so its other parts "
+                               "cannot be found. Keep the parts' names as they were downloaded, in one folder: e.g. " +
+                               stem + "-00001-of-" + cnt + ".gguf ... " + stem + "-" + cnt + "-of-" + cnt + ".gguf");
+    }
     for (int64_t k = 2; k <= n; ++k) {
       char num[8];
       snprintf(num, sizeof num, "%05d", (int)k);
       std::string pp = path;
       pp.replace(at + 1, 5, num);
-      parts_.push_back(std::make_unique<GgufFile>(pp));
+      try {
+        parts_.push_back(std::make_unique<GgufFile>(pp));
+      } catch (const std::exception& ex) {  // (a part missing or renamed: which one, and the names to keep)
+        throw std::runtime_error("gguf: part " + std::to_string(k) + " of " + std::to_string(n) + " of " + path +
+                                 " cannot be read: " + ex.what() + ". The parts must sit in one folder with their names " +
+                                 "as downloaded (-00001-of-" + cnt + " ... -" + cnt + "-of-" + cnt + ")");
+      }
       for (const GgufTensor& t : parts_.back()->tensors) {
         if (tensor_index.count(t.name)) continue;
         tensor_index[t.name] = tensors.size();

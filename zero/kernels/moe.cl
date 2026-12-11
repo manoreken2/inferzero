@@ -165,19 +165,37 @@ __kernel void moe_route1(__global const float* logits, __global float* sgate, __
 
 // Slot offsets per expert (exclusive scan of the counts) and the tile list: tiles[0] = number of tiles, then
 // (expert, first slot, rows) per tile of up to TM slots. Resets the counts for the next layer. One work-group of NE.
+// (-DTM2=32 / 64, item 7 step 1, 2026-12-08: also the same slots' tiles of up to TM2 into tiles2 / tstart2, for moe_rg's
+//  XMX form at -DRG_TM=TM2 (zero/gemm/strategies/expert.h moe_rg); the TM tiles as before, for every other kernel and
+//  for the DP4a form that checks the XMX one at its first use)
 __kernel void moe_scan(__global int* counts, __global int* offs, __global int* cursor, __global int* tiles,
-                       __global int* tstart) {
+                       __global int* tstart
+#ifdef TM2
+                       , __global int* tiles2, __global int* tstart2
+#endif
+) {
   __local int a[NE], b[NE];
   const int e = get_local_id(0);
   const int c = counts[e], nt = (c + TM - 1) / TM;
   a[e] = c;
   b[e] = nt;
+#ifdef TM2
+  __local int b2[NE];
+  const int nt2 = (c + TM2 - 1) / TM2;
+  b2[e] = nt2;
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int d = 1; d < NE; d <<= 1) {
     const int x = e >= d ? a[e - d] : 0, y = e >= d ? b[e - d] : 0;
+#ifdef TM2
+    const int y2 = e >= d ? b2[e - d] : 0;
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
     a[e] += x;
     b[e] += y;
+#ifdef TM2
+    b2[e] += y2;
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
   }
   const int off = a[e] - c, toff = b[e] - nt;
@@ -191,6 +209,17 @@ __kernel void moe_scan(__global int* counts, __global int* offs, __global int* c
     tp[1] = off + i * TM;
     tp[2] = min(TM, c - i * TM);
   }
+#ifdef TM2
+  const int toff2 = b2[e] - nt2;
+  tstart2[e] = toff2;
+  if (e == NE - 1) tiles2[0] = tstart2[NE] = b2[e];
+  for (int i = 0; i < nt2; ++i) {
+    __global int* tp = tiles2 + 1 + 3 * (toff2 + i);
+    tp[0] = e;
+    tp[1] = off + i * TM2;
+    tp[2] = min(TM2, c - i * TM2);
+  }
+#endif
   counts[e] = 0;
 }
 
@@ -283,7 +312,15 @@ __kernel void moe_gateup(__global const uint* wg, __global const ushort* sg, __g
 #define FV F
 #endif
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void moe_quant(__global const float* h, int F, int S, __global char* hq, __global float* hsc) {
+// (-DMSUM, the two-pass down through decode + GEMM with mins, gemm.cl 103: each 16-value block's sum of its int8 codes
+//  too, int16 [F / 64][S][4] in hs (a slot's four sums of a 64-value group side by side: the GEMM's tile gathers them
+//  per lane by its slot in one 8-byte read), the residual's MSUM shorts further on: the min term's activation sums)
+#ifdef MSUM
+#define MSUM_ARG , __global short* hs
+#else
+#define MSUM_ARG
+#endif
+__kernel void moe_quant(__global const float* h, int F, int S, __global char* hq, __global float* hsc MSUM_ARG) {
   const int s = get_group_id(0), r = get_group_id(1), lane = get_sub_group_local_id();
   const int base = s * 256 + 16 * lane;
   float v[16];
@@ -297,6 +334,14 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   uint pk[4] = {0, 0, 0, 0};
 #pragma unroll
   for (int i = 0; i < 16; ++i) pk[i / 4] |= (uint)(convert_int_rte(v[i] * inv) & 0xFF) << (8 * (i % 4));
+#ifdef MSUM
+  {
+    int sm = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) sm += convert_int_rte(v[i] * inv);
+    hs[(((size_t)s * 4 + lane / 4) * S + r) * 4 + (lane & 3)] = (short)sm;
+  }
+#endif
   vstore4((uint4)(pk[0], pk[1], pk[2], pk[3]), 0, (__global uint*)(hq + (size_t)r * F + base));
   if ((lane & 1) == 0) hsc[((size_t)s * 8 + lane / 2) * S + r] = amax / 127.0f;
 #ifdef Q2M  // (two-pass mode: the rounding residual, same layout, Q2M bytes / Q2MS floats further on)
@@ -311,6 +356,14 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   uint rk[4] = {0, 0, 0, 0};
 #pragma unroll
   for (int i = 0; i < 16; ++i) rk[i / 4] |= (uint)(convert_int_rte(v[i] * rinv) & 0xFF) << (8 * (i % 4));
+#ifdef MSUM
+  {
+    int sm = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) sm += convert_int_rte(v[i] * rinv);
+    hs[MSUM + (((size_t)s * 4 + lane / 4) * S + r) * 4 + (lane & 3)] = (short)sm;
+  }
+#endif
   vstore4((uint4)(rk[0], rk[1], rk[2], rk[3]), 0, (__global uint*)(hq + Q2M + (size_t)r * F + base));
   if ((lane & 1) == 0) hsc[Q2MS + ((size_t)s * 8 + lane / 2) * S + r] = rmax / 127.0f;
 #endif

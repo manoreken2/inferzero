@@ -1,7 +1,7 @@
 words	pc	gpus	drafting	choices	id	expect
-dense;mtp;h8	igpu-xe-lpg	1	0	-	copy_draft	turn Drafting on first
+dense;mtp;h8	igpu-xe-lpg	1	0	-	copy_draft	-
 dense;mtp;h8	igpu-xe-lpg	1	1	-	copy_draft	-
-dense;h8	igpu-xe-lpg	1	0	-	copy_draft	for models with MTP only
+dense;h8	igpu-xe-lpg	1	0	-	copy_draft	-
 dense;mtp;h8	igpu-xe-lpg	1	1	-	mtp_vocab	-
 dense;mtp;h8	b-series	1	1	-	qsa	for QSA models only
 dense;mtp;h8;qsa	b-series	1	1	-	qsa	-

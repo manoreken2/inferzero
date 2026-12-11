@@ -46,11 +46,16 @@ int xcpu_prev_il_ = 1 << 30;      // (the last MoE layer of the step)
 // with it on (which experts the CPU takes followed the fills' timing); since then the fills commit at fixed points and
 // the RAM tier fills in order (zero/xcache.h fill_commit_at, ExpertStore::reserve): runs from the same cache state
 // (the model's .lru file) match byte for byte.
+// Since 2026-12-10 on by default for Flash Next only (hc, not the Qwen4 35B, which runs Flash Next's code): the only
+// model it was measured faster on. Andr010's B580 (Linux, #123, Qwen4 GSQ IQ3_S, streamed experts): with it the GPU
+// sat idle 8.86 ms a token in 36 "XCPU: tiles read" waits (ARC_LAUNCH_STATS), against 1.93 ms without; tg256 41.3 ->
+// 56.9 tok/s off. Their B60 at ARC_XCACHE_GB=8: 44.45 -> 54.68 off. Other models (Qwen3.6 / Qwen4 35B-A3B,
+// DeepSeek-V4.1, Inkling and Gemma 4 do not take it): not measured faster, off; --opt xcpu / ARC_XCPU=1 turn it on
 mutable int xcpu_def_ = -1;
 bool xcpu_on() const {
   static const int e = getenv("ARC_XCPU") ? (atoi(getenv("ARC_XCPU")) != 0 ? 1 : 0) : -1;
   if (e >= 0) return e == 1;
-  if (xcpu_def_ < 0) xcpu_def_ = !zrt::integrated() && !cl_.sg8 ? 1 : 0;
+  if (xcpu_def_ < 0) xcpu_def_ = !zrt::integrated() && !cl_.sg8 && hp.hc && !hp.qwen4 ? 1 : 0;
   return xcpu_def_ == 1;
 }
 // In two-pass mode (Flash Next's --precise) the CPU's experts run one pass by default since 2026-11-20 (the user's
@@ -59,14 +64,54 @@ bool xcpu_on() const {
 // both. ARC_XCPU_Q2=1: the CPU runs both passes too (A2's form, for exactness). (Run to run the one-pass KL moves with
 // which experts the CPU takes, set by the background fills' timing: code 0.00168-0.00519 over 6 runs, chat
 // 0.00084-0.00152 over 3, the top token >= 98.4 %; two passes 0.00222-0.00224)
-static bool xcpu_q2() {
-  static const bool on = getenv("ARC_XCPU_Q2") && atoi(getenv("ARC_XCPU_Q2")) != 0;
-  return on;
+// Qwen4's precise mode: both passes by default (2026-12-09, #146: its layers reached the CPU only with the K-quant
+// kernels). The laptop, Qwen4 35B UD-IQ4_XS, a 22 % cache, every miss on the CPU (ARC_XCPU_GGUF), --kl-decode over 480
+// positions: one pass KL 0.01099 / 0.01377 (prose / code), the top token 96.8 / 96.5 %, under the 98 % bar; two passes
+// 0.00377 (prose), 99.1 %; the GPU's experts 0.00126 / 0.00124. ARC_XCPU_Q2=0 / 1 decides for every model.
+// (read only in two-pass mode: both callers test q2f first, engine_moe.h, so fast mode's CPU experts run one pass
+//  whatever this says)
+bool xcpu_q2() const {
+  static const int e = getenv("ARC_XCPU_Q2") ? (atoi(getenv("ARC_XCPU_Q2")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : hp.qwen4;
 }
 static int xcpu_threads() {
   static const int t = getenv("ARC_XCPU_THREADS") ? std::max(1, atoi(getenv("ARC_XCPU_THREADS")))
                                                   : std::max(1, (int)std::thread::hardware_concurrency() / 2);
   return t;
+}
+// At load, where ARC_XCPU is on: the MoE layers whose expert types have no CPU kernel (cpux::kern), named once. Those
+// layers keep every expert on the GPU, and before this nothing said so: a Q3_K_M / Q4_K_M MoE file got no CPU experts
+// at all on the B-series, where the switch is on by default (#146, 2026-12-09)
+void xcpu_report() {
+  if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling) return;
+  const char* nm[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+  int moe = 0, off = 0;
+  std::vector<uint32_t> miss;
+  for (int il = 0; il < hp.n_layer; ++il) {
+    const std::string p = "blk." + std::to_string(il) + ".";
+    if (!f_.find(p + nm[0])) continue;
+    ++moe;
+    bool lack = false;
+    for (int i = 0; i < 3; ++i) {
+      const GgufTensor* t = f_.find(p + nm[i]);
+      if (!t || (cpux::kern(t->type, false).dot && cpux::kern(t->type, true).dot)) continue;
+      lack = true;
+      if (std::find(miss.begin(), miss.end(), t->type) == miss.end()) miss.push_back(t->type);
+    }
+    off += lack;
+  }
+  if (!off) return;
+  std::string names;
+  for (uint32_t t : miss) names += (names.empty() ? "" : ", ") + std::string(ggml_type_name(t));
+  LOG_INF("CPU experts (ARC_XCPU): off for %d of %d layers: no CPU kernel for %s (those layers' experts stay on the GPU)\n",
+          off, moe, names.c_str());
+}
+// ARC_XCPU_GGUF=1 (a test, 2026-12-09): a miss not in the RAM tier goes to the CPU too, read from the GGUF's own rows.
+// An iGPU has no tier, so without it the CPU's experts never run there; with it the laptop checks them end to end
+// (the KL of ARC_XCPU=1 against =0 through --kl-decode). Not for speed: the GGUF's pages are read from the SSD
+bool xcpu_gguf_test(const Layer& L) const {
+  static const bool on = getenv("ARC_XCPU_GGUF") && atoi(getenv("ARC_XCPU_GGUF")) != 0;
+  return on && L.il >= 0 && L.il < (int)xcpu_l_.size() && xcpu_l_[L.il].ok && xcpu_l_[L.il].gguf;
 }
 // (this layer's experts all have CPU kernels, separate gate / up, a down width the activations' blocks divide)
 bool xcpu_layer_ok(const Layer& L) {
@@ -160,7 +205,7 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
       S.kd = X.kg[2].blk < 256 ? F : Fp;
       ++xcpu_ram_;
     } else {
-      // (cannot happen: a miss comes here only with its record in the tier, and its record stays there for the layer:
+      // (ARC_XCPU_GGUF's test misses; otherwise cannot happen: a miss comes here only with its record in the tier, and its record stays there for the layer:
       //  with ARC_XTIER_COMP=0 records never leave; with the complement (the default), they leave only when the cache takes the expert or
       //  tier_evict takes the record, which leaves the layer ensure() serves alone, xcache.h)
       if (!X.gguf)

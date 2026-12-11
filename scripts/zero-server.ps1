@@ -1636,7 +1636,12 @@ function Show-LoadProgress {
   if ($line -match '^progress: (-?\d+) % (.*)$') {
     $pct = [int]$Matches[1]
     if ($pct -ge 0) { Write-Progress -Activity $barActivity -Status "$($Matches[2])  ($pct %, $secs s)" -PercentComplete ([math]::Min(100, $pct)) }
-    else { Write-Progress -Activity $barActivity -Status "$($Matches[2])  ($secs s)" }
+    else {
+      $step = $Matches[2]
+      # (kernels really being compiled: a phase of its own; -Id 0 is the same bar, its title changed)
+      $act = $(if ($step -like "compiling kernels*") { "Compiling kernels for $($m.alias)" } else { $barActivity })
+      Write-Progress -Activity $act -Status "$step  ($secs s)"
+    }
   } else {
     Write-Progress -Activity $barActivity -Status "starting the server  ($secs s)"
   }

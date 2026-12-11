@@ -8,8 +8,8 @@ one command. Built and tuned on a Core Ultra 5 125H with 32 GB of RAM: no discre
 
 **[Download](https://github.com/rizagp/inferzero/releases/latest)** · [Features](docs/features.md) · [Usage guide](USAGE.md) · [Install and build](docs/install.md) · [Measured results](docs/before-after.md) · [Changelog](CHANGELOG.md) · **[Contribute](CONTRIBUTING.md)** · **[Support this project](#support-the-project)**
 
-> **Support this project so the code can run on real hardware, to make development faster and more accurate:**
-> [sponsor on GitHub](https://github.com/sponsors/rizagp) ([why](https://rizagp.github.io/inferzero/help.html#sponsor)).
+> **🎯 Sponsor goal: a discrete Arc test bench (Arc Pro B60), so every change for Arc cards is measured on real hardware
+> before it reaches you.** [❤ Sponsor on GitHub](https://github.com/sponsors/rizagp) · [the goals](#support-the-project)
 
 ## Why it is worth a look
 
@@ -117,7 +117,7 @@ these rows: [docs/models.md](docs/models.md).
 
 | Family | Models | Input | Drafts tokens with |
 |---|---|---|---|
-| Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts; also with Intel's AutoRound INT4 experts, `setup -Models flash-ar4`) | text, images (`mmproj`) | MTP block, DFlash2 |
+| Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts) | text, images (`mmproj`) | MTP block, DFlash2 |
 | Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path: speed untuned, a faster version comes later | text, images (`mmproj-BF16`) | MTP block |
 | DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text, images (`mmproj`, on one GPU and on the tensor split) | |
 | Gemma 4 | E4B, 12B, 26B-A4B MoE, 31B (Google's QAT Q4_0) | text, images, audio | Gemma 4 assistant drafters |
@@ -209,10 +209,11 @@ engine, with switches of their own in `zero/xe2/` that the laptop's iGPU never t
   - A slow link sets the pace: with one card in an x4 slot at 2.4 GB/s (issue #19, the 27B UD-Q5_K_XL) the prompt over
     2 cards is half of one card's (620 against 1,223 tok/s). A layer split for such links is planned, not built.
   - Batched slots work over a split model.
-  - A GPU that hangs makes the request fail and `/health` answer 503; the server itself stays up.
+  - A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"` (a model that loads
+    answers 503 too, with `"loading"` or `"compiling"`); the server itself stays up.
   - A model that cannot be split loads on one GPU.
 
-Not built yet: MTP / DFlash2 drafting on a split model (off there).
+Not built yet: DFlash2 drafting on a split model (off there). MTP drafting works on the tensor split since 2026-12-10.
 
 How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
 its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md). The plan: QUEUE.md, F31.
@@ -240,10 +241,26 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md). The plan: QUEUE.md, F31.
 
 **Support this project so the code can run on real hardware, to make development faster and more accurate.**
 inferzero is built by one person on one laptop; today the speed work on discrete cards (B60, B70, A770) and the
-iGPUs with XMX (B390, 140V, 140T) is measured only by the users who own them, so every change waits for someone's run. Sponsorship buys test hardware, so
-each change can be measured and checked before it reaches you:
-[sponsor it on GitHub](https://github.com/sponsors/rizagp). Other ways to help: the website's
-[Help out page](https://rizagp.github.io/inferzero/help.html#sponsor).
+iGPUs with XMX (B390, 140V, 140T) is measured only by the users who own them, so every change waits for someone's
+run. Sponsorship buys test hardware, so each change can be measured and checked before it reaches you.
+
+> ### 🎯 Goal 1: a discrete Arc test bench ($350 a month)
+>
+> **An Arc Pro B60 (24 GB) and a USB4 enclosure.** The card most inferzero users on discrete Arc run: tuned on it, a
+> change reaches B60 and B580 owners (the same chip) the same day, instead of after days of owners' test runs, and
+> its 24 GB fits the larger models whole. Three to four months at the goal pays for it; the receipt is posted in
+> [the sponsoring issue](https://github.com/rizagp/inferzero/issues/149).
+>
+> **Next, goal 2: both Arc generations.** An A770 (Alchemist) next to the B60 (Battlemage), so both generations and
+> the two-GPU split are tested directly.
+>
+> **[❤ Sponsor on GitHub](https://github.com/sponsors/rizagp)**
+
+**Can you lend a card?** If you work at Intel or an Arc card maker and can lend a Pro B70 (or a B60 before goal 1 is
+reached), the bench would cover the cards most inferzero users run: please [open an issue](https://github.com/rizagp/inferzero/issues/new) or
+get in touch through the sponsor page.
+
+Other ways to help: the website's [Help out page](https://rizagp.github.io/inferzero/help.html#sponsor).
 
 ## License
 

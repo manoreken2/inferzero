@@ -161,6 +161,10 @@ struct EngineOptions {
   //  speech-to-text share is every shard's and stays in stream_reserve)
   size_t stream_reserve_first = 0;
   int state_snaps = 0;  // recurrent-state snapshots the caller keeps per slot (serverz 3, runz none): plan_tight's room
+  // host RAM the caller keeps for prompt checkpoints, GiB, all slots and GPUs together (serverz: ARC_PROMPT_CKPT_GB,
+  // runz none). A model with recurrent layers plans it: the automatic RAM tier leaves it free, and ckpt_cap() is it
+  // capped at load to the RAM left (zero/engine_slots.h)
+  double ckpt_gb = 0;
   int slots = 1;  // conversations held at once (server --slots): each further one its own KV caches and states
   // the NPU next to the GPU for prompt chunks (zero/npu/engine_npu.h, --npu): 0 off, 1 on where it pays off (the Qwen3.8
   // 27B), 2 forced on every Qwen model; -1: the ARC_NPU environment variable (unset: off)
@@ -186,27 +190,21 @@ struct TpComm;
 class TpEngine;
 #include "mgpu/tp_mirror.h"  // (serverz --gpus: shard 0's calls run on every shard)
 
-// Flash Next's precise mode for the models that need it: one with AR4_128 experts (AutoRound INT4, pull request #22)
-// runs only in precise mode, so its engine turns the mode on for itself (an FnPreciseHold, an Engine member, read by
-// Engine::fn_precise) even with --fast / ARC_FN_PRECISE=0. Per engine since the audit of 2026-11-14: a process-wide
-// count made every other Flash Next engine precise while an AR4 model was loaded, the server's dry sizing runs too.
-struct FnPreciseHold {
-  bool on = false;
-  explicit FnPreciseHold(const GgufFile& f) {
-    for (const auto& t : f.tensors)
-      if (t.type == GGML_AR4_128) { on = true; break; }
-    if (on) zlog::eprintf("inferzero: AR4_128 (AutoRound INT4) experts: Flash Next's precise mode on for this model\n");
-  }
-};
-
 class Engine {
   friend class VisionQwen3VL;
   friend class VisionGemma4V;
   friend class VisionDeepSeek41V;
   friend class AudioGemma4A;  // the vision encoders use the engine's OpenCL context, kernels and GEMM
   friend class AudioQwen3A;
+  friend struct TpMirror;
 
  public:
+  int mtp_global_argmax(float local_max, int local_id, bool reduced);
+  const std::vector<float>& spec_rows_host() const { return spec_logits_host_; }  // (verify()'s rows, n_logits() each)
+  bool last_draft_copied() const { return copy_used_; }
+  bool mtp_split_on_ = false;  // (a split: GPU 0 holds the MTP layer, set on every shard after the load)
+  void mtp_row_exchange(bool publish);  // (zero/mgpu/engine_tp.h: GPU 0's MTP row to every shard)
+  bool mtp_stop_agree(float local_max, double local_den);  // (the same stop / continue on every shard)
   Hparams hp;
   EngineOptions opt;
   int ctx = 0, max_chunk = 0, pos = 0;
@@ -503,26 +501,113 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     }
     return v;
   }
+  // this GPU's f32 peak in TFLOPS (--prof's share for the float kernels: attention, the HC / f32 GEMMs), measured once
+  // per device in a process: chains of f32 multiply-adds, 2 operations each, every thread slot filled, as int8_tops'
+  // DP4a probe. 0 when it does not build or run (no share printed). Logging only
+  double f32_tflops() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    static std::map<std::string, double> known;
+    if (auto it = known.find(cl_.device_id); it != known.end()) return it->second;
+    static const char* src = R"CLC(
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void probe(__global const float* x, int iters, __global float* out) {
+  const int l = get_sub_group_local_id();
+  const float a = x[l], b = x[16 + l];
+  float c[16];
+  for (int i = 0; i < 16; ++i) c[i] = (float)i * 0.001f;
+  for (int it = 0; it < iters; ++it) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) c[i] = fma(a, c[i], b);
+  }
+  float s = 0;
+  for (int i = 0; i < 16; ++i) s += c[i];
+  if (s == 1234.5f) out[get_global_id(0)] = s;
+}
+)CLC";
+    const size_t groups = std::max<size_t>(256, (size_t)zrt::hw_threads() * 2);
+    const int iters = 2048;
+    std::vector<float> host(32);
+    for (int i = 0; i < 32; ++i) host[i] = i < 16 ? 0.999f : 0.0001f * (float)(i - 15);
+    cl_mem bx = nullptr, bo = nullptr;
+    const bool was = zrt::oom_throws;
+    zrt::oom_throws = true;
+    try {
+      bx = buf(host.size() * 4);
+      bo = buf(groups * 64 * 4);
+    } catch (...) {
+      zrt::oom_throws = was;
+      if (bx) free_buf(bx);
+      return 0;
+    }
+    zrt::oom_throws = was;
+    clEnqueueWriteBuffer(cl_.queue, bx, CL_TRUE, 0, host.size() * 4, host.data(), 0, nullptr, nullptr);
+    const bool soft = cl_.soft_fail;
+    cl_.soft_fail = true;
+    double tf = 0;
+    cl_program p = nullptr;
+    cl_kernel k = nullptr;
+    try {
+      p = cl_.build(src, "-cl-std=CL3.0");
+      k = cl_.kernel(p, "probe");
+      double best = 1e30;
+      for (int r = 0; r < 6; ++r) {
+        set_args(k, 0, bx, iters, bo);
+        size_t gws[1] = {groups * 64}, lws[1] = {64};
+        clFinish(cl_.queue);
+        const auto t0 = std::chrono::steady_clock::now();
+        run("f32_peak", k, 1, gws, lws);
+        clFinish(cl_.queue);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (r > 0) best = std::min(best, s);  // (the first: warm-up)
+      }
+      tf = (double)groups * 64 * 16 * 2.0 * iters / best / 1e12;
+    } catch (const std::exception&) {
+      tf = 0;
+    }
+    cl_.soft_fail = soft;
+    if (k) clReleaseKernel(k);
+    if (p) progs_.push_back(p);
+    free_buf(bx);
+    free_buf(bo);
+    return known[cl_.device_id] = tf;
+  }
   static uint64_t raw_bytes(const GpuWeight& w) {
     return (uint64_t)w.N * (w.K / 256) * (w.type == kHcQ8S ? 320 : gguf_sb_bytes(w.type));
   }
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
+  // (--prof / --prof-gen: the kernels each row's launches ran, by their build names: runz prints them with ARC_GRF set,
+  //  so bench/gpu_sweep -Grf can write a per-kernel ARC_GRF list from the rows; profiling only)
+  std::map<std::string, std::set<std::string>> prof_kn;
   // (--prof / --prof-gen: per kernel name the bytes its launches read and wrote, and their integer operations, summed
   //  over the launches whose code knows them (launch_bytes); prof_nb: how many of its launches did. A kernel none of
   //  whose launches knows them is "-" in the table: its bytes are not guessed)
   // (prof_ops: the int8 operations that ran on DP4a; prof_ops_x: on XMX. Each share is against its own engine's peak,
   //  so a kernel name whose launches took either (the 140T preset's GEMMs that pt does not take) is measured right)
-  std::map<std::string, double> prof_bytes, prof_ops, prof_ops_x;
+  // (2026-12-08, docs/kernel-limits.md: prof_ops_f, the float operations on the vector engines (f32 / f16 multiply-adds
+  //  counted as 2), against the f32 peak; prof_ops_h, f16 products on XMX, against half the XMX int8 peak)
+  std::map<std::string, double> prof_bytes, prof_ops, prof_ops_x, prof_ops_f, prof_ops_h;
   std::map<std::string, int> prof_nb;
   // the next launch's bytes read + written and its int8 operations (2 x M x N x K for a GEMM; 0 for others) and whether
   // they run on XMX, set by the code that knows its shapes just before run(), which takes them for the profile and
   // ARC_GEMM_PLAN's line and clears them. Logging only: no launch depends on them
+  // (lb_kind_: 0 int8 (DP4a, or XMX with lb_xmx_), 1 float on the vector engines, 2 f16 on XMX; launch_flops)
   uint64_t lb_bytes_ = 0, lb_ops_ = 0;
   bool lb_xmx_ = false;
-  void launch_bytes(uint64_t bytes, uint64_t ops = 0, bool xmx = false) { lb_bytes_ = bytes, lb_ops_ = ops, lb_xmx_ = xmx; }
+  uint8_t lb_kind_ = 0;
+  void launch_bytes(uint64_t bytes, uint64_t ops = 0, bool xmx = false) {
+    lb_bytes_ = bytes, lb_ops_ = ops, lb_xmx_ = xmx, lb_kind_ = 0;
+  }
+  // (a float launch's bytes and floating-point operations: on the vector engines, or f16 products on XMX (f16_xmx))
+  void launch_flops(uint64_t bytes, uint64_t flops, bool f16_xmx = false) {
+    lb_bytes_ = bytes, lb_ops_ = flops, lb_xmx_ = f16_xmx, lb_kind_ = f16_xmx ? 2 : 1;
+  }
+  // (--prof only: the current MoE chunk's slots per expert, engine_moe.h; empty when not profiling or not known)
+  std::vector<int> prof_cnt_;
   void prof_clear() {
     prof_ms.clear(), prof_n.clear(), prof_bytes.clear(), prof_ops.clear(), prof_ops_x.clear(), prof_nb.clear();
+    prof_ops_f.clear(), prof_ops_h.clear();
   }
   // (runz's --prof on a tensor split: a shard's pending events into prof_ms, on its own GPU (zrt::cur set by the caller);
   //  the shards' passes do not collect them themselves)
@@ -549,6 +634,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       throw;
     }
     plan_fwd_ = true;  // (ARC_GEMM_PLAN=1: the launches from here on are passes', the ones before the load's)
+    if (!opt.dry) plan_ckpt_cap();  // (the prompt checkpoints' RAM, once the load's own is taken: engine_slots.h)
   }
 
   // Frees everything on the GPU (the server switches models in one process).
@@ -638,7 +724,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
     if (f_.has("inferzero.package") && !stream_)  // (a package keeps its experts only in the expert file)
       throw std::runtime_error("this is an inferzero package: it runs with expert streaming only (no --no-stream)");
-    if (stream_ && !opt.dry) open_experts();
+    if (stream_ && !opt.dry) {
+      open_experts();
+      xcpu_report();  // (#146: the MoE layers ARC_XCPU cannot take, named once)
+    }
     // (streamed experts: 8192-token chunks, each chunk reads a layer's missing experts once and decodes them once;
     // Qwen3.6 35B at ctx 262K, chunk 2048 / 4096 / 8192: expert cache 83 / 81 / 77 %, 32K prompt 485 / 533 / 604
     // tok/s, 128K prompt 284 / 306 / 324, generation at 128K 13.0 / 12.8 / 12.6 tok/s)
@@ -733,7 +822,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         std::lock_guard<std::mutex> g(xmx_mu);
         // (keyed by the 140T preset too, 2026-12-02, table B finding 1: xmx_check skips its speed check when p140_ is on,
         //  so on a 140T the first model of a server decided XMX for every later model, with or without the speed check)
-        XmxKnown& kn = xmx_by_dev[cl_.device_id + (p140_ ? "|p140" : "")];
+        // (and by whether the MoE tiles were checked, xmx_check_moe: a dense model's result does not vouch for them)
+        XmxKnown& kn = xmx_by_dev[cl_.device_id + (p140_ ? "|p140" : "") + (xmx_check_moe() ? "|moe" : "")];
         if (kn.xmx < 0) {
           int& xmx_known = kn.xmx;
           int& x2d_known = kn.x2d;
@@ -759,19 +849,38 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       // (the XMX expert switches are skipped when XMX is off here: said, not silent (#45, skipzx-lab's A770, where the
       //  speed check picks DP4a for the 35B and ARC_MOE_X8 / ARC_MOE_RG_XMX did nothing without a word). Untested here)
       if (!xmx_ && !opt.dry && hp.n_expert > 0 && first_for_device("moe_xmx_unused")) {
-        const bool x8 = cl_.sg8 && moe_x8_env();
+        const bool x8 = cl_.sg8 && moe_x8_env(), xw8 = cl_.sg8 && moe_xw8_env();
         // (ARC_MOE_RG_XEMU: moe_rg's XMX form emulated and used whatever xmx_ is, so not this line's case. ARC_XMX_FORCE
         //  skips only the speed check: its hint only where that check chose DP4a. The Researcher's review of 1920822)
         const bool rg = getenv("ARC_MOE_RG_XMX") && atoi(getenv("ARC_MOE_RG_XMX")) != 0 && !rgx_emu();
-        if (x8 || rg)
-          zlog::eprintf("inferzero: %s%s%s set but not used: XMX is off on this GPU (%s)\n",
-                        x8 ? "ARC_MOE_X8" : "", x8 && rg ? " and " : "", rg ? "ARC_MOE_RG_XMX" : "",
+        if (x8 || xw8 || rg) {
+          std::string names;
+          for (const auto& n : {std::make_pair(x8, "ARC_MOE_X8"), std::make_pair(xw8, "ARC_MOE_XW8"),
+                                std::make_pair(rg, "ARC_MOE_RG_XMX")})
+            if (n.first) names += std::string(names.empty() ? "" : " and ") + n.second;
+          zlog::eprintf("inferzero: %s set but not used: XMX is off on this GPU (%s)\n", names.c_str(),
                         got.slow ? "the start-up speed check chose DP4a; ARC_XMX_FORCE=1 forces XMX, which also puts the "
                                    "dense prompt GEMMs on it, where the check found it slower"
                                  : "its kernels do not build or differ from DP4a");
+        }
       }
       // (XMX slower than DP4a in the speed check of an iGPU: the GPU's own defaults, as on one without XMX)
       if (got.slow) xe2_ = false;
+    }
+    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX stays off (a 140T without ARC_XMX_FORCE or its preset; p140_wanted
+    //  leaves MoE models out): moe_xw8's tiles checked alone (xmx_check mode 2) and used by themselves, the dense
+    //  GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
+    // (ARC_MOE_XW8_TEST=2 / 3, a test on an 8-lane iGPU without XMX (the 125H): this path with the DPAS emulated, right
+    //  / wrong, as ARC_XMX_TRY=2 / 3 are for the rest, which they would turn on)
+    moe_xw8_solo_ = false;
+    if (!opt.dry && (cl_.xmx || moe_xw8_test() != 0) && sg8_igpu && !xmx_ && moe_xw8_env() && hp.n_expert > 0) {
+      static std::mutex solo_mu;
+      static std::map<std::string, bool> solo_by_dev;
+      std::lock_guard<std::mutex> g(solo_mu);
+      auto it = solo_by_dev.find(cl_.device_id);
+      if (it == solo_by_dev.end()) it = solo_by_dev.emplace(cl_.device_id, (xmx_check(2), moe_xw8_ok_)).first;
+      moe_xw8_ok_ = it->second;
+      moe_xw8_solo_ = it->second;
     }
     // (the H8 kernels this engine runs, checked against DP4a apart from the rest of XMX and kept per kind of check, not
     //  once per process: a server that loads the 35B (no H8) and then the 27B (H8 + 4 column groups) checks those then;
@@ -834,9 +943,16 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       leave_out_ = opt.no_weights && !opt.dry;  // (the model's own matrices only: engine_load.h upload_padded)
       load_weights();
       leave_out_ = false;
-      if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] && !opt.dry)
+      if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] && !opt.dry)
         LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as BF16, %d as f32 "
-                "(ARC_HC_Q8EXACT=0: neither Q8 form)\n", hc_rows_n_[0], hc_rows_n_[1], hc_rows_n_[2], hc_rows_n_[3]);
+                "(the Q8 forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0], hc_rows_n_[1],
+                hc_rows_n_[2], hc_rows_n_[3]);
+      if (hc_rows_n_[4] && !opt.dry)
+        LOG_INF("inferzero: %d HC mixer matrices requantized to Q8_0 (the Arc 140T / 130T refuses f32 mixer rows: "
+                "they lost the GPU in hc_gemm_f32, #127)\n", hc_rows_n_[4]);
+      if (ple_file_n_ && !opt.dry)
+        LOG_INF("inferzero: %d PLE matrices as the file's own weights, not precise mode's f32 rows (the Arc 140T / "
+                "130T: f32 rows lost the GPU in hc_gemm_f32, #127)\n", ple_file_n_);
       tp_loaded();  // (a split model: the host copies of its cut tensors freed)
       if (host_bytes_ && !opt.dry)
         zlog::eprintf("inferzero: %.2f GiB of the weights in host memory (outside the GPU share); prompt chunks of %d, "
@@ -867,7 +983,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     //  18 Oct (docs/speed-progress.md): 35B UD-IQ4_XS at 131K keeps 81 % of the experts and answers as fast as at
     //  64K; Flash Next loses 2-6 % from 32K to 131K.)
     if (stream_ && opt.dry) {
-      const double left = (double)device_mem() / (tp_on() && getenv("ARC_TP_SIM") ? opt.tp_size : opt.pp_size > 1 && getenv("ARC_TP_SIM") ? opt.pp_size : 1) - driver_slack() -
+      // (ARC_TP_SIM: every shard or stage on this one GPU. =0 is off, as everywhere: until 2026-12-11 it counted here)
+      const bool sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0;
+      const int parts = !sim ? 1 : tp_on() ? opt.tp_size : opt.pp_size > 1 ? opt.pp_size : 1;
+      const double left = (double)device_mem() / parts - driver_slack() -
                           (double)gpu_bytes + (double)ctx_bytes(ctx) -
                           (double)snapshot_bytes() - (double)opt.reserve_here();
       // (--slots N: 128K of context in all, each slot 128K / N; the floor of 3/4 only as far as it leaves every slot
@@ -940,6 +1059,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     last_drafts_.clear();  // (a verification pass never settled, a batch that threw: nothing left of them)
     vrows_ = dfl_used_ = spec_ = false;
     batch_.clear();
+    ckpts_.clear();  // (the prompt checkpoints: their KV cache rows are gone)
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
     nc_lo_ = nc_hi_ = -1;
     if (hlast_) fill(hlast_, mtp_hw() * 4);
@@ -948,6 +1068,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         fill(L.conv_state, conv_bytes());
         fill(L.S, (size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
       }
+    if (qsa_tail_buf_) fill(qsa_tail_buf_, qsa_tail_buf_->size);
     clFinish(cl_.queue);
   }
   // runz --spill-scan's depth pass (a pass from a position the cache never reached): every context buffer of the bound
@@ -962,7 +1083,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       if (m && seen.insert(m).second) fill(m, m->size / 4 * 4);  // (fill's pattern is 4 bytes)
     };
     auto zl = [&](Layer& L) {
-      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk}) z(m);
+      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk, L.vwin}) z(m);
     };
     for (Layer& L : layers_) zl(L);
     if (mtp_block_) zl(mtp_);
@@ -979,8 +1100,20 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   // stage before the last writes its rows to pp_out_ instead of running the head (forward then returns no logits).
   // The rows past T to Mp are zero, as embed() leaves them: a row's sums never read another row's
   int pp_base_ = 0;  // (forward_layer_major's segment: its first row of the call)
+  int pp_lo() const { return std::max(0, opt.pp_begin); }
+  int pp_hi() const { return opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer); }
   bool pp_first() const { return opt.pp_begin <= 0; }
   bool pp_last() const { return opt.pp_end < 0 || opt.pp_end >= hp.n_layer; }
+  int ple_local() const { return hp.ple_layer >= pp_lo() && hp.ple_layer < pp_hi() ? hp.ple_layer - pp_lo() : -1; }
+  bool has_ple() const { return ple_local() >= 0; }
+  int stage_qsa_count() const {
+    if (!hp.n_qsa) return 0;
+    int n = 0;
+    for (int il = pp_lo(); il < pp_hi(); ++il)
+      if (il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[il] > 0) ++n;
+    if (mtp_block_ && pp_last() && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0) ++n;
+    return n;
+  }
   const float* pp_in_ = nullptr;
   std::vector<float>* pp_out_ = nullptr;
   void pp_load(int t0, int T, int Mp, cl_mem dst) {
@@ -1002,7 +1135,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     if (has_mtp) flush_mtp_pending();
-    if (hp.ple_layer >= 0) ple_refresh();  // (read back only when the host's pair may be stale, ple_known_)
+    if (has_ple()) ple_refresh();  // (read back only when the host's pair may be stale, ple_known_)
     struct DflCommit { Engine& e; int p0; ~DflCommit() { if (e.dfl_) e.dfl_commit_prompt(p0); } } dfl_commit{*this, pos};
     if (dfl_) dfl_window(pos, n);
     if (lm_prompts() && n > max_chunk && !hp.n_ple && !hp.inkling && (!hp.ds41 || ds_lm_on())) {
@@ -1027,6 +1160,19 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     // ~40: 1.25 -> 1.4)
     const int few = q2mm_ ? 32 : 40;
     const int step = !keep_rows && !w8_resident && !stream_ && n <= few && max_chunk >= 64 ? 8 : max_chunk;
+    // (progress inside a chunk, from the layers the GPU has finished: zrt::mark_add. A 4,096-token chunk is ~22 s on a
+    //  125H; not for a short one, nor a layer split's stage, whose layers are not the prompt's share done. A mark
+    //  submits the list being recorded (ARC_BATCH), so there one every 8 layers; short is under 1,024 tokens on a
+    //  discrete GPU, well under a second, and under 256 on an integrated one, where a dense model's 512 take seconds)
+    const size_t mark_every = zrt::batching(zrt::D()) ? 8 : 1;
+    const int mark_min = zrt::integrated() ? 256 : 1024;
+    struct ProgFn {
+      zrt::Dev& d;
+      ProgFn(zrt::Dev& d_, Engine& e, int n) : d(d_) {
+        if (e.progress) zrt::marks_for(d, [&e, n](int64_t v) { if (e.progress) e.progress((int)v, n); });
+      }
+      ~ProgFn() { zrt::marks_for(d, nullptr); }  // (marks left by an exception: the next sync passes them, unreported)
+    } prog_fn{zrt::D(), *this, n};
     for (int c0 = 0; c0 < n; c0 += step) {
       if (c0 > 0 && cancelled()) throw Cancelled();  // between chunks the state is complete
       const int T = std::min(step, n - c0);
@@ -1035,10 +1181,17 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       if (by_layer) keep_block();
       ring_guard(T);  // (Gemma: a snapshot's rings' window copied before this chunk overwrites it)
       if (pp_first()) embed(tokens + c0, T, Mp);
-      else pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
+      else {
+        pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
+        if (has_ple()) ple_embed_tokens(tokens + c0, T);
+      }
       media_pos(tokens + c0, T);
+      const bool marks = progress && T >= mark_min && pp_first() && pp_last();
       for (auto& L : layers_) {
         run_layer(L, T, Mp);
+        const size_t ln = (size_t)(&L - layers_.data()) + 1;
+        if (marks && (ln % mark_every == 0 || ln == layers_.size()))
+          zrt::mark_add(c0 + (int64_t)((double)T * ln / layers_.size()));
         if (by_layer && &L != &layers_.back() && cancelled()) cancel_block(pos);
       }
       pos += T;
@@ -1071,8 +1224,16 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     deferred_ = false;
     ring_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
-    struct SegN { int& v; ~SegN() { v = 0; } } seg_n{seg_n_};  // (the experts' deep prefetch, see stream_layer)
+    // (the experts' deep prefetch, see stream_layer, and their order in the cache, xcache.h SegmentOrder)
+    struct SegN {
+      Engine& e;
+      ~SegN() {
+        e.seg_n_ = 0;
+        if (e.xc_) e.xc_->seg.end();
+      }
+    } seg_n{*this};
     seg_n_ = n;
+    if (xc_) xc_->seg.begin();
     cl_mem x_saved = x_;
     // (any exception, not only a cancel: x_ is the engine's own buffer again, not a chunk's view)
     struct XBack { cl_mem& p; cl_mem s; ~XBack() { p = s; } } x_back{x_, x_saved};
@@ -1098,7 +1259,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         pos = pos0 + c * max_chunk;
       }
       if (pp_first()) embed(tokens + (size_t)c * max_chunk, chunk_T(c), chunk_Mp(c));
-      else pp_load(pp_base_ + c * max_chunk, chunk_T(c), chunk_Mp(c), x_views_[c]);  // (a layer split's later stage)
+      else {
+        pp_load(pp_base_ + c * max_chunk, chunk_T(c), chunk_Mp(c), x_views_[c]);  // (a layer split's later stage)
+        if (has_ple()) ple_embed_tokens(tokens + (size_t)c * max_chunk, chunk_T(c));
+      }
     }
     // (set_media's rotary positions: the segment's rows written once, each chunk reads its part; every write syncs)
     struct NoRpos { int& u; cl_mem& p; cl_mem s; ~NoRpos() { u = 0; p = s; } } no_rpos{use_rpos_, rpos_, rpos_};
@@ -1112,6 +1276,9 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     }
     // (a split model with ARC_TP_OVERLAP: its sums on a thread of their own; nothing otherwise, zero/mgpu/engine_tp.h)
     TpoPass tpo_pass{*this, nch};
+    // (ARC_HC_LFUSE: no combine left to the next layer here, where the other chunks' rows run between)
+    struct NoLfuse { bool& s; int& p; ~NoLfuse() { s = true; p = -1; } } no_lfuse{hc_lfuse_seq_, hc_pend_ld_};
+    hc_lfuse_seq_ = nch <= 1;
     for (size_t li = 0; li < layers_.size(); ++li) {
       Layer& L = layers_[li];
       for (int c = 0; c < nch; ++c) {
@@ -1219,7 +1386,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         for (int c = 0; c < hp.hc_n; ++c)
           std::copy(embd + (size_t)t * E, embd + (size_t)(t + 1) * E, x_host_.begin() + (size_t)t * W + (size_t)c * E);
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
-      if (hp.ple_layer >= 0) {
+      if (has_ple()) {
         const std::vector<int> ids(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos);
         ple_embed(ids.data(), n);
       }
@@ -1270,7 +1437,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     return host_rows(logits_host_);
   }
 
-  // Optional progress callback for long prompts: (tokens-equivalent done, total).
+  // Optional progress callback for long prompts: (tokens-equivalent done, total); a layer at a time, in forward()'s
+  // chunks once the GPU has finished it. Called on forward()'s thread, inside its waits: no engine call from it.
   std::function<void(int, int)> progress;
   // Optional cancellation of prompt processing (the server: its client went away), polled between chunks and, with
   // just-in-time weights (where a block of the prompt takes seconds to minutes), after every layer. forward() then
@@ -1301,11 +1469,12 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   }
 
   const GgufFile& gguf() const { return f_; }
+  double tp_weight_share_for(const std::string& name, int rank) const { return tp_weight_share(name, rank); }
   const std::string& gpu_id() const { return cl_.device_id; }  // (this engine's GPU kind: name and driver)
   // Runs the generation kernels once so that a first request does not wait for their just-in-time compilation: a
   // short prompt and a token, then with MTP / DFlash2 drafts and a verification pass of every row count (DFlash2 and
   // the MTP block each); leaves the engine reset. Only when this model, these options and these kernel sources have
-  // not been warmed before (a marker in the kernel cache, "w3": since the MTP block runs over every row count of its pending drafts too): after an update the first requests took seconds per new
+  // not been warmed before (a marker in the kernel cache, "w4": since a QSA model also warms its steps past the trained key count, #151): after an update the first requests took seconds per new
   // kernel (27B with DFlash2: a 27-token prompt 37 s, then 1-3 tok/s), later starts skip it. Returns true when it ran.
   // A split model (serverz --gpus, 2026-11-27): called on shard 0 / the last stage, its forward and reset calls are
   // mirrored on every GPU (zero/mgpu/tp_mirror.h), so each shard or stage builds its own kernels; split_key names the
@@ -1319,30 +1488,82 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
              (unsigned long long)ClRt::fnv1a(gemm_src_ + "\x01" + ops_.all() + "\x01" + dec_.all() + "\x01" + moe_src_ + "\x01" + f_.path + warm_key_extra() + split_key +
                                              "|" + std::to_string(opt.mtp) + "|" + opt.dflash + (opt.mtp_block ? "" : "|nomtp") +
                                              "|" + std::to_string(opt.mtp_drafts) +
-                                             "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w3"));
+                                             "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w4" +
+                                             (copy_on() && !has_mtp ? "|copy" : "") +
+                                             (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string())));
     const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first
     //  use in a process cost seconds even from the kernel cache; 35B with drafters, a first 1,749-token request 8.6 s
     //  (203 tok/s), the next ones 3.5 s)
     const int nwarm = std::max(1, std::min({prompt ? 512 : 32, max_chunk, ctx - 12}));
+    // (--slots > 1: the server's batched step, one token in each of 2 .. slots slots (forward_batch), whose forms the
+    //  passes over one slot's rows below do not build: zchef2k's 2 x A770 (--split layer, --slots 4) built one more
+    //  kernel in its first 2-stream step, 43.4 tok/s in all against ~70 once built; issue #151, 2026-12-10. Every
+    //  start, as the prompt below: a first use costs even from the kernel cache. Each slot a token first (a batched
+    //  step continues a conversation), all of them reset after)
+    auto warm_batch = [&] {
+      if (!batch_ok()) return;
+      const int nb = std::min({slot_count(), batch_rows(), 8}), s0 = slot_;
+      if (nb < 2 || nb + 2 >= ctx) return;
+      std::vector<int> sl, tk;
+      for (int s = 0; s < nb; ++s) {
+        bind(s);
+        reset();
+        forward(&tok, 1);
+        sl.push_back(s);
+        tk.push_back(tok);
+      }
+      bind(s0);
+      for (int b = 2; b <= nb; ++b)
+        forward_batch(std::vector<int>(sl.begin(), sl.begin() + b), std::vector<int>(tk.begin(), tk.begin() + b));
+      for (int s = 0; s < nb; ++s) {
+        bind(s);
+        reset();
+      }
+      bind(s0);
+    };
+    // (a chunk under moe_rg's 320 rows and over 8: the per-tile expert forms of a long prompt's last chunk (TM 16) and
+    //  the shared expert's and router's chunk forms, which neither the 512-row prompt nor the 2-8 row passes build: a
+    //  4,300-token prompt's 204-token tail built 7 of them; issue #151, 2026-12-10)
+    const int nmid = 64;
+    auto warm_mid = [&] {
+      if (prompt && nmid < max_chunk && pos + nmid + 12 < ctx) {
+        std::vector<int> w(nmid, tok);
+        forward(w.data(), nmid);
+      }
+    };
+    // (the expert cache: a token whose layer has both cached and missed experts runs them in two launches with the
+    //  kind's plain row forms (layer_moe ex_for, #123), which a whole layer's launch does not build. One token with
+    //  every layer on those forms (the same results) builds them here, every start as the prompt above)
+    auto warm_split = [&] {
+      if (!xc_ || pos + 2 >= ctx) return;
+      struct Off { bool& f; ~Off() { f = false; } } off{xs_warm_};
+      xs_warm_ = true;
+      forward(&tok, 1);
+    };
     if (!marker.empty() && std::filesystem::exists(marker)) {
       if (prompt) {
         std::vector<int> w(nwarm, tok);
         forward(w.data(), nwarm);
       }
+      warm_mid();
       forward(&tok, 1);
+      warm_split();
       reset();
+      warm_batch();
       dsp_stats_reset();
       return false;
     }
     std::vector<int> t(std::max(nwarm, 8), tok);  // (the 2-8 row passes below read up to 8: a context under 20 made nwarm < 8)
     forward(t.data(), (int)t.size());
+    warm_mid();
     // (2 .. 8 rows: the multi-token GEMVs (TB = 2 / 4 / 7 / 8) of every weight type, which short prompts and the
     //  server's batched steps of several slots run. Without them a Pro B70's serverz, 27B, after an update: a first
     //  22-token request 35 s for 128 tokens (70 kernels compiled) against 3.9 s, the first round of 4 at once 19 s
     //  (26 more) against 8.6; issue #54)
     for (int n = 2; n <= 8 && pos + n + 1 < ctx; ++n) forward(t.data(), n);
     forward(&tok, 1);
+    warm_split();
     // (Gemma 4's drafter too, through the same calls, its code unchanged: an E4B first request after an update
     //  generated at 3.7 tok/s, its drafter and verification kernels compiling, the next ones at 26)
     if (has_mtp) {
@@ -1361,8 +1582,25 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       //  its own experts) compiled its 2-8 row kernels in the first real generation: a Pro B70, 11 kernels, drafting
       //  18 s of a 20 s, 96-token answer (4.8 tok/s, 52.8 once built); issue #27, 2026-11-19)
       if (pos + 2 < ctx) mtp_draft(tok, 1);
+    } else if (copy_on() && !hp.gemma) {
+      // (copy drafting without a drafter (--copy-draft alone, #127): its verification passes of 2 .. max_drafts + 1
+      //  rows, built here and not in the first answer: the laptop's 4B, a first code edit 4.5 tok/s, 19.1 once built)
+      for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
+        verify(tok, std::vector<int>(k, tok));
+        verify_done(k);
+      }
     }
     reset();
+    // (QSA models, after an update only: past the trained key count the attention turns sparse, and its 1-8 row steps
+    //  use the seen tiles' list (QSA_LIST, QLIST): a prompt to qsa_topk + 16 positions, then 1 .. 8 rows there. The
+    //  first long conversation built 4 such forms in its first tokens; the laptop's Qwen4 35B, ~6 s once; #151)
+    if (prompt && hp.n_qsa > 0 && !hp.qsa_off && hp.qsa_topk + 32 < ctx) {
+      std::vector<int> w(std::min(max_chunk, hp.qsa_topk + 16), tok);
+      while (pos < hp.qsa_topk + 16) forward(w.data(), std::min((int)w.size(), hp.qsa_topk + 16 - pos));
+      for (int n = 1; n <= 8 && pos + n + 1 < ctx; ++n) forward(w.data(), n);
+      reset();
+    }
+    warm_batch();
     dsp_stats_reset();  // (DSpark: runz's counts are the run's, not the warm-up's drafts)
     dfl_ema_ = 4.0;
     dfl_wait_ = 0;
@@ -1422,6 +1660,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.conv_state, s.conv[k], 0, 0, cb, 0, nullptr, nullptr));
         ++k;
       }
+    if (qsa_tail_buf_) {
+      if (!s.qtail) s.qtail = buf(qsa_tail_buf_->size);
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_tail_buf_, s.qtail, 0, 0, qsa_tail_buf_->size, 0, nullptr, nullptr));
+    }
     if (has_mtp) {
       if (!s.h) s.h = buf(mtp_hw() * 4);
       flush_mtp_pending();
@@ -1515,6 +1757,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, s.conv[k], L.conv_state, 0, 0, cb, 0, nullptr, nullptr));
         ++k;
       }
+    if (qsa_tail_buf_ && s.qtail)
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, s.qtail, qsa_tail_buf_, 0, 0, qsa_tail_buf_->size, 0, nullptr, nullptr));
     if (has_mtp) {
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, s.h, hlast_, 0, 0, mtp_hw() * 4, 0, nullptr, nullptr));
       pend_toks_.clear();
@@ -1522,7 +1766,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     pos = s.pos;
     // (Flash Next: the token ids before pos from the restored PLE state, as restore_host does; verify() embeds without
     //  forward()'s ple_sync. The read follows the copy above on the same in-order queue)
-    if (hp.ple_layer >= 0) ple_sync();
+    if (has_ple()) ple_sync();
     return true;
   }
 
@@ -1561,9 +1805,11 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
            const std::source_location loc = std::source_location::current()) {
     cl_event e = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile ? &e : nullptr));
-    if (profile)
+    if (profile) {
       events_.push_back({prof_group_ >= 0 ? std::string(name) + "@" + std::to_string(prof_group_) : std::string(name), e,
-                         lb_bytes_, lb_ops_, lb_xmx_});
+                         lb_bytes_, lb_ops_, lb_xmx_, lb_kind_});
+      prof_kn[events_.back().n].insert(k->name);
+    }
     if (plan_on()) {  // (after the launch: the group size clrt chose is set)
       plan_note(name, k, dims, gws, lws, loc);
       if (gemm_shared()) gemm_note_outside(name, k);  // (the layer's check mode: a product outside it, zero/gemm/layer.h)
@@ -1573,7 +1819,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     //  one relaxed store, src/gpu_fail.h)
     gpufail::last_bytes.store(lb_bytes_, std::memory_order_relaxed);
     lb_bytes_ = lb_ops_ = 0;  // (this launch's: the next one's are set by its own code, or unknown)
-    lb_xmx_ = false;
+    lb_xmx_ = false, lb_kind_ = 0;
   }
 #include "gemm_plan.h"  // (ARC_GEMM_PLAN=1: the log of each launch's kernel and options)
 #include "gemm/layer.h"  // (the shared GEMM layer's calls: linear, gemm_run; ARC_GEMM_SHARED, Phase 1)
@@ -1585,7 +1831,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       prof_n[ev.n]++;
       if (ev.bytes) {
         prof_bytes[ev.n] += (double)ev.bytes, prof_nb[ev.n]++;
-        (ev.xmx ? prof_ops_x : prof_ops)[ev.n] += (double)ev.ops;
+        (ev.kind == 1 ? prof_ops_f : ev.kind == 2 ? prof_ops_h : ev.xmx ? prof_ops_x : prof_ops)[ev.n] += (double)ev.ops;
       }
       clReleaseEvent(ev.e);
     }
@@ -1626,19 +1872,43 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
                     16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
     if (sl) {
-      cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) + (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
+      cl_kernel k = kernel("decode", w8dec_grf() + "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) +
+                                         (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
       set_args(k, 0, raw, N, K, tabs_, dq, dh);
       size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * nsb;
       launch_bytes(dec_bytes);
       run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
-    cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : ""),
+    cl_kernel k = kernel("decode", (vb ? w8dec_grf() : w8sb_grf(type, mins)) + "-DQT=" + std::to_string(type) +
+                         (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : "") + (vb ? std::string() : w8sb_defs()),
                          vb ? "decode_w8_vb" : "decode_w8_sb");
     set_args(k, 0, raw, N, K, tabs_, dq, dh);
     size_t gws[2] = {(size_t)N, (size_t)K / 256}, lws[2] = {lx, 1};
     launch_bytes(dec_bytes);
     run(nm.c_str(), k, 2, gws, lws);
+  }
+
+  // prompt kernels at 256 registers (gemm::GpuDefaults::w8dec_grf256, chunk_grf256; ARC_PROMPT_GRF=128 / 256): the W8
+  // decode's option, and that of the kernels both prompt chunks and single tokens run, whose 1-8 rows stay at 128
+  static std::string prompt_grf(bool by_kind) {
+    static const int e = getenv("ARC_PROMPT_GRF") ? atoi(getenv("ARC_PROMPT_GRF")) : 0;
+    return e == 256 || (e != 128 && by_kind) ? "-cl-intel-256-GRF-per-thread " : "";
+  }
+  std::string w8dec_grf() const { return prompt_grf(gemm_defaults().w8dec_grf256); }
+  std::string chunk_grf(int T) const { return T > 8 ? prompt_grf(gemm_defaults().chunk_grf256) : std::string(); }
+  // decode_w8_sb's loops unrolled (gemm::GpuDefaults::w8sb_unroll; ARC_W8SB_UNROLL=0 / 1) and its register file:
+  // w8dec_grf's, and 256 for requantized Q4_K / Q2_K where w8sb_q4k256 says so (zero/gemm/kind_defaults.h, the
+  // scratch counts)
+  static int w8sb_unroll_env() {
+    static const int e = getenv("ARC_W8SB_UNROLL") ? (atoi(getenv("ARC_W8SB_UNROLL")) != 0 ? 1 : 0) : -1;
+    return e;
+  }
+  bool w8sb_unroll() const { return w8sb_unroll_env() >= 0 ? w8sb_unroll_env() == 1 : gemm_defaults().w8sb_unroll; }
+  std::string w8sb_defs() const { return w8sb_unroll() ? " -DW8_UNROLL" : ""; }
+  std::string w8sb_grf(uint32_t type, bool mins) const {
+    return w8sb_unroll() && (type == GGML_Q4_K || type == GGML_Q2_K) && !mins && gemm_defaults().w8sb_q4k256
+               ? "-cl-intel-256-GRF-per-thread " : w8dec_grf();
   }
 
   // Gemma's final logit soft-capping happens in the output head's GEMV (heads only ever see <= 8 rows).
@@ -1675,10 +1945,12 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   //  does; 13,921-token prompt: attn_global 11.8 s of 29.7 s GPU. Generation stays float. ARC_G4_ATT8=0: off)
   bool g4_att8_ = false;
   cl_mem qf_ = nullptr, mh2_ = nullptr;
+  cl_mem msum_ = nullptr;  // (two-pass mode: the down input.s per-16 sums, int16 [F / 16][S], the residual.s after; moe_quant -DMSUM)
   size_t q2m_hq_ = 0, q2m_sc_ = 0;  // (the experts' down input: residual offsets in mhq_ / mhsc_, bytes)
   bool q2_off_ = false;
   bool q2_nocap_ = false;  // (the output head's two passes run without their softcap epilogue)
   cl_mem fa_part_ = nullptr;  // (attn_fa_g -DFA_SPLIT partials: 8 rows x heads x 64 splits x (head dim + 2) floats)
+  cl_mem fa_cnt_ = nullptr;   // (attn_fa -DFA_FCOMB: the splits finished per row and head group, back to 0 after each)
   bool q2_fuse_ = false, q2_fused_ = false;  // (matmul -> matmul1: run the fused two-pass GEMV; it ran)
   size_t q2_aq_ = 0, q2_sc_ = 0, q2_ab_ = 0;  // bytes
   std::string q2_defs_;
@@ -1711,7 +1983,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
-    return std::max({hp.n_embd, 2 * hp.n_embd, hp.n_ff, hp.ssm_d_inner, hp.n_head * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
   }
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {
@@ -1821,7 +2093,28 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   //  one a row (Qwen, SB = 1) or hd / 64 (Gemma 4's rings, sb_opt). A launch reads each kv head's positions in its
   //  range at least once, its rows' int8 queries and scales, and writes its output: the split partials (o and the two
   //  softmax terms a split, head and row) or o_'s floats)
-  uint64_t kv_pos_bytes(int hd) const { return 2ull * ((uint64_t)hd + 4ull * (hp.swa_rings ? hd / 64 : 1)); }
+  //  (ARC_KV_V4R: V in 4 bits, hd / 2 bytes)
+  uint64_t kv_pos_bytes(int hd) const {
+    if (kv_v4r() && hd == 256) return (uint64_t)hd + hd / 2 + 8;
+    return 2ull * ((uint64_t)hd + 4ull * (hp.swa_rings ? hd / 64 : 1));
+  }
+  // (--prof's operations of attention, 2026-12-08: the (row, key) pairs of rows p0 .. p0 + T - 1, each seeing keys
+  //  0 .. its position, at most keep of them (the sparse masks' top keys; 0: all), and per pair and query head 2 x hd
+  //  for Q K and 2 x hd for P V)
+  static uint64_t attn_pairs(int p0, int T, int keep) {
+    uint64_t s = 0;
+    for (int t = 0; t < T; ++t) {
+      const uint64_t seen = (uint64_t)p0 + t + 1;
+      s += keep > 0 ? std::min<uint64_t>(seen, (uint64_t)keep) : seen;
+    }
+    return s;
+  }
+  static uint64_t attn_ops(int nq, int hd, int p0, int T, int keep) { return 4ull * hd * nq * attn_pairs(p0, T, keep); }
+  // (float attention's bytes: each kv head's positions' K (kc_bytes a value) and f16 V once, the f32 query rows read
+  //  and the output rows written)
+  uint64_t attn_f_bytes(int nkv, int hd, int npos, int rows, int nq) const {
+    return (uint64_t)nkv * std::max(0, npos) * hd * (kc_bytes() + 2) + 2ull * rows * nq * hd * 4;
+  }
   uint64_t attn_bytes(int nkv, int hd, int npos, int rows, int nq, int splits) const {
     const uint64_t out = splits > 0 ? (uint64_t)rows * splits * nq * (hd + 2) * 4 : (uint64_t)rows * nq * hd * 4;
     return (uint64_t)nkv * std::max(0, npos) * kv_pos_bytes(hd) + (uint64_t)rows * nq * (hd + 4) + out;
@@ -1885,16 +2178,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       else
         CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
       if (hp.ds41) ds_prepare(tokens, T);
-      if (hp.ple_layer >= 0) {
-        if (med) {  // (an image's rows: <|image_pad|> in the n-gram hash, as forward_embd)
-          std::vector<int> ids(tokens, tokens + T);
-          for (int t = 0; t < T; ++t)
-            if (med[t]) ids[t] = hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos;
-          ple_embed(ids.data(), T);
-        } else {
-          ple_embed(tokens, T);
-        }
-      }
+      if (has_ple()) ple_embed_tokens(tokens, T, med);
       return;
     }
     std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
@@ -1964,8 +2248,12 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
       if (L.il == hp.ple_layer) ple_block(L, T, Mp);
+      // (ARC_HC_LFUSE: the previous layer's FFN combine, left to this mixer (below); a pending one for another layer
+      //  belongs to rows a cancel discarded: dropped)
+      const int cmb0 = hc_pend_ld_ >= 0 && hc_pend_il_ + 1 == L.il ? hc_pend_ld_ : -1;
+      hc_pend_ld_ = -1;
       hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
-             L.il == hp.ple_layer ? -1 : 2 * L.il - 1);
+             L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
@@ -1985,6 +2273,16 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         fclose(f);
       }
       layer_moe(L, T, Mp);
+      // (ARC_HC_LFUSE, 2026-12-09: one row's FFN combine done inside the next layer's attention mixer, as ARC_HC_CFUSE
+      //  does the attention combine inside the FFN mixer: one launch fewer a layer, bit for bit. Only where the next
+      //  run_layer is the next layer on the same row: not the last layer (the head, a layer split's stage end and the
+      //  MTP head read the streams), not before the PLE layer (its block reads them first), not with the debug rows
+      //  or DFlash2's capture, not in the chunked prompt loop (forward_chunks: another chunk's layer comes between))
+      if (hc_lfuse_ok(L, T) && !dbg_rows && !dfl_) {
+        hc_pend_ld_ = L.hc_down[1].N;
+        hc_pend_il_ = L.il;
+        return;
+      }
       hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L, T, Mp);
@@ -2124,9 +2422,10 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     // (ARC_ATTN_DEC_KW8=1, 2026-11-23, opt-in: attn_decode's K tile in 8-word block reads, ops_attn.cl -DDEC_KW8, bit
     //  for bit; the Qwen shapes with one scale a row and up to 3 q heads a sub-group)
     const bool dec_kw8 = ap.dec_kw8;
-    auto opts = [&](int tpw) {
+    auto opts = [&](int tpw, int hs_ = 0) {
       return dec_grf + (dec_kw8 ? "-DDEC_KW8 " : "") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-             " -DHS=" + std::to_string(hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd);
+             " -DHS=" + std::to_string(hs_ ? hs_ : hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd) +
+             (drafter ? std::string() : v4r_opt());  // (ARC_KV_V4R: the model's own cache only)
     };
     // split length: the longest (fewest partials to combine, up to smax) that still gives `target` sub-groups
     auto pick_split = [&](int lo, int plast, int sg_per_split, int smax, int target, int& S, int& kstart, int& ns) {
@@ -2164,7 +2463,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
                                         " -DTR=" + std::to_string(tr) + " -DROWVMT", "attn_dsplit");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, ks, SS, nss, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns));
+        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
+        v4w_arg(k, L);
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2195,7 +2495,8 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
         cl_kernel k = kernel("ops", opts(tpw), "attn_split");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, kstart, S, ns, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
-        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns));
+        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
+        if (!drafter) v4w_arg(k, L);
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2205,14 +2506,20 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
           run("attn_combine", k_attn_comb_, 1, &g1, &l1);
         }
       } else {
-        cl_kernel kd = kernel("ops", opts(1), "attn_decode");
+        // (ARC_KV_V4R_WIN's form at 3 q heads a sub-group spilled: the laptop's driver (32.0.101.9175) 5,664 bytes a
+        //  thread at HPG 6, the 27B. With the window it takes 2 heads a sub-group there (1 where 2 does not divide
+        //  hpg): 0 scratch, each head's sums as before. 2026-12-10)
+        const int hs_d = !drafter && kv_v4w() && hs > 2 ? (hpg % 2 == 0 ? 2 : 1) : hs, nsp_d = hpg / hs_d;
+        cl_kernel kd = kernel("ops", opts(1, hs_d), "attn_decode");
         for (int t = r0; t < r0 + n; ++t) {
           const int p = pos0 + t, lo = win ? std::max(0, p - win + 1) : 0;
           int S, kstart, ns, pp = p, row = t, prow = 0;
+          const int nsp = nsp_d;  // (the launch's sub-groups a kv head, for this form)
           pick_split(lo, p, nsp, dec_smax, dec_sg, S, kstart, ns);
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
           size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
-          launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns));
+          launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns), attn_ops(nn, hd, p, 1, win));
+          if (!drafter) v4w_arg(kd, L);
           run(name, kd, 2, gws, lws);
           set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;

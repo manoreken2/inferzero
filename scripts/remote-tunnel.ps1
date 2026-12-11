@@ -36,8 +36,28 @@ if (-not $Name -and -not ($cfg.hosts -contains "*.trycloudflare.com")) {
   exit 1
 }
 try { $null = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$Port/health" } catch {
-  Write-Host "No inferzero server answers on port $Port." -ForegroundColor Yellow
-  exit 1
+  # (a 503 is an answer: "loading" / "compiling", a model switch, the tunnel can open; "error", a GPU hung. Its body:
+  #  PowerShell 7 puts it in ErrorDetails; 5.1 not always, then it is read from the response)
+  $body = "$($_.ErrorDetails.Message)"
+  $resp = $_.Exception.Response
+  if (-not $body -and $resp -is [Net.HttpWebResponse]) {
+    try {
+      $s = $resp.GetResponseStream()
+      if ($s.CanSeek) { $s.Position = 0 }
+      $body = (New-Object IO.StreamReader $s).ReadToEnd()
+    } catch {}
+  }
+  $h = $null
+  try { $h = $body | ConvertFrom-Json } catch {}
+  if ($h.status -eq "loading" -or $h.status -eq "compiling") {
+    Write-Host "The server is loading $($h.model) ($($h.step)): requests wait until it runs." -ForegroundColor Yellow
+  } elseif ($h.status) {
+    Write-Host "The server on port $Port reports: $($h.message)" -ForegroundColor Yellow
+    exit 1
+  } else {
+    Write-Host "No inferzero server answers on port $Port." -ForegroundColor Yellow
+    exit 1
+  }
 }
 Write-Host "Tunnel to http://127.0.0.1:$Port (Ctrl+C closes it). Sign in with the remote password; the address stays private" -ForegroundColor Cyan
 Write-Host "only as long as you do not share it." -ForegroundColor Cyan

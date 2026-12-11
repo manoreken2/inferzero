@@ -32,8 +32,9 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_DEVSYNC=1` | off (2026-11-24, hibagus #90) | a generated token's direct sums meet on the GPUs: each GPU writes the sum's number into a slot in every receiver's memory after its copies, and waits on its GPU for every sender's (Intel's memory-semaphore calls; 32-bit numbers, zeroed by all GPUs together before they reach 2^31). Set, generated tokens' sums take the direct path; the start line names the form or why it is not used. 2 x Pro B70 with `ARC_TP_P2P=1`: 27B +10.4 %, 35B-A3B +7.2 %, the logits the same; four Max 1550 stacks over Xe Link slower (not there). Linux drivers 25.18 / 26.40 only so far |
 | `ARC_TP_EVSUM=1` | removed 2026-11-24 (#89) | the same idea on GPU events: it hung or failed on several drivers (two and four Pro B60s on Windows: the driver's abort at the first generated token; 2 x B70 on 26.40: a hang). Set, it says it was removed |
 | `ARC_TP_OVERLAP=1`, `ARC_TP_LM=1` | off | the prompt sums beside the next chunk's work; `LM`: a dense split model with resident weights runs its prompts layer by layer without the overlap (to measure the two apart) |
-| `ARC_TP_ATT_QSPLIT=1` | off | a MoE model's attention divided by q-head where it would otherwise stay whole on every GPU ("Mixture of experts") |
+| `ARC_TP_ATT_QSPLIT=1` | off | a MoE model's attention divided by q-head where it would otherwise stay whole on every GPU, Flash Next and Qwen4 included ("Mixture of experts") |
 | `ARC_TP_ATT_KVSPLIT=1` | off | a MoE model's attention divided by kv-head over the first GPUs when there are more GPUs than kv-heads (the 35B over 3); the others skip it ("Mixture of experts"). The launchers' switch "Attention by kv-head (3+ GPUs)" (`-Opt kv_split`, `--opt kv_split`) |
+| `ARC_TP_WEIGHTS=a,b,...` | even shares | the tensor split's shares by weight, one positive number per GPU in rank order (`1.1,1.1,0.8`): each GPU's DeltaNet heads, FFN columns, experts and vocabulary rows in that proportion, for cards with different memory or speed. A wrong count or value stops the load with an error. `runz --gpus N` prints each GPU's weight bytes per block (2026-12-10, #139 / #137 by catduckgnaf) |
 | `ARC_TP_RG_GU=0` | on | a split MoE model's expert gate / up on `moe_rg`; `0`: per tile |
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
@@ -69,8 +70,18 @@ between two GPUs per chunk or token.
 - **What it is not:** faster than one card for a single request. A token visits the GPUs in turn, so generation runs
   at about one card's speed, a little less for the hand-offs.
 - **Choosing the cut:** `--tensor-split a,b,...` gives each GPU's share of the layers, in GPU order (e.g. `1,3`: a
-  quarter on GPU 0, the last layers). The default is equal shares. The launchers' option "Multi-GPU by layers" sets
-  `--split layer`.
+  quarter on GPU 0, the last layers). When omitted, `--split layer` queries each GPU's cross-process free local VRAM
+  via Level Zero Sysman (`zesMemoryGetState`), splits layers proportionally, and logs `(auto VRAM x/y GiB)`. Where
+  Sysman is unavailable (or under `ARC_TP_SIM=1`), it falls back to equal shares. The launchers' option "Multi-GPU by
+  layers" sets `--split layer`. `ZES_ENABLE_SYSMAN=1` is set for that alone, before the process's first `zeInit` (a
+  user's own setting is never touched), and a stage's memory plans then count its GPU's free VRAM, not the card's
+  whole memory, so another server's share is respected; `--ctx auto` computes each stage without its `ctx-auto.txt`
+  row, which the free VRAM would move.
+- **At load:** a dry probe of every stage, each on its own GPU with the plan the load gives it, refuses one that
+  cannot hold its layers -- under the auto VRAM shares always, with `--tensor-split` given only where no context
+  fits at all -- saying the GPU and its layers, what they need and what the GPU has less the driver's part, and the
+  ways out (`--ctx <fit>`, `--tensor-split`, fewer GPUs). After a load, a stage that would page says so, as the
+  tensor split's shards do (`runz --must-fit`: exit code 6).
 - **Accuracy:** the same kernels on the same rows in the same order as one GPU, so the logits are the same bit for bit.
   Checked under `ARC_TP_SIM=1` (every stage on GPU 0) against one GPU, byte for byte over the prompt and every
   generated token: the 4B and the 27B, 2 and 3 stages, prompts of 40 and 2,290 tokens, chunk by chunk and layer-major
@@ -89,9 +100,16 @@ between two GPUs per chunk or token.
     of the stage's experts, the RAM tier, any weights in host memory.
   - **Checked:** the 35B over 2 simulated stages, byte for byte one GPU's logits, with every expert cached and with
     2 GiB caches (26-28 % of each stage's experts).
+- **Qwen4 and Flash Next (2026-12-09, #151 by lact-lab):** each stage keeps the per-layer token embedding (PLE)
+  table and state only if it holds the PLE layer, and its own QSA layers' tail keys: in its first DeltaNet layer's state,
+  or in a buffer of their own when the stage has no recurrent layer (a cut such as `--tensor-split 36,3,1`). That buffer
+  goes with the slots, snapshots and saved states. Checked under `ARC_TP_SIM=1` against one GPU, byte for byte: Qwen4
+  35B-A3B UD-IQ4_XS, precise and fast, cuts 20 / 20, 39 / 1 and 37 / 3; the contributor's runs added three stages,
+  `serverz --slots 2` and saved states. Two A770s, one on a PCIe 3.0 x4 slot: generation 16.9 tok/s with the tensor
+  split, 42.0 with the layer split (the contributor's numbers).
 - **Not yet:**
   - saved prompts and sessions in the server (as with the tensor split), images;
-  - MTP drafting, Gemma, Flash Next and DeepSeek;
+  - MTP drafting, Gemma and DeepSeek;
   - a `--ctx` above the largest that fits, with host RAM as the second tier (the experts first, then dense weights);
     CPU experts per stage by its cache share or link (QUEUE, the layer split's memory plan);
   - the hand-off GPU to GPU (it goes through host memory now, ~20 KB a token for the 27B);
@@ -137,6 +155,13 @@ written: `tp_rs_sum` reads it in f32 (bit-identical, 1/N fewer writes). Accuracy
 laptop, 1,687-token prompt + 8 tokens, KL against one GPU): 27B mean 0.0016-0.0018, max 0.0035 (f32 sums 0.0009-0.0012),
 greedy text the same; 35B within the split's own noise (f16 vs f32 sums at the same split 0.0025-0.019 at the prompt's
 last position, 2 vs 4 GPUs with f32 sums 0.0168).
+
+The margin to f16's range (2026-12-10, Qwen4 35B-A3B UD-IQ4_XS over 2 under ARC_TP_SIM, 480 tokens of USAGE.md and 16
+generated, every split sum's partial in both modes): the largest value was 19.3 in the DeltaNet sums, 18.4 in the
+experts', 5.8 in the attention's. The failsafe's limit per part over 2 GPUs is ~32,700, so the partials stay ~1,700x
+below it. Values under f16's normal range (6.1e-5) were at most 0.6 % of the nonzero ones, against an rms of
+0.2-1.4. Over 2 GPUs the model's KL against its f32 reference matches one GPU's in both modes: precise 0.0064 prompt
+path / 0.0040 token by token, against 0.0056 on one GPU.
 
 All GPUs compute the same float sum, so their residual streams stay identical. Host memory is used because Arc B60s on
 Windows have no peer access to each other: `mgpu_probe` on 4× B60 showed every direct copy failing, and copies through
@@ -225,6 +250,19 @@ they read their own memory. The first rule asked for 1.1x and so kept these card
 2026.11.14.06 it asks for 0.8x. On MaineTim's board (issue #19: one card on a chipset x4 slot at 2.4 GB/s, direct
 2.4-2.7 GB/s) the sums now go direct too; that link stays the limit there.
 
+Since 2026-12-10 (#156) the rule is stricter:
+- **Direct only when it times at least as fast as host memory.** B-series pairs keep a 0.98x margin,
+  because of #17: scenic6942's two B60s above timed 14.1 GB/s direct against 14.2 through host memory (0.993), and
+  direct measured 13-17 % faster on prompts with the same logits.
+- **Never on Alchemist unless asked (`ARC_TP_P2P=1`).** Two A770s on Linux (xe, compute runtime 26.05) reset the
+  whole host in the kernel warm-up, the first time the split took the direct path. The 0.8x rule had chosen it at
+  9.3 GB/s direct against 10.9 through host memory. There was no kernel log, and llama.cpp's Vulkan row split reset
+  that host too, so the driver's peer path on that card is the likely cause. With `ARC_TP_P2P=0` it was stable. On
+  Alchemist the start-up doesn't time direct copies either; its log line says why the sums stay in host memory.
+- **The prompt-only split (direct 0.5-0.8x of host memory) only on Max stacks**, where it was measured.
+
+The sums' path doesn't change the numbers: every path adds the same parts in rank order.
+
 A count that does not divide by N is split as evenly as its unit allows, the first GPUs taking one unit more:
 - k-heads in pairs (a pair's v-values are one 256-value block of `ssm_out`'s columns);
 - kv-heads one by one;
@@ -241,7 +279,19 @@ The limits:
 - N at most half the k-heads, at most the kv-heads, at most the FFN width / 256;
 - 2 to 4 GPUs for the 27B and 4B.
 
-MTP / DFlash2 drafting and the NPU are off in a split model. Slots (batched decoding) work since 2026-11-02 (see
+**MTP drafting on the tensor split (`--gpus N --mtp`, 2026-12-10, #160 by catduckgnaf).** GPU 0 loads the model's
+MTP layer and runs it; the other GPUs load none of it. Each draft's last row goes to every shard, each applies its
+slice of the output head, and all agree on one token, so every shard verifies the same drafts. If the layer doesn't
+fit in what is left of GPU 0's share, the run goes on without drafting and says so. Without `--mtp` nothing changes
+(the logits bit for bit). Three Pro B50s, a fresh server per run, A B B A, 3 drafts: the 27B +43.7 % on a code edit
+(29.1 -> 41.9 tok/s) and +39.5 % on a summary; the text the same with and without drafting. On a MoE model the
+verify pass routes to more experts per row: Ornith 35B-A3B lost 12-15 % at 3 drafts and gained up to 18 % at 1
+(`--mtp-drafts 1`). `ARC_MTP_TRACE=1` prints the placement and the draft ids per shard.
+
+DFlash2 drafting and the NPU are off in a split model. Copy drafting (`serverz --mtp --copy-draft`) works on
+the tensor split since 2026-12-10 (#140 by catduckgnaf): the drafts come from the context, so no drafter runs, and
+the split only verifies them. Three Pro B50s, a fresh server per run, A B B A: the 27B's code edit 29.5 -> 33.8
+tok/s (+14.5 %), Ornith 35B-A3B and the summaries unchanged, the text the same with and without it. Slots (batched decoding) work since 2026-11-02 (see
 below).
 
 ### The sums in pieces (`ARC_TP_PIPE`, 2026-11-12, on by default since the same evening; `=0` off)
@@ -408,6 +458,24 @@ file, cache tables).
   first token (cause not known, perhaps kernels compiling): its `tg64` says 13.0 tok/s against 101.6 without it. The
   4,264 tok/s over 4 of an earlier comment (2026-11-02) was a 4K prompt without the switch, so the default did not go
   down: at 16K it gives 3,442-3,535.
+
+  **Over GPU counts that aren't a multiple of the kv-heads (2026-12-10, #157 by catduckgnaf).** The GPUs are shared
+  out over the kv-heads as evenly as they go, then each kv-head's q-heads over its GPUs. Each GPU still holds one
+  kv-head and a whole number of its q-heads, so the kernels are unchanged. Qwen4 (2 kv-heads, 16 q-heads) over 3:
+  4 / 4 / 8 q-heads, so the last GPU does twice the attention work. Over 4 the layout is as before (the 35B's logits
+  over 4 simulated GPUs the same byte for byte). Flash Next and Qwen4 may use it: QSA's block choice comes from the
+  indexer, which every GPU holds whole.
+
+  The attention plan is now built again for each GPU when its q-heads per kv-head differ from the model's. It was
+  built once, before the split divided the heads, so a GPU with 4 q-heads ran Qwen4's precise attention at the
+  plan's 8 q-heads a sub-group, launched no sub-groups and never wrote its output (KL 0.26 against one GPU).
+
+  Three Pro B50s (Linux), Qwen4 UD-IQ4_XS over 3, A B B A, fresh processes:
+  - 4K prompt 1,043 -> 1,081 tok/s (+3.6 %), generation 44.8 -> 46.6 (+4.1 %); 16K prompt +11.3 %;
+  - KL against one GPU 0.00792 / 0.00419 (prompt / decode path), the default split's 0.00735 / 0.00343; same top
+    token 98.6 % on the decode path, 97.9 % on the prompt path (default 98.4 %), so it stays opt-in;
+  - the server's logprobs equal `runz`'s logits (within 1e-13) with and without it;
+  - a 35B-A3B (Ornith) over 3 is 2.6 % slower with it than with `ARC_TP_ATT_KVSPLIT=1`, so it isn't for that model.
 - **Or by kv-head over the first GPUs (`ARC_TP_ATT_KVSPLIT=1`, 2026-12-02, opt-in, PR #112).** For more GPUs than
   kv-heads where the q-head split does not fit, as the 35B over 3: the first GPUs take one kv-head each with its
   q-heads (2 GPUs read half the K / V each where 3 read all of it); the rest keep one kv-head's shape, weights and
@@ -450,7 +518,7 @@ streaming from the SSD. The plan, written before the code:
 | Routed experts (512, 10 per token) | by expert, as the 35B: GPU r holds experts [e0, e1) (128 each over 4), global ids everywhere | the same hooks as the 35B (`tp_moe_mask` / `tp_moe_scatter` / `tp_moe_tiles1` / `tp_moe_combine`); by column would need the 640-wide FFN cut in 256 units, which it is not |
 | Shared expert (FFN 640) | whole on every GPU, added by GPU 0 | 640 is not a multiple of 256; it is ~5 MB a layer |
 | DeltaNet (36 layers, 16 k-heads, 48 v-heads) | by k-head pairs, as the dense models (3 GPUs: 6 / 6 / 4 k-heads) | the largest dense part (~2/3 of the non-expert weights); its sigmoid output gate is per v-head |
-| Attention (12 layers, 2 kv-heads, 24 q-heads) | over 2 GPUs by kv-head (12 q-heads each, half the KV cache); over 3 or 4 whole on every GPU (no sum), as the 35B | the 35B's rule; `ARC_TP_ATT_QSPLIT` stays the 35B's (not tried here) |
+| Attention (12 layers, 2 kv-heads, 24 q-heads) | over 2 GPUs by kv-head (12 q-heads each, half the KV cache); over 3 or 4 whole on every GPU (no sum), as the 35B, or by q-head with `ARC_TP_ATT_QSPLIT=1` (2026-12-09: over 3, 6 / 6 / 12 q-heads; not run on Flash Next itself) | the 35B's rule; the q-head split measured on Qwen4 (same blocks, 16 q-heads) over 3 B50s, see "Mixture of experts" |
 | QSA indexer (keys, pooled-key cache, queries) | whole on every GPU | its block choice is one per row for all heads, from the block input every GPU has |
 | Hyper-connection mixers (`hc_attn_*`, `hc_ffn_*`, `output_hc_*`) | whole on every GPU, on the 4 streams of the residual every GPU holds | they read the whole residual; cutting them would need an all-gather of the 10,240 gates per mixer (97 more sums per token) |
 | PLE (layer 1: the host n-gram rows, key / value, the dilated conv) | whole on every GPU (each shard's thread reads its rows) | small; its state is next to the DeltaNet state of layer 1 |
@@ -460,7 +528,7 @@ streaming from the SSD. The plan, written before the code:
 each with its own weight. Split, each GPU's block output (`ssm_out`, `attn_output`, the MoE combine) is a partial sum;
 it is summed over the GPUs into `hco_` (cleared first: the same sums as the dense models', `tp_reduce_at` with `hco_` as
 the destination) and `hc_combine` then runs as on one GPU. Every GPU gets the same float sum, so the streams stay
-identical. Sums per token: 2 per layer over 2 GPUs (96), 84 over 3 or 4 (the attention whole).
+identical. Sums per token: 2 per layer over 2 GPUs (96), 84 over 3 or 4 (the attention whole; 96 with `ARC_TP_ATT_QSPLIT=1`).
 
 **Expert streaming per shard.** Kept, not refused: each GPU streams and caches only its own experts (the XCache range
 the 35B already has). Over 4 B60s each holds a quarter of the experts, which fits; over 2 the cache holds what fits of
@@ -683,10 +751,11 @@ at once, and their logits are joined into shard 0's, so the server sees the whol
 is one pointer test (logits bit-identical to the build before). A request's cancel (the web UI's stop) is asked on
 shard 0 and its answer shared, so every shard stops at the same point.
 
-Not with `--gpus` yet: MTP / DFlash2, the prompt and session caches on disk, the warm-up. Images: DeepSeek-V4.1 on
-the tensor split since 2026-12-11 (#103) - the encoder loads on shard 0 and `Engine::forward_embd` mirrors its rows
-to every shard like every other mirrored call, and only shard 0's GPU keeps the encoder's room free
-(`EngineOptions::stream_reserve_first`); the other models and the layer split refuse images.
+Not with `--gpus` yet: DFlash2 (MTP works on the tensor split since 2026-12-10), the prompt and session caches on
+disk, the warm-up. Images: DeepSeek-V4.1 on the tensor split since 2026-12-11 (#103) - the encoder loads on shard 0
+and `Engine::forward_embd` mirrors its rows to every shard like every other mirrored call, and only shard 0's GPU
+keeps the encoder's room free (`EngineOptions::stream_reserve_first`); the other models and the layer split refuse
+images.
 
 **The sums in pieces by default (2026-11-12):** measured faster on every machine that ran it (27B 4K prompt: 2 Pro
 B60s 1,298.9 -> 1,368.8 tok/s, 4 Pro B60s 1,629.6 -> 1,734.0; a 27B IQ4_XS 32K prompt over two Arcs, the second
@@ -742,8 +811,9 @@ A GPU that stops answering would otherwise leave the others at a barrier for goo
   are not watched so (they meet at no barrier).
 - **After a fault that left a split model unfreed**, no other split model loads in that server process (its threads
   may still run and would set the new model's flags): the server loads on one GPU and says to restart.
-- The request gets the error (HTTP 500), the server stays up, `/health` answers 503 ("restart the server") and later
-  requests fail at once. The way back is a restart: a GPU that hung keeps its memory and usually its fault until the
+- The request gets the error (HTTP 500), the server stays up, `/health` answers 503 with `"status": "error"` ("restart the
+  server"; also while another model loads, whose own 503 says `"loading"` or `"compiling"`) and later requests fail at
+  once. The way back is a restart: a GPU that hung keeps its memory and usually its fault until the
   driver resets it, so the server does not load the model again by itself.
 
 After such a fault (a barrier or GPU wait that gave up) the split model is never taken as "in step" again: a call
@@ -892,7 +962,7 @@ and 2: the parts of a sum are added in another order, and the second token is a 
   both GPUs work at once. Generation would run the GPUs one after the other: about one GPU's speed, against the tensor
   split's two. So the engine would choose it at load, from the links timed above, only when the link is too slow.
 
-- The launcher (a choice of which GPUs), and with `serverz --gpus`: MTP / DFlash2, the prompt and session
+- The launcher (a choice of which GPUs), and with `serverz --gpus`: DFlash2, the prompt and session
   caches on disk, and images for the models and splits that do not read them yet (DeepSeek-V4.1 does on the
   tensor split, 2026-12-11).
 - MoE models: Gemma 4 26B; the 35B and Flash Next are split and measured over B60s (above).

@@ -148,6 +148,24 @@ inline Plan choose(const std::vector<uint64_t>& lrec, int NE, uint64_t bytes) {
 }
 }  // namespace xpools
 
+// Where a prompt's expert goes in the LRU list. A prompt walks the layers in turn, so an expert it brings into the
+// cache goes to the back: at the front it would push out the next layers' experts each time (see XCache::ensure). Chunk
+// by chunk its first use is its last of the sweep. A layer-major prompt (Engine::forward_layer_major) uses the layer
+// again for each further chunk of its segment: there it stays at the back until the segment ends (2026-12-11; before,
+// the second chunk's hit took it to the front, and a segment read again most of what the one before had read).
+// A segment has a number of its own, never used again, so nothing is to be undone when an error or a cancel ends it.
+struct SegmentOrder {
+  uint32_t now = 0, last = 0;  // (the running segment, 0: none; the last number given)
+  std::vector<uint32_t> in;    // key -> the segment that brought it into the cache last (0: none did)
+  void begin() { now = ++last; }
+  void end() { now = 0; }
+  void enter(size_t key) { in[key] = now; }
+  // a cached expert used: to the back? (fresh: read ahead for this use, XCache::fresh_; keep_front: XCache's)
+  bool back(size_t key, bool prompt, bool fresh, bool keep_front) const {
+    return prompt && !keep_front && (fresh || (now != 0 && in[key] == now));
+  }
+};
+
 #ifndef XCACHE_POOLS_ONLY
 #include "expert_store.h"
 #include <system_error>
@@ -193,6 +211,7 @@ struct XCache {
   // statistics (generation / verification lookups; prompt lookups separately)
   uint64_t hits = 0, misses = 0, p_hits = 0, p_reads = 0, pf_reads = 0, rounds = 0;
   std::vector<uint8_t> fresh_;  // key -> read by a deep prefetch, not used since (see ensure)
+  SegmentOrder seg;             // (the engine begins and ends a layer-major prompt's segments)
   double read_ms = 0, wait_ms = 0;
 
   // Gives the cache's GPU and host memory back (the server switches models in one process: a 35B cache of 8.5 GiB
@@ -211,6 +230,9 @@ struct XCache {
       //  list and 512 events were left behind at every model switch)
       for (const Fill& F : fills_) zrt::event_wait(F.done);  // (guarded: a split model's abort ends it, then return)
       fills_.clear();
+      wait_ens(0);
+      wait_ens(1);
+      if (tc_live_) { zrt::event_wait(tc_ev_); tc_live_ = false; }
       zrt::sync();
     } catch (const std::exception&) {
       return;
@@ -219,8 +241,10 @@ struct XCache {
     for (ze_event_handle_t e : fill_ev_) zeEventDestroy(e);
     fill_ev_.clear();
     if (fill_pool_) { zeEventPoolDestroy(fill_pool_); fill_pool_ = nullptr; }
-    if (tc_ev_) { zeEventDestroy(tc_ev_); tc_ev_ = nullptr; }  // (complement mode's event: the sync above passed it)
+    if (tc_ev_) { zeEventDestroy(tc_ev_); tc_ev_ = nullptr; }  // (complement mode's event: the wait above passed it)
     if (tc_pool_) { zeEventPoolDestroy(tc_pool_); tc_pool_ = nullptr; }
+    for (ze_event_handle_t& e : ens_ev_) if (e) { zeEventDestroy(e); e = nullptr; }
+    if (ens_pool_) { zeEventPoolDestroy(ens_pool_); ens_pool_ = nullptr; }
     comp_reset();
     for (Pool& P : pools) {
       const int per = (int)std::max<uint64_t>(1, (1ull << 30) / std::max<uint64_t>(1, P.rec));
@@ -325,6 +349,8 @@ struct XCache {
     // (self audit 2026-11-20 A3: background fills finished and committed first: one still copying into the piece
     //  freed below wrote freed memory, and its commit later set a slot past the shortened arrays)
     fill_drain();
+    wait_ens(0);
+    wait_ens(1);
     zrt::sync();
     settle_imm();  // (complement mode: the demotions out of the slots given back below have run; nothing waits now)
     Pool* P = nullptr;
@@ -400,6 +426,7 @@ struct XCache {
     pool_of.assign(NL, -1);
     where.assign((size_t)NL * NE, -1);
     fresh_.assign((size_t)NL * NE, 0);
+    seg.in.assign((size_t)NL * NE, 0);
     // (+ one row: an expert id of NE, which the routing kernel leaves when a row's logits are NaN, reads the next
     // row's entry; every entry always holds a valid address, see set_cache)
     xaddr = (uint64_t*)zrt::host_alloc((size_t)(NL + 1) * NE * 8);
@@ -429,6 +456,20 @@ struct XCache {
   // every expert of every layer, each in a record of its own size: the cache that holds them all (set_cache then
   // keeps one pool per size)
   uint64_t all_bytes() const { return xpools::real_bytes(lrec, nloc()); }
+  // the expert bytes the cache's slots hold, without the padding of a pool's smaller records: each pool's slots at
+  // the mean record of its layers (cache_bytes counts the slots; with one or two record sizes the two are equal).
+  // The RAM tier's complement is all_bytes() less this (issue #133, xbuf_auto's "GPU cache + RAM tier")
+  uint64_t cache_real_bytes() const {
+    uint64_t s = 0;
+    for (size_t p = 0; p < pools.size(); ++p) {
+      uint64_t sum = 0;
+      int k = 0;
+      for (size_t l = 0; l < lrec.size() && l < pool_of.size(); ++l)
+        if (pool_of[l] == (int)p && lrec[l]) sum += lrec[l], ++k;
+      s += k ? (uint64_t)((double)pools[p].n * sum / k) : (uint64_t)pools[p].n * pools[p].rec;
+    }
+    return std::min(s, cache_bytes);
+  }
   // Least bytes set_cache takes: every pool holds at least one layer's experts (a prompt chunk uses all of them).
   uint64_t min_bytes() const {
     uint64_t s = 0;
@@ -791,6 +832,7 @@ struct XCache {
       throw;
     }
     fills_.push_back(std::move(F));
+    if (comp()) note_wait();
   }
   // every batch in flight finished and committed (shrink, the destructor: no copy may still write a slot then)
   void fill_drain() {
@@ -866,7 +908,46 @@ struct XCache {
   ze_event_pool_handle_t tc_pool_ = nullptr;
   ze_event_handle_t tc_ev_ = nullptr;
   bool tc_live_ = false;                                 // (tc_ev_ appended, not waited for yet)
+  // 1-token ensure() copy-engine sync (per staging half h = l % 2): signalled on zrt::copy_list() once a layer's
+  // demotions and miss copies finish, waited on by zrt::imm() (device scope: cache invalidation) before the missed
+  // experts' kernels run, and by wait_ens(h) before stage[h] is reused or freed.
+  ze_event_pool_handle_t ens_pool_ = nullptr;
+  ze_event_handle_t ens_ev_[2] = {nullptr, nullptr};
+  bool ens_ev_live_[2] = {false, false};
+  void wait_ens(int h) {
+    if (h < 0 || h > 1 || !ens_ev_live_[h]) return;
+    if (zeEventHostSynchronize(ens_ev_[h], 0) != ZE_RESULT_SUCCESS) zrt::event_wait(ens_ev_[h]);
+    ens_ev_live_[h] = false;
+  }
+  ze_event_handle_t ensure_event(int h) {
+    if (!ens_pool_) {
+      ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 2};
+      ZE_CHECK(zeEventPoolCreate(zc, &pd, 1, &zrt::D().dev, &ens_pool_));
+      for (uint32_t k = 0; k < 2; ++k) {
+        ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, k, 0x4 /* signal: host scope */, 0x2 /* wait: device scope */};
+        ZE_CHECK(zeEventCreate(ens_pool_, &ed, &ens_ev_[k]));
+      }
+    }
+    return ens_ev_[h & 1];
+  }
   std::vector<Demo> pf_dem_;                             // (a deep prefetch's demotions, in the tier at join())
+  // (issue #133: the bytes of tier records waiting now, published or given back later; their peak for the end line.
+  //  Since 2026-12-08 also the peak of the freed ones alone: a demotion's record holds its expert while its copy runs,
+  //  room the complement uses; a record freed and not yet given back holds none. StealthDrifter's B580 showed 0.39 GB
+  //  waiting at most, both kinds together)
+  void note_wait() {
+    uint64_t b = 0, fr = 0;
+    for (const Demo& d : tc_dem_) b += st.tier_bytes(st.layers[d.l].rec);
+    for (const Demo& d : pf_dem_) b += st.tier_bytes(st.layers[d.l].rec);
+    for (const auto& f : tc_free_) fr += st.tier_bytes(f.first);
+    for (const Fill& F : fills_)
+      for (const Demo& d : F.dem) b += st.tier_bytes(st.layers[d.l].rec);
+    b += fr;
+    uint64_t p = st.comp_wait_peak.load();
+    while (b > p && !st.comp_wait_peak.compare_exchange_weak(p, b)) {}
+    p = st.comp_wait_free_peak.load();
+    while (fr > p && !st.comp_wait_free_peak.compare_exchange_weak(p, fr)) {}
+  }
   std::vector<std::pair<int, const void*>> pf_hits_;     // (its experts copied from the tier: left it at join())
   bool comp() const { return st.complement(); }
   bool fill_busy(size_t key) const { return !fill_pend_.empty() && fill_pend_[key]; }
@@ -880,7 +961,7 @@ struct XCache {
   // always: they were queued before the layers that came since), then they enter the tier / become free
   void settle_imm() {
     if (!tc_live_) return;
-    zrt::event_wait(tc_ev_);  // (guarded, as fill_commit_at)
+    if (zeEventHostSynchronize(tc_ev_, 0) != ZE_RESULT_SUCCESS) zrt::event_wait(tc_ev_);  // (guarded, as fill_commit_at)
     tc_live_ = false;
     for (const Demo& d : tc_dem_) tier_publish(d.l, d.e, d.rec);
     for (auto& [rec, p] : tc_free_) st.give_back(rec, p);
@@ -909,6 +990,11 @@ struct XCache {
   //  (its thread reads the tier), the layer ensure() serves now (ARC_XCPU's CPU reads its records) and the one before)
   std::list<std::pair<int, char*>> tq_;
   int ens_l_ = -1;  // (the layer of the latest ensure())
+  std::atomic<bool> prompt_now_{false};  // (the latest ensure() served a prompt chunk: demote's scan rule, below)
+  static bool tier_scan() {
+    static const bool on = !getenv("ARC_XTIER_SCAN") || atoi(getenv("ARC_XTIER_SCAN")) != 0;
+    return on;
+  }
   void tier_publish(int l, int e, char* rec) {
     if (!st.publish(l, e, rec)) return;
     tq_.push_back({l * NE + e, rec});
@@ -916,21 +1002,33 @@ struct XCache {
       for (auto it = tq_.begin(); it != tq_.end();)
         it = st.ram_src(it->first / NE, it->first % NE) == it->second ? std::next(it) : tq_.erase(it);
   }
+  // (first the oldest of the same size (the same slot, where the sizes share one: any record, ExpertStore::tier_bytes),
+  //  its record taken whole, as before; none of that size to take (a file with
+  //  records of several sizes, issue #133, 2026-12-08): the oldest of any size, each record freed into the free space
+  //  around it (ExpertStore::give_back, zero/tier_free.h) until a range holds rec, at most 64)
   char* tier_evict(uint64_t rec) {
-    int scanned = 0;
-    for (auto it = tq_.begin(); it != tq_.end() && scanned < 4096;) {
-      const int key = it->first, l = key / NE, e = key % NE;
-      if (st.ram_src(l, e) != it->second) { it = tq_.erase(it); continue; }
-      ++scanned;
-      const int h = l % 2;
-      const bool staged = stage_layer[h] == l && std::find(stage_e[h].begin(), stage_e[h].end(), e) != stage_e[h].end();
-      if (st.layers[l].rec != rec || l == ens_l_ || l == last_l || (pf_.joinable() && l == pf_layer_) ||
-          fill_busy((size_t)key) || staged) {
-        ++it;
-        continue;
+    for (int pass = 0; pass < 2; ++pass) {
+      int scanned = 0, freed = 0;
+      for (auto it = tq_.begin(); it != tq_.end() && scanned < 4096 && freed < 64;) {
+        const int key = it->first, l = key / NE, e = key % NE;
+        if (st.ram_src(l, e) != it->second) { it = tq_.erase(it); continue; }
+        ++scanned;
+        const int h = l % 2;
+        const bool staged = stage_layer[h] == l && std::find(stage_e[h].begin(), stage_e[h].end(), e) != stage_e[h].end();
+        if ((pass == 0 && st.tier_bytes(st.layers[l].rec) != st.tier_bytes(rec)) || l == ens_l_ || l == last_l || (pf_.joinable() && l == pf_layer_) ||
+            fill_busy((size_t)key) || staged) {
+          ++it;
+          continue;
+        }
+        it = tq_.erase(it);
+        if (char* r = st.unhook(l, e)) {
+          ++st.comp_evicted;
+          if (pass == 0) return r;
+          st.give_back(st.layers[l].rec, r);
+          ++freed;
+          if (char* d = st.comp_new(rec)) return d;
+        }
       }
-      it = tq_.erase(it);
-      if (char* r = st.unhook(l, e)) { ++st.comp_evicted; return r; }
     }
     return nullptr;
   }
@@ -942,10 +1040,17 @@ struct XCache {
     const uint64_t rec = st.layers[l].rec;
     char* d = nullptr;
     if (chain) {
-      auto it = chain->find(rec);
+      auto it = chain->find(st.tier_bytes(rec));  // (keyed by the bytes in the tier: a slot fits any record)
       if (it != chain->end() && !it->second.empty()) d = it->second.back(), it->second.pop_back();
     }
     if (!d) d = st.comp_new(rec);
+    // (a prompt chunk with the tier full: the demotion is dropped, no older record evicted for it (#123, 2026-12-09).
+    //  A chunk sweeps the layers in order and touches nearly every expert, so evicting the record demoted longest ago
+    //  took exactly what the next chunk needed: a B580 Qwen3.6 35B read ~7x the shortfall a pass. bench/xtrace_sim
+    //  --tier, the laptop's trace of the 35B (15K-token prompt in chunks of 2,048, 256 tokens), a 22 % cache and a 63 %
+    //  tier: SSD reads 17,398 -> 10,242, the prompt's 16,300 -> 8,988, the generation's second half 338 -> 298.
+    //  Generation keeps evicting oldest first. ARC_XTIER_SCAN=0: evict on prompts too, as before)
+    if (!d && prompt_now_.load(std::memory_order_relaxed) && tier_scan()) { ++st.comp_scan; return false; }
     if (!d) d = tier_evict(rec);
     if (!d) { ++st.comp_lost; return false; }
     ZE_CHECK(zeCommandListAppendMemoryCopy(cl, d, src, rec, nullptr, 0, nullptr));
@@ -1013,6 +1118,11 @@ struct XCache {
     static const bool d = !(getenv("ARC_XCOPY") && atoi(getenv("ARC_XCOPY")) == 0);
     return d;
   }
+  // (1-token ensure() copy-engine overlap: discrete GPUs with a dedicated copy engine only;
+  //  ARC_XCOPY=0, iGPUs, and GPUs without a copy engine keep the immediate-list path unchanged)
+  static bool copy_overlap_on() {
+    return deep_on() && !zrt::integrated() && zrt::has_copy_engine();
+  }
   void prefetch_deep(int X) {
     const zrt::WhyDefault why_("expert cache: prefetch");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
     if (pf_.joinable()) {
@@ -1055,11 +1165,14 @@ struct XCache {
       push_back(P, sl);  // (as the prompt's misses in ensure: see there)
       xaddr[key] = (uint64_t)P.addr[sl];
       fresh_[key] = 1;
+      seg.enter(key);
       todo.push_back({e, P.addr[sl]});
     }
     if (todo.empty()) return;
     pf_reads += todo.size();
     const int h = X % 2;
+    wait_ens(0);
+    wait_ens(1);
     stage_layer[h] = -1;
     pf_layer_ = X;
     ze_command_list_handle_t cc = zrt::copy_list();
@@ -1079,8 +1192,10 @@ struct XCache {
     // (complement mode: the SSD's reads stay out of the tier; the experts these slots held go into it, copied out on
     //  the copy engine's list before the thread's copies overwrite the slots (in order on that list); in the tier at
     //  join(), when the thread has waited for the list. Inside the try: a failed copy or record signals the event)
-    if (comp())
+    if (comp()) {
       for (auto& [k, a] : victims) demote(k, a, cc, pf_dem_);
+      note_wait();
+    }
     pf_hits_.clear();
     pf_ = std::thread([this, todo = std::move(todo), h, cc, rec, X, ev, pev, dev = &zrt::D(), guarded = zrt::tp_guarded,
                        comp_hits = comp()] {
@@ -1139,6 +1254,7 @@ struct XCache {
     if (X < 0 || X >= NL || pool_of[X] < 0) return;
     const int h = X % 2;
     if (stage_layer[h] == X) return;  // (layer-major prompts: already prefetched for an earlier chunk)
+    wait_ens(h);
     stage_layer[h] = X;
     stage_ra[h] = false;
     stage_e[h].clear();
@@ -1194,6 +1310,7 @@ struct XCache {
     join();
     if (X < 0 || X >= NL || pool_of[X] < 0) return;
     const int h = X % 2;
+    wait_ens(h);
     stage_e[h].clear();
     stage_src[h].clear();
     pf_reqs_.clear();
@@ -1324,6 +1441,7 @@ struct XCache {
     const zrt::WhyDefault why_("expert cache: ensure");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
     trace_ensure(l, ids, n, prompt);
     ens_l_ = l;  // (complement mode: tier_evict leaves this layer's records alone)
+    prompt_now_.store(prompt, std::memory_order_relaxed);
     // (a deep prefetch of another layer keeps running, unless it uses this layer's staging half)
     if (pf_layer_ < 0 || pf_layer_ == l || pf_layer_ % 2 == l % 2) join();
     const int busy = pf_.joinable() ? pf_layer_ : -1;
@@ -1343,7 +1461,8 @@ struct XCache {
     // hits first, to the front (the victims below skip this call's experts anyway); a prompt's experts that a deep
     // prefetch read stay at the back, as its misses go there: a prompt walks the layers in turn, and an LRU list that
     // takes every new expert to the front then loses the next layers' experts each time (Qwen3.6 35B, 97 % cached:
-    // 7637 records read for a 9000-token prompt instead of 846)
+    // 7637 records read for a 9000-token prompt instead of 846). The same for what a layer-major segment brought in,
+    // until it ends: SegmentOrder
     for (size_t i = 0; i < n; ++i) {
       const int e = ids[i];
       if (!mine(e) || seen[e]) continue;
@@ -1353,7 +1472,7 @@ struct XCache {
       if (prompt) ++p_hits; else ++hits;
       uint8_t& fr = fresh_[(size_t)l * NE + e];
       unlink(P, s);
-      if (prompt && fr && !keep_front) push_back(P, s); else push_front(P, s);
+      if (seg.back((size_t)l * NE + e, prompt, fr != 0, keep_front)) push_back(P, s); else push_front(P, s);
       fr = 0;
       xa[e] = (uint64_t)P.addr[s];
     }
@@ -1363,6 +1482,25 @@ struct XCache {
     //  take from the tier, reused for its later demotions (in order on this list) and free after tc_ev_)
     const bool cm = comp() && !miss.empty();
     if (cm) settle_imm();
+    // (1-token misses: copy on zrt::copy_list() so PCIe DMA overlaps with ARC_XSPLIT hits on the compute engine;
+    //  ARC_XCOPY=0, iGPUs, and GPUs without a copy engine keep all copies on zrt::imm().
+    //  Why the copy list needs no wait on the compute list before it writes a victim slot: both callers of a 1-token
+    //  or verify ensure() (engine_moe.h, engine_stream.h stream_layer) read the routing first, a blocking read that
+    //  flushes and syncs the compute list (clEnqueueReadBuffer: zrt::sync). Queued on it from there: only this layer's
+    //  hits (the split path), and a victim is never one of this layer's experts (skip below). Earlier layers, recorded
+    //  batches and a verify pass's rows have all run.
+    //  Why the tier records it reads stay intact until it ran: the host never writes a published record. Outside
+    //  complement mode the tier only grows (read() with keep takes a new record, ram_take, and none is ever freed);
+    //  in complement mode the SSD's reads stay out of it (into stage[h], wait_ens) and records are written only by
+    //  demotions, GPU copies. A record copied here is unhooked (queue_copy) and given back only after tc_ev_, on
+    //  copy_cl after the copies; one kept for a pending fill can be taken later, but its demotion is queued on
+    //  copy_cl (in order), zrt::imm() or the fill list (after F.start on zrt::imm()), both behind the barrier on ev
+    //  below)
+    const bool use_copy = !prompt && !miss.empty() && copy_overlap_on();
+    if (use_copy && pf_.joinable()) join();  // (copy_list() is single-threaded: no deep prefetch thread running)
+    if (!miss.empty()) wait_ens(h);          // (ensure any prior copy out of stage[h] finished before reusing it)
+    ze_command_list_handle_t copy_cl = use_copy ? zrt::copy_list() : nullptr;
+    auto cl_copy = [&]() -> ze_command_list_handle_t { return use_copy ? copy_cl : zrt::imm(); };
     std::vector<std::pair<int, int>> vkey;
     std::map<uint64_t, std::vector<char*>> chain;
     // slots for the misses: never-used ones, then from the back of the list
@@ -1422,6 +1560,7 @@ struct XCache {
       const size_t key = (size_t)l * NE + e;
       P.key[s] = (int)key;
       where[key] = s;
+      seg.enter(key);
       if (prompt && !keep_front) push_back(P, s); else push_front(P, s);
       xa[e] = (uint64_t)P.addr[s];
     }
@@ -1440,7 +1579,8 @@ struct XCache {
         for (size_t i = 0; i < miss.size(); ++i)
           if (pre[miss[i]] >= 0) used_rec[pre[miss[i]]] = 1, ra_used += stage_ra[h];  // (a read-ahead's half only)
       } else {
-        zrt::sync();
+        if (use_copy) zrt::list_wait(copy_cl);
+        else zrt::sync();
         ++rounds;
       }
       int next_free = 0;
@@ -1461,26 +1601,59 @@ struct XCache {
       if (first)
         for (size_t j = i; j < miss.size(); ++j)
           if (pre[miss[j]] >= 0) copies.push_back({pre[miss[j]], slot[j], -1}), pre[miss[j]] = -2;
-      if (!reqs.empty()) {
-        const auto t0 = std::chrono::steady_clock::now();
-        st.read(reqs, 0, false, !comp());  // (complement mode: the SSD's reads stay out of the tier)
-        read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      }
-      for (auto& c : copies) {
-        const void* src = c.req >= 0 ? reqs[c.req].src
-                          : (size_t)c.rec < stage_src[h].size() ? stage_src[h][c.rec] : stage[h] + (size_t)c.rec * stage_rec;
-        if (cm) {  // (the slot's old expert into the tier first, on this list: before the copy below overwrites it)
-          for (auto& v : vkey)
-            if (v.first == c.slot && v.second >= 0) {
-              demote(v.second, P.addr[c.slot], zrt::imm(), tc_dem_, &chain);
-              v.second = -1;
-            }
-        }
-        ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), P.addr[c.slot], src, st.layers[l].rec, nullptr, 0, nullptr));
+      auto demote_slot = [&](int sl) {
+        if (!cm) return;
+        for (auto& v : vkey)
+          if (v.first == sl && v.second >= 0) {
+            demote(v.second, P.addr[sl], cl_copy(), tc_dem_, &chain);
+            v.second = -1;
+          }
+      };
+      auto queue_copy = [&](const Copy& c, const void* src) {
+        demote_slot(c.slot);
+        ZE_CHECK(zeCommandListAppendMemoryCopy(cl_copy(), P.addr[c.slot], src, st.layers[l].rec, nullptr, 0, nullptr));
         if (cm) {  // (copied from the tier: the expert leaves it, its record free for this call's next demotions)
           const int e = P.key[c.slot] % NE;
           if (!fill_busy((size_t)l * NE + e) && src == st.ram_src(l, e))
-            if (char* r = st.unhook(l, e)) chain[st.layers[l].rec].push_back(r), ++st.comp_reused;
+            if (char* r = st.unhook(l, e)) chain[st.tier_bytes(st.layers[l].rec)].push_back(r), ++st.comp_reused;
+        }
+      };
+      if (use_copy) {
+        // (start prefetched, RAM-tier H2D copies and all D2H demotions on copy_cl BEFORE blocking on SSD reads, so
+        //  Copy Engine DMA overlaps with both the GPU's hits kernels and CPU SSD I/O)
+        std::vector<ExpertStore::Req> ssd_reqs;
+        std::vector<size_t> ssd_idx;
+        for (size_t k = 0; k < copies.size(); ++k) {
+          const Copy& c = copies[k];
+          if (c.req < 0) {
+            const void* src = (size_t)c.rec < stage_src[h].size() ? stage_src[h][c.rec] : stage[h] + (size_t)c.rec * stage_rec;
+            queue_copy(c, src);
+          } else if (const void* rm = st.ram_src(l, reqs[c.req].expert)) {
+            ++st.ram_hits;
+            queue_copy(c, rm);
+          } else {
+            ssd_idx.push_back(k);
+            ssd_reqs.push_back(reqs[c.req]);
+          }
+        }
+        if (cm && !ssd_reqs.empty())
+          for (size_t k : ssd_idx) demote_slot(copies[k].slot);
+        if (!ssd_reqs.empty()) {
+          const auto t0 = std::chrono::steady_clock::now();
+          st.read(ssd_reqs, 0, false, !comp());
+          read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          for (size_t j = 0; j < ssd_idx.size(); ++j) queue_copy(copies[ssd_idx[j]], ssd_reqs[j].src);
+        }
+      } else {
+        if (!reqs.empty()) {
+          const auto t0 = std::chrono::steady_clock::now();
+          st.read(reqs, 0, false, !comp());  // (complement mode: the SSD's reads stay out of the tier)
+          read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        for (auto& c : copies) {
+          const void* src = c.req >= 0 ? reqs[c.req].src
+                            : (size_t)c.rec < stage_src[h].size() ? stage_src[h][c.rec] : stage[h] + (size_t)c.rec * stage_rec;
+          queue_copy(c, src);
         }
       }
       // next round: the misses not done yet (skipping prefetched ones copied above)
@@ -1498,6 +1671,13 @@ struct XCache {
       first = false;
     }
     } catch (...) {
+      // (the copies queued on copy_cl may still read the staging half and the slots: waited for before the cleanup. A
+      //  hang or lost device in that wait is not swallowed: it is the error that goes on, the original one dropped, so
+      //  the run stops as a device error, PR #165 review)
+      std::exception_ptr wait_err;
+      if (use_copy) {
+        try { zrt::list_wait(copy_cl); } catch (...) { wait_err = std::current_exception(); }
+      }
       // (a failed read, sync or copy: the misses whose copies are not queued yet leave the cache, as drop_prefetch
       // does, else they would stay cached with whatever their slots held; their xaddr entries keep pointing at
       // valid slots. Slots taken but not entered yet go back to the list, free)
@@ -1513,12 +1693,14 @@ struct XCache {
       stage_layer[h] = -1;
       // (complement mode: this call's demotions and freed records are left unused, as their copies may not have run)
       tc_dem_.clear(), tc_free_.clear();
+      if (wait_err) std::rethrow_exception(wait_err);
       throw;
     }
-    stage_layer[h] = -1;  // (its records are queued for copying; the half is free after the next sync)
+    stage_layer[h] = -1;  // (its records are queued for copying; the half is free after the next sync / wait_ens)
     if (cm) {
       for (auto& [rec, v] : chain)
         for (char* p : v) tc_free_.push_back({rec, p});
+      note_wait();
       if (!tc_dem_.empty() || !tc_free_.empty()) {
         if (!tc_pool_) {
           ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 1};
@@ -1527,9 +1709,16 @@ struct XCache {
           ZE_CHECK(zeEventCreate(tc_pool_, &ed, &tc_ev_));
         }
         ZE_CHECK(zeEventHostReset(tc_ev_));
-        ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), tc_ev_, 0, nullptr));  // (signalled once the copies above ran)
+        ZE_CHECK(zeCommandListAppendBarrier(cl_copy(), tc_ev_, 0, nullptr));  // (signalled once the copies above ran)
         tc_live_ = true;
       }
+    }
+    if (use_copy) {
+      ze_event_handle_t ev = ensure_event(h);
+      ZE_CHECK(zeEventHostReset(ev));
+      ZE_CHECK(zeCommandListAppendBarrier(copy_cl, ev, 0, nullptr));
+      ens_ev_live_[h] = true;
+      ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &ev));
     }
     if (dummy_rest) {
       const uint64_t any = (uint64_t)P.addr[0];

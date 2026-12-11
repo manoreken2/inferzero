@@ -82,7 +82,7 @@
     std::vector<uint32_t> types = {GGML_Q8_0, GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_1, GGML_Q2_K, GGML_Q3_K,
                                    GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS,
                                    GGML_IQ3_S, GGML_IQ1_S, GGML_IQ1_M, GGML_IQ4_NL, GGML_IQ4_XS, GGML_MXFP4, GGML_NVFP4,
-                                   GGML_Q2_0, GGML_AR4_128, GGML_BF16, GGML_F16};
+                                   GGML_Q2_0, GGML_BF16, GGML_F16};
     if (!o.types.empty()) {
       std::vector<uint32_t> keep;
       for (uint32_t t : types)
@@ -233,7 +233,7 @@
               p[j] = c;
             }
           break;
-        case GGML_Q4_0: case GGML_Q5_0: case GGML_Q8_0: case GGML_IQ4_NL: case GGML_AR4_128:
+        case GGML_Q4_0: case GGML_Q5_0: case GGML_Q8_0: case GGML_IQ4_NL:
         case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_IQ1_S:
         case GGML_IQ4_XS:
           f16(p, true);
@@ -414,7 +414,6 @@
     if (Kp > kmax) return skip("K over this model's activation buffers (" + std::to_string(kmax) + "): --model with wider rows");
     if (Mp > mmax) return skip("rows over this model's chunk (" + std::to_string(mmax) + ")");
     if (T > 8 && (N % 16 || Kp % 256)) return skip("the GEMM takes N x 16, K x 256 (a model's matrix of this shape: GEMV only)");
-    if (type == GGML_AR4_128 && K % 128) return skip("AR4_128 rows of 128");
     {  // (the case's buffers must fit in what the engine left of the GPU's memory: a MoE model's expert cache takes most)
       // (+ a margin of 1.5 GiB: with the 35B-A3B's expert cache (17.5 of 19.9 GiB) a head-sized case of 1.4 GiB went
       //  out of device memory at its upload with ~1 GiB left)

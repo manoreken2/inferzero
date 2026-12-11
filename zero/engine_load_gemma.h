@@ -216,26 +216,28 @@
     clFinish(cl_.queue);
   }
 
+  void load_ple_table() {
+    ple_table_ = &f_.get("per_layer_token_embd.weight");
+    if ((int)ple_table_->dims[0] != hp.ple_dim) throw std::runtime_error("unexpected PLE table shape");
+    // (every hash column inside the table: a vocab of 0 divided by zero, one past the rows read past the file;
+    //  as DeepSeek's Engram check, audit 2026-11-18)
+    const uint64_t rows = ple_table_->dims.size() > 1 ? (uint64_t)ple_table_->dims[1] : 0;
+    for (int h = 0; h < (hp.ple_ng - 1) * hp.ple_per; ++h)
+      if (hp.ple_voc[h] <= 0 || hp.ple_off[h] < 0 || (uint64_t)hp.ple_off[h] + (uint64_t)hp.ple_voc[h] > rows)
+        throw std::runtime_error("PLE hash columns past the table");
+  }
+
   void load_head() {
     if (hp.hc) {
       out_hc_norm_ = load_f32("output_hc_norm.weight");
       out_hc_down_ = load_hc_down("output_hc_down.weight", "");
       out_hc_up_ = load_hc_up("output_hc_up.weight");
-      if (hp.ple_layer >= 0) {
-        ple_table_ = &f_.get("per_layer_token_embd.weight");
-        if ((int)ple_table_->dims[0] != hp.ple_dim) throw std::runtime_error("unexpected PLE table shape");
-        // (every hash column inside the table: a vocab of 0 divided by zero, one past the rows read past the file;
-        //  as DeepSeek's Engram check, audit 2026-11-18)
-        const uint64_t rows = ple_table_->dims.size() > 1 ? (uint64_t)ple_table_->dims[1] : 0;
-        for (int h = 0; h < (hp.ple_ng - 1) * hp.ple_per; ++h)
-          if (hp.ple_voc[h] <= 0 || hp.ple_off[h] < 0 || (uint64_t)hp.ple_off[h] + (uint64_t)hp.ple_voc[h] > rows)
-            throw std::runtime_error("PLE hash columns past the table");
-      }
     } else {
       out_norm_ = load_f32("output_norm.weight");
     }
     // lm_head is only ever a GEMV on the last token: keep just the raw rows.
-    const GgufTensor& lt = tp_head(f_.find("output.weight") ? f_.get("output.weight") : *tok_embd_);
+    const GgufTensor& lt_full = f_.find("output.weight") ? f_.get("output.weight") : *tok_embd_;
+    const GgufTensor& lt = tp_head(lt_full);
     lm_head_.N = (int)lt.dims[1];
     lm_head_.K = (int)lt.dims[0];
     // (ARC_HEAD_Q=q4_0 / q5_0, 2026-11-24, Inkling 2's I2 step 5, opt-in with its own KL run: the head requantized

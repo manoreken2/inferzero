@@ -37,34 +37,18 @@
 #define Q4_1 3  // (#88, 2026-11-23: as Q5_1 without the fifth bit; it was requantized to Q8_0 on the CPU at load)
 #define Q5_0 6  // (the same day: d (q - 16), q = 0..31, exact in int8)
 #define Q8_1 9  // (the same day: d q with a block sum the GEMV does not need, exact in int8)
-// (a private inferzero type, not a GGML one: AutoRound INT4, 128 values to one f16 scale, zero point 8, pull request
-//  #22; tools/import_autoround_experts.py)
-#define AR4_128 0x41523447
 // The per-type lists, in one place (a new type goes here, and in src/quants.h is_per32_type / is_small_block_type):
 // per-32 float scales (decoded into the W8 GEMM's VARIANT 4 layout: one f32 per 32-block in the header; C++
 // is_per32_type)
-#define PER32 (QT == Q8_0 || QT == Q4_0 || QT == IQ4_NL || QT == Q2_0 || QT == MXFP4 || QT == AR4_128 || QT == Q5_1 || QT == Q4_1 || QT == Q5_0 || QT == Q8_1 || \
+#define PER32 (QT == Q8_0 || QT == Q4_0 || QT == IQ4_NL || QT == Q2_0 || QT == MXFP4 || QT == Q5_1 || QT == Q4_1 || QT == Q5_0 || QT == Q8_1 || \
                QT == NVFP4)
 // a vector decoder, vblock (gemv_v, and the experts' MOE_VB / moe_rg): each 32-block read straight into registers
 // (NVFP4 only in its exact per-16 form, NV16: the expert kernels of -DMOE_Q; its folded form stays on decode32, so
 //  gemv_v and the dense paths are as before. 2026-11-24, after skipzx-lab's B60: the per-tile experts still 1.50x /
 //  1.64x IQ4_NL's time through the staged window, #45)
-#define VB_TYPE (QT == AR4_128 || QT == IQ4_XS || QT == Q6_K || QT == Q4_0 || QT == Q8_0 || QT == IQ4_NL || QT == Q2_0 || \
+#define VB_TYPE (QT == IQ4_XS || QT == Q6_K || QT == Q4_0 || QT == Q8_0 || QT == IQ4_NL || QT == Q2_0 || \
                  QT == MXFP4 || (QT == NVFP4 && NV16_ON))
 
-#if QT == AR4_128
-// AR4_128's GPU superblock: the two 128-groups' f16 scales, then 8 x 16 nibble bytes in Q4_0 order, 4 pad bytes. A
-// 32-block's 16 bytes -> 8 words of four int8 values (low nibbles 0..15, high nibbles 16..31), each nibble - 8.
-inline void ar4_unpack(uint4 q, uint* w) {
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const uint v = q[k];
-    const uint lo = v & 0x0f0f0f0fu, hi = (v >> 4) & 0x0f0f0f0fu;
-    w[k] = ((lo | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
-    w[k + 4] = ((hi | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
-  }
-}
-#endif
 // header uints per superblock and lane: W8 (d, dmin, 16 scales, 16 mins) or, for PER32, the 8 f32 block scales in
 // the layout of the GEMM's native Q8_0 form (kernels/gemm.cl QTYPE 8), which reads the decoded weights directly
 #if PER32 && defined(NV16) && defined(W8_NV16)
@@ -89,9 +73,7 @@ inline void ar4_unpack(uint4 q, uint* w) {
 #define IQ1_M 29
 #define IQ1_S 19
 
-#if QT == AR4_128
-#define BB 132
-#elif QT == Q2_K
+#if QT == Q2_K
 #define BB 84
 #elif QT == Q3_K
 #define BB 110
@@ -278,12 +260,7 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
                      int* pmn0, int* pmn1, float* pd, float* pdmin) {
   int sc0, sc1, mn0 = 0, mn1 = 0;
   float d, dmin = 0.0f;
-#if QT == AR4_128
-  d = f16(rd16(p + 2 * (ib / 4)));
-  sc0 = sc1 = 1;
-  const uchar* q = p + 4 + ib * 16;
-  ar4_unpack((uint4)(rd32(q), rd32(q + 4), rd32(q + 8), rd32(q + 12)), w);
-#elif QT == Q2_K
+#if QT == Q2_K
   d = f16(rd16(p + 80));
   dmin = f16(rd16(p + 82));
   sc0 = p[2 * ib] & 0xF; mn0 = p[2 * ib] >> 4;
@@ -847,7 +824,7 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
   //  indexed at run time through the address register: a Pro B70's Q5_K decode_w8 7.26 ms a launch against Q4_K's
   //  0.71. Unrolled: 0 indirect accesses, no spill on bmg / mtl / dg2 / tgllp. Q2_K and Q4_K as before: unrolled they
   //  spill (8-16 registers) on several of those)
-#if QT == Q5_K
+#if QT == Q5_K || defined(W8_UNROLL)
 #define W8RQ_UNROLL _Pragma("unroll")
 #else
 #define W8RQ_UNROLL
@@ -903,6 +880,9 @@ __kernel void decode_w8_sb(__global const uchar* raw, int N, int K, __global con
 #else
   uint scw[4] = {0, 0, 0, 0}, mnw[4] = {0, 0, 0, 0};
   float d0 = 0.0f, dm0 = 0.0f;
+#ifdef W8_UNROLL
+#pragma unroll
+#endif
   for (int ib = 0; ib < 8; ++ib) {
     uint w[8];
     int sc0, sc1, mn0, mn1;
@@ -1794,11 +1774,7 @@ inline void vb_tables(__local uint* kt, __global const uint* tabs) {}
 inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint* w, float* d, float* dmin, int* sc0,
                    int* sc1, int* mn0, int* mn1) {
   __global const uint* pu = (__global const uint*)p;
-#if QT == AR4_128
-  *d = f16(((__global const ushort*)p)[ib / 4]);
-  *dmin = 0.0f; *sc0 = *sc1 = 1; *mn0 = *mn1 = 0;
-  ar4_unpack(vload4(0, pu + 1 + 4 * ib), w);
-#elif QT == IQ4_XS
+#if QT == IQ4_XS
   const uint2 h = vload2(0, pu);
   const uint4 q = vload4(0, (__global const uint*)(p + 8 + 16 * ib));
   *d = f16(h.x & 0xFFFFu);

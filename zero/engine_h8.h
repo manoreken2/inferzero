@@ -24,7 +24,7 @@
 // per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller blocks (tests).
 
   bool h8_ = false;
-  std::string h8_src_, x8_src_, rot_src_;
+  std::string h8_src_, x8_src_, rot_src_, mxw8_src_;  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8)
   cl_mem h8_aq_ = nullptr, h8_asc_ = nullptr;   // (one GEMM input rotated: int8 [M][K], per-256 scales [K / 256][M])
   cl_mem stage_hh_[kRoles] = {};                // (the H8 scales of the weight staged per role)
   bool stage_h8_[kRoles] = {};                  // (the staged weight is in its rotated H8 form, not W8: the 140T preset mixes both)
@@ -224,6 +224,8 @@
     int N = w.N, K = w.K;
     set_args(k, 0, w.raw, N, K, tabs_, wq, col);
     size_t gws[2] = {(size_t)N / 16 * 256, (size_t)((K / hb + rb - 1) / rb)}, lws[2] = {256, 1};
+    // (--prof's bytes: the raw rows read, the rotated W8 rows written with their header, as decode_w8's)
+    launch_bytes((uint64_t)N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256 + w8_hdr_bytes(w.gemm_qtype)));
     run("h8_decode", k, 2, gws, lws);
   }
   // W8 / Q8_0 weights (wq, wh) into H8 in place, their scales into hh
@@ -383,13 +385,14 @@
     return h8_out_env() && !h8_q2() && h8_row() && !h8f_defs_.empty() && !wide_rows(T) && h8_takes(next, Mp) &&
            next.K == K && K % 256 == 0 && K % hb == 0 && K / hb <= 16 && (size_t)K * 4 + 64 <= 60 * 1024;
   }
-  // (name: gated_norm_h8r or attn_gate_h8r; args: the kernel's own up to act32, set by the caller after this builds it)
-  cl_kernel h8_out_kernel(const char* name, int K, int Mp, int role) {
+  // (name: gated_norm_h8r or attn_gate_h8r; args: the kernel's own up to act32, set by the caller after this builds it;
+  //  extra: further options, attn_gate_h8r's -DV4R)
+  cl_kernel h8_out_kernel(const char* name, int K, int Mp, int role, const std::string& extra = std::string()) {
     XwRole xr(this, role);  // (the input in the order of the GEMM that reads it, as rmsnorm_h8)
     static const bool d = getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")) != 0;
     return kernel("ops", h8_grf() + "-DH8NORM" + (d ? " -DH8_D" : "") + " -DHB=" + std::to_string(h8_block(K)) +
                              " -DH8N_K=" + std::to_string(K) + (xw_pack_a(Mp, K) ? " -DXW_PACKA_OUT" : "") +
-                             xw_wgla_defs(Mp, K) + h8n_form_defs(h8_block(K)), name);
+                             xw_wgla_defs(Mp, K) + h8n_form_defs(h8_block(K)) + extra, name);
   }
   void h8_out_run(const char* name, cl_kernel k, int K, int Mp) {
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
@@ -630,14 +633,14 @@
     h8_input_check(act0, name);
     XwUnwgl un(this, xw_wgl_a(Mp, w.K) > 1 && wb <= 1 ? Mp : 0, w.K);
     if (xw_wgl_a(Mp, w.K) > 1 && wb > 1) pack |= 4;
-    // (the 140T preset: 32 tokens, 2 column groups, 128 registers on XMX)
+    // (the 140T preset: 32 tokens, 2 column groups, 128 registers on XMX for H8R, p140_g128)
     const bool pt = p140_take(w, Mp) && !h8_env();
     // (xw_: wider XMX tiles, the same results, by default in the 140T preset and with h8_auto_ (discrete cards), elsewhere ARC_GEMM_XW=1; zero/xe2/engine_xw.h. On 8-lane GPUs the 140T preset's
     //  chunks (pt) too: gemm_xw8 instead of gemm_x8. A shape it does not take: below)
     if (xw_ && (cl_.sg8 || !pt) && xw_matmul(name, wq, hh, Mp, w.N, w.K, C, ldc, c_off, a, pack)) return;
     if (pack) throw std::logic_error(std::string("gemm ") + name + ": packed operands for a shape gemm_xw8 did not take");
     const int cg = pt ? 2 : h8_cg_for(w.N);
-    cl_kernel k = pt ? gemm_kernel(h8_qtype(), false, 1, 2, 32, 1) : gemm_kernel(h8_qtype(), false, -1, cg);
+    cl_kernel k = pt ? gemm_kernel(h8_qtype(), false, 1, 2, 32, p140_g128(h8_qtype())) : gemm_kernel(h8_qtype(), false, -1, cg);
     int M = Mp, N = w.N, K = w.K;
     static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;

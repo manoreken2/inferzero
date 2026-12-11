@@ -43,6 +43,7 @@
     bool ok = out(hdr.data(), hdr.size() * 4) && segs_out(segs, out);
     if (ok && host_snapshot && hsnap_.pos >= 0) {
       for (const auto& v : hsnap_.S) ok = ok && out(v.data(), v.size());
+      if (qsa_tail_buf_) ok = ok && out(hsnap_.qtail.data(), hsnap_.qtail.size());
       if (has_mtp) ok = ok && out(hsnap_.h.data(), hsnap_.h.size());
     }
     return ok;
@@ -82,6 +83,9 @@
     for (int i = 0; i < ns; ++i)
       if (sp[i] >= 0) snap_slot(i);
     bool ok = segs_in(state_segs(kl, br, sp), f);
+    // (ARC_KV_V4R_WIN: the window is not saved; its tags cleared, so the loaded positions read their 4-bit blocks)
+    for (auto& L : layers_) fill(L.vwin, L.vwin ? L.vwin->size : 0);
+    if (mtp_block_) fill(mtp_.vwin, mtp_.vwin ? mtp_.vwin->size : 0);
     if (ok && hpos >= 0) {
       for (auto& L : layers_)
         if (hp.recurrent(L.il)) {
@@ -89,6 +93,10 @@
           hsnap_.S.emplace_back(conv_bytes());
         }
       for (auto& v : hsnap_.S) ok = ok && get(f, v.data(), v.size());
+      if (qsa_tail_buf_) {
+        hsnap_.qtail.resize(qsa_tail_buf_->size);
+        ok = ok && get(f, hsnap_.qtail.data(), hsnap_.qtail.size());
+      }
       if (has_mtp) {
         hsnap_.h.resize((size_t)hp.n_embd * 4);
         ok = ok && get(f, hsnap_.h.data(), hsnap_.h.size());
@@ -105,7 +113,7 @@
     for (Snap& s : snaps_) s.ring_ok = s.ring_want = false;  // (Gemma: a saved conversation holds no ring copies)
     hsnap_.pos = hpos;
     pos = spos;
-    if (hp.ple_layer >= 0) ple_sync();  // (the PLE ids before pos, from the state just loaded: as restore() does)
+    if (has_ple()) ple_sync();  // (the PLE ids before pos, from the state just loaded: as restore() does)
     written_hi_ = swh;
     swa_lo_ = slo;
     pend_toks_.clear();
@@ -134,6 +142,7 @@
     GpuWeight wq, wk, wv, wo;
     cl_mem q_norm = nullptr, k_norm = nullptr, kc = nullptr, vc = nullptr, kq = nullptr, ksc = nullptr,
            vq = nullptr, vsc = nullptr;
+    cl_mem vwin = nullptr;  // (ARC_KV_V4R_WIN: the recent keys' int8 V, engine_setup.h kv_v4w)
     // FFN
     GpuWeight gate, up, down;
     // MoE FFN: router (+ shared-expert gate row), shared expert, routed experts (gate/up/down codes and scales)
@@ -178,6 +187,7 @@
   struct Snap {
     int pos = -1;
     std::vector<cl_mem> S, conv;
+    cl_mem qtail = nullptr;  // (standalone QSA tails on a stage without recurrent layers)
     cl_mem h = nullptr;  // MTP: main hidden state of the last position
     std::vector<std::vector<uint8_t>> ring;  // Gemma: the sliding-window rings' n_swa positions before pos (ring_segs)
     bool ring_ok = false;    // (that copy taken)
@@ -191,6 +201,7 @@
   struct HostSnap {
     int pos = -1;
     std::vector<std::vector<uint8_t>> S;  // per recurrent layer: state, conv state
+    std::vector<uint8_t> qtail;
     std::vector<uint8_t> h;
     std::vector<std::vector<uint8_t>> ds;  // DeepSeek-V4.1 (ds_save)
     std::vector<int> dsh;
@@ -198,6 +209,8 @@
     int ink_dcn = 0;
   };
   HostSnap hsnap_;
+  std::vector<HostSnap> ckpts_;  // (prompt checkpoints, ckpt_take: the bound slot's, by position)
+  uint64_t ckpt_cap_ = 0;        // (their RAM on this GPU, all slots: plan_ckpt_cap at the load's end)
   // ---- conversation slots (see bind): the state buffers' fields, each slot's device addresses for them, the views
   // inside them, the addresses the buffer objects were created with, the host state of the slots not bound
   struct SlotHost {
@@ -205,6 +218,7 @@
     std::vector<int> pend;
     std::vector<Snap> snaps;
     HostSnap hsnap;
+    std::vector<HostSnap> ckpts;
     double dfl_ema = 4.0;
     int dfl_wait = 0, dfl_gap = 8;
     bool dfl_probe = false, dfl_used = false, vrows = false;
@@ -233,6 +247,11 @@
           if (k == blk_.size()) blk_.emplace_back(n);
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, b, CL_FALSE, 0, n, blk_[k++].data(), 0, nullptr, nullptr));
         }
+    if (qsa_tail_buf_) {
+      if (k == blk_.size()) blk_.emplace_back(qsa_tail_buf_->size);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, qsa_tail_buf_, CL_FALSE, 0, qsa_tail_buf_->size, blk_[k++].data(), 0,
+                                   nullptr, nullptr));
+    }
     clFinish(cl_.queue);
   }
   // back to p0, the start of the block being processed, then throw Cancelled
@@ -245,6 +264,7 @@
         write_buf(L.S, blk_[k++]);
         write_buf(L.conv_state, blk_[k++]);
       }
+    if (qsa_tail_buf_) write_buf(qsa_tail_buf_, blk_[k++]);
     prog_base_ = prog_total_ = 0;
     // (DeepSeek-V4.1: the layers that ran overwrote window-ring slots and pending compressor rows the positions before
     //  p0 still need, and the Engram history moved on: back to the start)
@@ -264,18 +284,20 @@
   size_t ple_tok_off() const { return ple_hist_off() + (size_t)ple_hist() * hp.hce() * 4; }
   // (QSA: the raw keys of each QSA layer's tail block, 4 KB apart)
   size_t qsa_tail_off(int i) const { return (ple_tok_off() + 16 + 4095) / 4096 * 4096 + (size_t)i * 4096; }
-  // (the layer whose recurrent state holds the tails: Flash Next's PLE layer; a dense Qwen's first DeltaNet layer)
+  // (local index in layers_ whose recurrent state holds this stage's QSA tails: the PLE layer when in this stage,
+  //  else this stage's first DeltaNet layer; -1 when the stage has no recurrent layer)
   int qsa_host() const {
-    if (hp.ple_layer >= 0) return hp.ple_layer;
-    for (int il = 0; il < hp.n_layer; ++il)
-      if (hp.recurrent(il)) return il;
-    throw std::runtime_error("QSA: no recurrent layer to hold the tail keys");
+    if (has_ple()) return ple_local();
+    for (int il = pp_lo(); il < pp_hi(); ++il)
+      if (hp.recurrent(il)) return il - pp_lo();
+    return -1;
   }
   size_t conv_bytes() const {
     return hp.n_qsa ? qsa_tail_off(hp.n_qsa) : ple_tok_off() + (hp.ple_layer >= 0 ? 16 : 0);
   }
   int qsa_blocks(int c) const { return hp.n_qsa ? (c + 15) / 16 * 16 / hp.qsa_ratio[hp.full_attn_interval - 1] : 0; }
   int qsa_mask_words(int c) const { return (qsa_blocks(c) + 31) / 32; }
+  int qsa_tls(int c) const { return (c + 15) / 16 + 2; }  // (a row of qsa_tl_: its count, then up to every tile)
   std::vector<uint8_t> read_buf(cl_mem b, size_t n, size_t off = 0) {
     std::vector<uint8_t> v(n);
     if (n) CL_CHECK(clEnqueueReadBuffer(cl_.queue, b, CL_TRUE, off, n, v.data(), 0, nullptr, nullptr));
@@ -293,6 +315,7 @@
     if (s.S.empty())
       for (auto& L : layers_)
         if (hp.recurrent(L.il)) { s.S.push_back(buf(state_bytes())); s.conv.push_back(buf(conv_bytes())); }
+    if (qsa_tail_buf_ && !s.qtail) s.qtail = buf(qsa_tail_buf_->size);
     if (has_mtp && !s.h) s.h = buf(mtp_hw() * 4);
     return s;
   }
@@ -338,7 +361,8 @@
       for (int g = 0; g < k.nkv; ++g)
         for (int t = 0; t < (k.L->i8 ? 4 : 0); ++t) {  // (Gemma layers without the int8 copy: the float rows only)
           cl_mem b = t == 0 ? k.L->kq : t == 1 ? k.L->vq : t == 2 ? k.L->ksc : k.L->vsc;
-          const size_t unit = t < 2 ? (size_t)16 * k.hd : (size_t)k.sb * 16 * 4;
+          // (ARC_KV_V4R: a V block is 8 bytes a dim, half of K's)
+          const size_t unit = t < 2 ? (size_t)(t == 1 && kv_v4r() ? 8 : 16) * k.hd : (size_t)k.sb * 16 * 4;
           const size_t base = (size_t)g * nbc;
           if (first > 0) v.push_back({b, (base + s0) * unit, (size_t)first * unit});
           if (n > first) v.push_back({b, base * unit, (size_t)(n - first) * unit});
@@ -360,6 +384,7 @@
         v.push_back({L.S, 0, state_bytes()});
         v.push_back({L.conv_state, 0, conv_bytes()});
       }
+    if (qsa_tail_buf_) v.push_back({qsa_tail_buf_, 0, qsa_tail_buf_->size});
     for (size_t i = 0; i < sp.size(); ++i) {
       if (sp[i] < 0) continue;
       const Snap& sn = snaps_[i];
@@ -367,6 +392,7 @@
         v.push_back({sn.S[k], 0, state_bytes()});
         v.push_back({sn.conv[k], 0, conv_bytes()});
       }
+      if (qsa_tail_buf_ && sn.qtail) v.push_back({sn.qtail, 0, qsa_tail_buf_->size});
       if (has_mtp) v.push_back({sn.h, 0, (size_t)hp.n_embd * 4});
     }
     if (has_mtp) v.push_back({hlast_, 0, mtp_hw() * 4});
@@ -384,8 +410,9 @@
     return v;
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0); }  // (2: the removed
-  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B)
+  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0); }  // (2: the removed
+  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
+  //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
     const auto kl = kv_layers();
@@ -448,7 +475,6 @@
     return ok;
   }
   GgufFile f_;
-  FnPreciseHold fn_precise_hold_{f_};  // (after f_: precise mode on while a model with AR4_128 experts is loaded)
   std::string path_;
   ClRt cl_;
   std::string gemm_src_, asr_src_;
@@ -465,6 +491,7 @@
             k_gdn_recur_ = nullptr, k_gnorm_ = nullptr, k_attn_prep_ = nullptr, k_attn_ = nullptr,
             k_attn_gate_ = nullptr, k_gdn_gates_ = nullptr, k_attn_q8_ = nullptr,
             k_attn_comb_ = nullptr;
+  cl_kernel k_conv_upd_c_ = nullptr, k_gnorm_c_ = nullptr;  // (over 8 rows: engine.h chunk_grf)
   // (DeltaNet with fewer launches, bit-identical, ARC_GDN_FUSE=0 off: gdn_conv storing the conv history for one
   //  token, gdn_recur computing the gates; not in verification passes, whose replay needs the separate results)
   cl_kernel k_gdn_conv1_ = nullptr, k_gdn_recur_g_ = nullptr;
@@ -851,7 +878,8 @@
   //  pair back only when false: design-step-waits.md step 2, ARC_PLE_CHECK=1 reads and compares it anyway)
   bool ple_known_ = false;
   // QSA: indexer rows of the pass, normed / rotated queries, block scores of up to 256 rows, the selection masks
-  cl_mem qsa_ixo_ = nullptr, qsa_qx_ = nullptr, qsa_sc_ = nullptr, qsa_mask_ = nullptr;
+  cl_mem qsa_ixo_ = nullptr, qsa_qx_ = nullptr, qsa_sc_ = nullptr, qsa_mask_ = nullptr, qsa_tail_buf_ = nullptr;
+  cl_mem qsa_tl_ = nullptr;  // (QSA_LIST: up to 8 rows of qsa_tls(ctx) ints, the seen tiles a row; the plan's qsl)
   int qsa_n_ = 0;
   // (a verification pass on Flash Next: the PLE / QSA state before it, the pass's PLE conv rows and the token ids
   //  before it, so that verify_done() rebuilds the state after the accepted tokens)
@@ -929,12 +957,14 @@
   cl_mem rl_ = nullptr, mids_ = nullptr, mwts_ = nullptr, sgate_ = nullptr, mcount_ = nullptr, moffs_ = nullptr,
          mcursor_ = nullptr, mtiles_ = nullptr, stok_ = nullptr, swt_ = nullptr, minv_ = nullptr, mh_ = nullptr,
          mhq_ = nullptr, mhsc_ = nullptr, my_ = nullptr, msh_ = nullptr, mtstart_ = nullptr;
+  cl_mem mtiles2_ = nullptr, mtstart2_ = nullptr;  // (moe_rg's XMX form's tiles of 32 / 64 slots, ARC_MOE_RG_TM)
   int slots_ = 0;  // slot capacity (max_chunk * n_expert_used): row stride of mhsc_
   // prompt chunks of standard-type experts: a group of moe_group_ experts at a time decoded into W8 (moe_wq_ /
   // moe_wh_), then the int8 GEMM over that group's slot tiles (gemm.cl MOE_TILES)
   cl_mem moe_wq_ = nullptr, moe_wh_ = nullptr;
   // one token, streamed experts: the tiles of its cached and of its missing experts (layer_moe, ARC_XSPLIT)
   cl_mem xt_hit_ = nullptr, xt_miss_ = nullptr;
+  bool xs_warm_ = false;  // (the warm-up's one token whose whole layers take the split's partial forms, layer_moe ex_for)
   uint8_t* xt_lists_h_ = nullptr;  // (the two lists' host memory, copied into xt_hit_ / xt_miss_ without a wait; layer_moe)
   int xt_lists_half_ = 0;          // (which half of it the last write used)
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)
@@ -948,7 +978,7 @@
   std::vector<float> logits_host_, x_host_;
   // (a profiled launch: its name, its event, the bytes it reads and writes and the integer operations it does, where
   //  the launching code knows them (launch_bytes; 0: not known), for --prof's GB/s per kernel)
-  struct ProfEvent { std::string n; cl_event e; uint64_t bytes, ops; bool xmx; };
+  struct ProfEvent { std::string n; cl_event e; uint64_t bytes, ops; bool xmx; uint8_t kind; };
   std::vector<ProfEvent> events_;
   int cur_T_ = 0;
 

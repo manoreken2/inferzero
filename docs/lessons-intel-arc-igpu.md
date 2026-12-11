@@ -343,6 +343,15 @@ predicating the loads gave 905 -> 843 ms, bit-identical. Check bit identity afte
   multiply and whose second half adds to it needs that guard (or a KL check, if it may round differently).** A
   plain `#pragma OPENCL FP_CONTRACT OFF` is not enough with `-cl-mad-enable`.
 
+- **A profile's bandwidth share can mislead about fused kernels** (2026-12-09, the B60's hc_up1). The fused
+  `hc_up1 -DHC_UPQ`, which quantizes its own output in the last work-group of each superblock, showed 54 % of the
+  bandwidth against 68 % for `hc_up1` plus a separate `quant`. The ISA (ocloc 26.40 bmg-g21) shows where the difference
+  goes: a barrier with a global fence, a GPU-scope release fence (`fence.ugm.none.gpu`) and an atomic in every
+  work-group, then a second barrier. That is ~7.7 us a launch of round trips, not bytes. Its `volatile` reads were not
+  the cost: without them the ISA is identical. `--prof-gen` serializes the kernels, so it shows the fences but hides the
+  separate form's extra launch. Plain steps show both, and on Andr010's B60 they were a wash (18.19 / 18.31 ms
+  fused, 18.49 / 17.92 separate). **Rule: compare a fusion by plain steps, A B B A, not by its row in the profile.**
+
 **Process**
 
 - **References have bugs too.** The CPU reference decoded only 512 of 640 values of a Q8_0 row and produced NaN in

@@ -100,8 +100,26 @@
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
-  always parses and fits the schema: types, properties / required / additionalProperties, items, enum, const,
-  anyOf / oneOf, `$ref`); `tool_choice` `none` / `auto` / `required` / a named function (the answer starts with a
+  always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
+  (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
+  one object, as llama.cpp does; other parts must all fit), `$ref` into `$defs` / `definitions` (keywords beside a
+  `$ref` or an anyOf / oneOf are enforced too, as one more allOf part); on integers
+  minimum / maximum / exclusiveMinimum / exclusiveMaximum; on strings minLength / maxLength, counted in characters
+  (code points) of the decoded string, so `\n` or `é` is one, `format` `date` / `time` / `date-time` / `uuid` (with
+  llama.cpp's grammars, so the same strings pass: `time` needs seconds and a zone, `14:30:00Z`), and `pattern`,
+  matched while the string is written, so a string that could no longer match is never begun; strings are valid
+  UTF-8). `pattern` takes literals and escapes, `.`, classes `[a-z]` / `[^...]`, `\d \w \s` and `\D \W \S`, groups
+  `(...)` / `(?:...)` up to 64 deep, `|`, `? * + {m} {m,n} {m,}` (one an atom) and `^ $` at a top-level branch's
+  start and end (`^a|b$`: starts with `a` or ends with `b`); as JSON Schema defines it, a branch without `^` / `$`
+  may match anywhere in the string; at most 4,096 bytes. A keyword the answer could not be held to gets a 400 naming it
+  and where it is in the schema, instead of being ignored: other formats, minimum / maximum on `number` (llama.cpp
+  passes them over without a word), multipleOf, uniqueItems, patternProperties, not, if / then / else, dependent*
+  and the rest; a pattern with lookarounds, backreferences, `\b` or `^` / `$` inside it; `pattern` or `format`
+  together with `minLength` (put the length in the pattern), `pattern` with `format`. Annotations (`title`,
+  `description`, `default`, `examples`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly`) are
+  accepted. A tool's `parameters` schema is not refused, since harnesses send `format: uri` and the like: the
+  keywords above are enforced in its arguments too, the others are named in one warning a request in the log);
+  `tool_choice` `none` / `auto` / `required` / a named function (the answer starts with a
   call).
 - Other API formats, on the same models and features (`tools/api_compat.h`):
   - OpenAI `POST /v1/completions` (a raw prompt, no chat template: code completion) and `POST /v1/responses`
@@ -120,7 +138,14 @@
     [docs/whisper-native.md](whisper-native.md#server-api).
 - Model switching: a request whose `model` is another model of `--list-models` (its id, `org/repo` name or file)
   makes the server unload the current model and load that one (context auto, same options); `--no-swap` keeps the
-  loaded model.
+  loaded model. While the new model loads (minutes the first time after an update, when its GPU kernels compile),
+  requests that need a model wait, and the state answers at once: `GET /health` 503 with llama-server's `error`
+  (`"Loading model"`, `unavailable_error`) and the state: `status` (`"loading"`; `"compiling"` while GPU kernels
+  really compile, with `kernels_compiled` so far and the error's message `"Compiling kernels"`), the `model`, the
+  `step`, its `percent` (-1 where a step has no measure) and `elapsed_s`. `GET /v1/models`, `/props` and
+  `/v1/server/memory` answer 200 with the same state as `loading`; the list's entry being loaded has `"loading": true`
+  and none is `loaded`. The web UI's page answers too, other GETs get the same 503. Until the running requests end, the
+  old model's state stands.
 - Thinking control: `chat_template_kwargs.enable_thinking`, `enable_thinking`, or `reasoning_effort`
   (`none`/`low`/`medium`/`high`); a reasoning budget (`thinking_token_budget`, `thinking_budget_tokens` or
   `reasoning_budget`, default `--think-budget`) closes the `<think>` block after that many tokens.
@@ -142,6 +167,15 @@
   folders do not replace (27B: ~290 MB each); other clients' prompts: the 8 used last. All models together
   stay under `--prefix-cache-gb` (default 8; least recently used go first); `--no-prefix-cache` turns it off.
   Files: `<folder>-<folder hash>-<prompt hash>-<tokens>.arcp`.
+- Prompt checkpoints (models with DeltaNet layers, Qwen4 among them): such a model can resume a
+  cached prompt only where its recurrent states were kept. Besides the system prompt's end and the turn starts, the
+  server keeps them in host RAM at the chunk boundaries of a long prompt after the system prompt. A request that
+  shares a long start with the last one (a classifier's conversation that changes at its end, a user message that
+  grows) then reads only from the last checkpoint before it diverges. They use up to `ARC_PROMPT_CKPT_GB` of RAM
+  (default 1, all slots together; 0 turns them off); past it, they thin out evenly. That RAM is planned at load: the
+  automatic RAM tier for a MoE model's experts is that much smaller, and the budget is capped to the RAM left after
+  the load less 2 GiB, as the load's line "prompt checkpoints: up to X GiB of host RAM" says. The request's log line
+  says how many it holds.
 - The NPU next to the GPU (`--npu on|off|force`, default off): the Intel AI Boost NPU computes part of each prompt
   chunk's matrix products while the GPU computes the rest, through Level Zero alone (Qwen3.8 27B and Gemma 4 12B;
   generation unchanged). Where it pays off, how it is turned on and off, and the results:
@@ -180,12 +214,21 @@
   sampled from the model's distribution, so the output is unchanged (checked: identical answers at every draft
   count). `--mtp-drafts N`: inferzero 1–7 (default 7 for the 27B, 3 for it on the B-series cards, 7 whenever
   DFlash2 drafts, 5 for the 35B, 3 for the 4B and Flash Next, 2 for the 9B; Gemma 4's drafters always draft 3).
+  `--mtp-min-p P` (as runz's): a further draft only while the MTP block gives the last one at least this probability
+  (default 0.5; lower drafts more, higher fewer). The output is the same at any value.
   `--mtp-model FILE` (implies `--mtp`): an MTP head in a file of its own, such as Flash Next's
   `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` or `-Q8_0.gguf`; without it the server takes an `mtp-*.gguf` next to the model.
   A dense Qwen3.5 / 3.8 fine-tune shipped without an MTP block can borrow its base model's: `--mtp-model` with the
   base model's `.gguf` (since 2026-11-21). The block is taken only when it matches the model, and otherwise refused
   with a message.
   After a model switch, a head that does not belong to the loaded model is skipped with a line in the log.
+  Drafting only while it is faster (since 2026-12-10): per slot, the server times its drafted steps and, now and
+  then, a few plain ones, as milliseconds per token produced. When drafting costs more than plain decoding plus
+  5 %, over at least 24 drafted steps, that slot decodes without drafts for 256 steps, then tries drafting again;
+  each try that loses again doubles the wait (up to 4,096 steps). A new conversation in the slot drafts again. The
+  log says when drafting goes off or on again, and each request's line how many steps ran without drafts. Which
+  steps draft is all that changes: drafts are verified as before, so the answers are the same. `ARC_MTP_AUTO=0`
+  drafts at every step, as before.
 - `--dflash DIR` (inferzero: `serverz`, `runz`): speculative decoding with a DFlash2 block drafter, `DIR` being
   the folder with its `config.json` and `model.safetensors` (the snapshot folder of `hf download
   z-lab/Qwen3.8-27B-DFlash2` for the 27B, `hf download incoai/Qwen3.6-35B-A3B-DFlash2` for the 35B). It drafts a
@@ -206,13 +249,14 @@
   valid for the tool's JSON schema are allowed (required arguments such as `path` cannot be left out, only known
   keys); the content stays the model's choice. `ARC_TOOL_CONSTRAINT=0` turns it off; `ARC_LOG_TOOLCALLS=file.jsonl`
   logs the raw text of every tool call.
-- During a long prompt, streaming responses carry `: prefill N/M` progress comments (also shown in the web UI).
+- During a prompt, streaming responses carry `: prefill N/M` progress comments (also shown in the web UI): one at once,
+  with the part taken from the cache as N, then as the GPU finishes layers, at most ~7 a second (a split model: after
+  each piece of the prompt).
 - Qwen3.8 Flash Next (inferzero only): pass the first part (`...-IQ3_S-00001-of-00002.gguf`) with `-m`; part 2
   must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. The precise mode is
   the default since 2026-11-22 (KL under 0.015); `--fast` (or `ARC_FN_PRECISE=0`) is the opt-in fast mode, prompts
   ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Its MTP head comes as a file of its own
-  (`--mtp-model`, above). With Intel's AutoRound INT4 experts (`setup -Models flash-ar4`,
-  [install.md](install.md#flash-next-with-intels-autoround-int4-experts-flash-ar4)) it runs in precise mode by itself. Its speed and KL: the tables above and "Supported models"; running it:
+  (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server); where its time goes and what was tried: QUEUE F21.13 /
   F21.15.
 
@@ -279,6 +323,7 @@ DeepSeek-V4.1), and each reads 1/N of the weights per token:
 - the heads and FFN columns are divided, and the MoE models' experts too;
 - `--slots` gives batched decoding over the split.
 
-Not yet on a split model: MTP / DFlash2, images, and the prompt and session caches on disk. A model that cannot be
-split loads on one GPU. A GPU that hangs makes `/health` answer 503 until a restart. Details and failsafes:
+Not yet on a split model: DFlash2 (MTP drafting works on the tensor split since 2026-12-10), images, and the prompt and session caches on disk. A model that cannot be
+split loads on one GPU. A GPU that hangs makes `/health` answer 503 with `"status": "error"` until a restart, also
+while a model loads (its 503 says `"loading"` or `"compiling"`). Details and failsafes:
 [docs/multi-gpu.md](multi-gpu.md). `ARC_TP_SIM=1` runs the split on one GPU (a correctness test).

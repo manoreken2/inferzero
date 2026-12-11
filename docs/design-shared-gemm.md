@@ -1118,7 +1118,7 @@ Therefore:
 - the names table's moves are batched into one release, bit-identical, with a notice in its release notes;
 - the loader learns subfolders first;
 - the tests and benches that read kernel files by path move in the same commit: `tests/test_fa.cpp`, `test_hc.cpp`,
-  `test_qsa_float.cpp`, `test_route.cpp`, `test_autoround_decode.cpp`, and `bench/xw_peak.cpp`, `gemm_w8_bench.cpp`,
+  `test_qsa_float.cpp`, `test_route.cpp`, and `bench/xw_peak.cpp`, `gemm_w8_bench.cpp`,
   `gemv_bench.cpp`, `moe_bench.cpp`, `tools/kernel_isa.sh`.
 
 **8. The rules docs move with the code.** At Phase 1, these say "call `linear` / `linear_gu`", not `matmul`, and where

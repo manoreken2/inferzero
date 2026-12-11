@@ -52,7 +52,79 @@ static void report(const char* name, const std::vector<uint64_t>& lrec, int NE, 
   for (size_t g = 0; g < P.rec.size(); ++g) CHECK(P.n[g] >= NE && P.n[g] <= NE * P.layers[g]);
 }
 
+// A prompt over the cache's list, every expert used by every chunk: per layer and chunk the hits in order, the misses
+// to the back, then the next layer's missing experts read ahead to the back (as XCache::ensure and prefetch_deep, which
+// need a GPU; the order itself is their SegmentOrder). segs segments of nch chunks, nch 1: chunk by chunk. old: the
+// order before 2026-12-11, without the segments. Returns the experts read
+static int prompt_reads(int NL, int NE, int slots, int segs, int nch, bool old) {
+  std::vector<int> list;  // (front first)
+  std::vector<uint8_t> fresh((size_t)NL * NE, 0), in((size_t)NL * NE, 0);
+  SegmentOrder seg;
+  seg.in.assign((size_t)NL * NE, 0);
+  for (int e = 0; e < NE; ++e)
+    for (int l = 0; l < NL && (int)list.size() < slots; ++l) list.push_back(l * NE + e), in[l * NE + e] = 1;
+  int reads = 0;
+  auto add = [&](int key, int cur, int next) {
+    if ((int)list.size() >= slots) {
+      size_t i = list.size();
+      while (i > 0 && (list[i - 1] / NE == cur || list[i - 1] / NE == next)) --i;
+      if (i == 0) return false;
+      in[list[i - 1]] = fresh[list[i - 1]] = 0;
+      list.erase(list.begin() + (i - 1));
+    }
+    list.push_back(key);
+    in[key] = 1;
+    seg.enter(key);
+    ++reads;
+    return true;
+  };
+  for (int s = 0; s < segs; ++s) {
+    if (nch > 1 && !old) seg.begin();
+    for (int l = 0; l < NL; ++l)
+      for (int c = 0; c < nch; ++c) {
+        std::vector<int> miss;
+        for (int k = l * NE; k < (l + 1) * NE; ++k) {
+          if (!in[k]) { miss.push_back(k); continue; }
+          list.erase(std::find(list.begin(), list.end(), k));
+          list.insert(seg.back(k, true, fresh[k] != 0, false) ? list.end() : list.begin(), k);
+          fresh[k] = 0;
+        }
+        for (int k : miss) CHECK(add(k, l, -1));
+        for (int k = (l + 1) * NE; l + 1 < NL && k < (l + 2) * NE; ++k)
+          if (!in[k] && add(k, l, l + 1)) fresh[k] = 1;
+      }
+    seg.end();
+  }
+  return reads;
+}
+
+static void segment_order() {
+  // 41 layers of 64 experts, 81 % cached (the laptop's Qwen4 at a quarter of its experts): 507 are missing at the
+  // start. A sweep over the layers has to read about that many; two chunks a segment are one sweep, not two
+  const int NL = 41, NE = 64, slots = 2117, missing = NL * NE - slots;
+  const int chunks = prompt_reads(NL, NE, slots, 4, 1, false), now = prompt_reads(NL, NE, slots, 2, 2, false),
+            before = prompt_reads(NL, NE, slots, 2, 2, true);
+  printf("a prompt of 4 chunks, %d of %d experts missing: %d read chunk by chunk, %d in 2 segments (%d before)\n",
+         missing, NL * NE, chunks, now, before);
+  CHECK(now <= 2 * missing * 11 / 10);
+  CHECK(now < chunks);
+  CHECK(before > 2 * now);
+  // the mark ends with its segment, however that ends, and is nobody else's
+  SegmentOrder o;
+  o.in.assign(2, 0);
+  CHECK(!o.back(0, true, false, false) && o.back(0, true, true, false));
+  o.begin();
+  o.enter(0);
+  CHECK(o.back(0, true, false, false) && !o.back(1, true, false, false));
+  CHECK(!o.back(0, false, true, false) && !o.back(0, true, true, true));  // (generation; Inkling's keep_front)
+  o.end();
+  CHECK(!o.back(0, true, false, false));
+  o.begin();
+  CHECK(!o.back(0, true, false, false));
+}
+
 int main() {
+  segment_order();
   // Qwen3.8 Flash Next (512 experts, 48 MoE layers + the MTP layer without experts), the type mix of
   // Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S per layer: gate/up A,a IQ2_S (88 B), B,b IQ3_XXS (104), C,c IQ3_S (112),
   // D IQ4_XS (136); down upper case IQ4_NL (144), lower case Q2_0 (72)

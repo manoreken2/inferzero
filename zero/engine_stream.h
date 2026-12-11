@@ -21,7 +21,7 @@
     for (int il = 0; il <= hp.n_layer; ++il) {
       const std::string p = "blk." + std::to_string(il) + ".";
       // (an MTP head from a file of its own is not in the model's expert file: its experts are pinned, pin_mtp_experts)
-      if (il == hp.n_layer && mtp_ext_) continue;
+      if (il == hp.n_layer && (mtp_ext_ || mtp_pin_)) continue;
       if (f_.find(p + "ffn_gate_exps.weight") || f_.find(p + "ffn_gate_up_exps.weight")) pre[il] = p;
     }
     // (the expert types the kernels take, checked before the expert file is written: a BF16 Flash Next wrote its
@@ -57,6 +57,8 @@
     // (--expert-ram-gb when given, else ARC_XRAM_GB, else automatic: the option wins since 2026-11-22, as --npu and
     //  --precise do over their variables; the variable overrode it before, the repair list A3)
     const double ram_gb = opt.expert_ram_gb >= 0 ? opt.expert_ram_gb : getenv("ARC_XRAM_GB") ? atof(getenv("ARC_XRAM_GB")) : -1.0;
+    // (the prompt checkpoints' host RAM, opt.ckpt_gb: this GPU's part, left free by the tier below)
+    const uint64_t ckpt_rsv = ckpt_reserve();
     uint64_t ram = 0;
     std::string ram_note;
     bool tp_sized = false;  // (a split model's automatic size, from its parts below: Windows' cap already applied)
@@ -68,6 +70,25 @@
         zlog::eprintf("inferzero: --expert-ram-gb / ARC_XRAM_GB ignored: an integrated GPU's memory is the RAM already\n");
     } else if (ram_gb > 0) {
       ram = (uint64_t)(ram_gb * 1073741824.0);
+      // (a size the user set, more than the RAM free at load less 2 GiB: capped to it, with a line, 2026-12-08.
+      //  StealthDrifter's B580 (#133, 32 GB): --expert-ram-gb 7.5 with 6.9 GiB free paged Windows out as the tier
+      //  filled (now 4.9); their 8.5 with 11.0 free, the run that stopped their SSD reads, stays as it is (9.0). The
+      //  automatic size keeps its own margins. A split model: that over its GPUs. A layer split's stage share is the
+      //  engine's own (expert_ram_auto), sized from its budget)
+      if (!opt.expert_ram_auto) {
+        const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
+        // (less the prompt checkpoints' RAM, every GPU's part: opt.ckpt_gb)
+        const uint64_t avail = plat::ram_available(), floor = (2ull << 30) + ckpt_rsv * (uint64_t)N;
+        const uint64_t cap = (avail > floor ? avail - floor : 0) / N;
+        if (avail > 0 && ram > cap) {
+          if (!tp_on() || opt.tp_rank == 0)
+            zlog::eprintf("inferzero: --expert-ram-gb / ARC_XRAM_GB %.1f GiB%s asked, %.1f GiB used: the RAM free at "
+                          "load (%.1f GiB) less 2 GiB for the system; close programs to free RAM for the asked size "
+                          "(#133)\n",
+                          ram_gb, N > 1 ? " a GPU" : "", cap / 1073741824.0, avail / 1073741824.0);
+          ram = cap;
+        }
+      }
     } else if (ram_gb < 0 && !zrt::integrated() && tp_on()) {
       // (a split model, sized from its parts since 2026-11-26 (manoreken2's PR #100; the user: "ARC_XRAM_GB= needs to
       //  be filled with the size of experts", "automatic sizing"). 4 Pro B60s, 1 TB of RAM, Windows, DeepSeek-V4.1-Flash
@@ -126,7 +147,11 @@
       const uint64_t r_big = avail > keep ? avail - keep : 0, r_half = avail > low ? std::min(avail / 2, avail - low) : 0;
       ram = std::max(r_big, r_half) / std::max(1, opt.tp_size);
     }
+    // (an automatic size leaves the prompt checkpoints' RAM free (a hand-set one: its cap above), so the tier and they
+    //  together stay within the room the size was taken from)
+    if ((ram_gb < 0 || opt.expert_ram_auto) && ckpt_rsv > 0) ram = ram > ckpt_rsv ? ram - ckpt_rsv : 0;
     ram = std::min(ram, xc_->st.file_bytes);
+    tier_auto_ = ram_gb < 0 || opt.expert_ram_auto;  // (fit_tier_to_complement shrinks only the engine's own size)
     // (Windows, a discrete card: pinned host memory it copies from counts against what Windows lets the GPU map of
     //  RAM (WDDM's non-local budget, ~half the RAM), on top of what the engine maps already; a tier past it fails the
     //  copies' residency. LukaszBrzyszkiewicz's B70 (#82, 96 GB RAM, Flash Next): a 52.1 GiB tier against a 47.9 GiB
@@ -231,6 +256,40 @@
                                          : "");
     }
   }
+  // The tier in complement mode against what it is for, once the GPU's cache is sized (2026-12-08, #133): the experts
+  // the cache does not hold, in the bytes they take in the tier (a slot each where the sizes share one,
+  // ExpertStore::tier_bytes: their own bytes would leave it ~4-5 % short on a mixed file), and room to pack them
+  // (gaps between records of several sizes; records copied in but not yet published, or freed but not yet given back:
+  // StealthDrifter's B580 showed ~0.4 GB waiting on a 6.85 GiB complement), here max(1 GiB, an eighth). An automatic
+  // size above that is lowered to it: RAM the tier would never use stays the system's. A size the user set is kept.
+  // Where the tier is short of it, one line says by how much: those experts are read from the SSD. A tier that holds
+  // every expert (not complement mode: the cache's fill at load puts them all in) is left as it is
+  bool tier_auto_ = false;  // (the tier's size is the engine's own, not --expert-ram-gb / ARC_XRAM_GB)
+  void fit_tier_to_complement() {
+    ExpertStore& st = xc_->st;
+    if (!st.complement() || !st.ram_cap()) return;
+    const double GiB = 1073741824.0;
+    const uint64_t all = xc_->all_bytes(), cached = xc_->cache_real_bytes();
+    uint64_t comp = all > cached ? all - cached : 0;
+    if (st.slot()) {  // (the experts left out, at the mean record, each in a slot)
+      uint64_t n = 0;
+      for (uint64_t r : xc_->lrec) n += r ? (uint64_t)xc_->nloc() : 0;
+      if (n && all) comp = (uint64_t)((double)comp / ((double)all / n) * st.slot());
+    }
+    const uint64_t need = comp + std::max<uint64_t>(1ull << 30, comp / 8);
+    const bool say = !tp_on() || opt.tp_rank == 0;  // (a split model: GPU 0 speaks for all, its own figures)
+    if (tier_auto_ && st.ram_cap() > need) {
+      if (say)
+        zlog::eprintf("inferzero: the RAM tier lowered from %.1f to %.1f GiB%s: the experts the GPU's cache does not hold "
+                      "(%.1f GiB) and room to pack them\n", st.ram_cap() / GiB, need / GiB, tp_on() ? " a GPU" : "",
+                      comp / GiB);
+      st.set_ram(need);
+    } else if (st.ram_cap() < need && say) {
+      zlog::eprintf("inferzero: the RAM tier (%.1f GiB%s) is %.1f GiB short of the experts the GPU's cache does not hold "
+                    "(%.1f GiB) and room to pack them: the rest are read from the SSD\n", st.ram_cap() / GiB,
+                    tp_on() ? " a GPU" : "", (need - st.ram_cap()) / GiB, comp / GiB);
+    }
+  }
   // ARC_XBUF not set (2026-11-27, the user: "only when needed then, like in manoreken2's DeepSeek"): the expert file is
   // read through the OS file cache when the GPU's expert cache and the RAM tier cannot hold every expert, and the RAM
   // free after the tier and an 8 GiB margin is at least 16 GiB (room for a useful part of the rest). There a miss of
@@ -244,7 +303,8 @@
     ExpertStore& st = xc_->st;
     const int forced = ExpertStore::xbuf_forced();
     const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
-    const uint64_t all = xc_->all_bytes(), held = xc_->cache_bytes + st.ram_cap();
+    // (held: the experts the cache holds, its padding left out (issue #133), and the tier)
+    const uint64_t all = xc_->all_bytes(), held = xc_->cache_real_bytes() + st.ram_cap();
     const double free_ram = (double)plat::ram_available(), after = free_ram - (double)st.ram_cap() * N - 8.0 * GiB;
     // (the rule on discrete cards only, as the tier: an iGPU's cache is that RAM already, and the rule untested there;
     //  ARC_XBUF=1 still forces it. The Researcher's review)
@@ -320,8 +380,11 @@
       //  checks; zrt::D().global_mem ignored the cap, the audit of 2026-11-23)
       const uint64_t share = device_mem(), slack = (uint64_t)driver_slack();
       uint64_t limit = share > slack ? share - slack : 0;
-      // (ARC_TP_SIM: every shard on GPU 0, each with its part of the memory)
-      if (tp_on() && getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0) limit /= opt.tp_size;
+      // (ARC_TP_SIM: every shard or layer-split stage on GPU 0, each with its part of the memory)
+      if (getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0) {
+        if (tp_on()) limit /= opt.tp_size;
+        else if (opt.pp_size > 1) limit /= opt.pp_size;
+      }
       // (+ kernels and host side, the server's state snapshots, and what the caller keeps for its encoders)
       // (a split model: also the sum buffers its first pass allocates, tp_part_ f32, the f16 rows and the add buffer,
       //  ~max_chunk x n_embd x 10 bytes; a dry load counted them (engine.h), a real one did not, and the cache took
@@ -368,6 +431,7 @@
                       (tp_moe() ? ".gpu" + std::to_string(opt.tp_rank) + "of" + std::to_string(opt.tp_size) : std::string()) +
                       (opt.pp_size > 1 ? ".layers" + std::to_string(std::max(0, opt.pp_begin)) + "-" + std::to_string(opt.pp_end) : std::string()) +
                       ".lru";
+    fit_tier_to_complement();
     xbuf_auto();  // (the expert file through the OS file cache where the cache and the tier cannot hold every expert)
     if (!getenv("ARC_XWARM") || atoi(getenv("ARC_XWARM")) != 0) {
       xc_->warm();
@@ -831,14 +895,43 @@
              x.st.bytes_read / 1e9, x.read_ms, rate);
     std::string r = b;
     if (x.st.ram_bytes()) {
-      char m[128];
+      char m[256];
       snprintf(m, sizeof m, " | RAM tier %.2f GB, %llu records from it", x.st.ram_bytes() / 1e9, (unsigned long long)x.st.ram_hits.load());
       r += m;
       if (x.st.complement()) {  // (ARC_XTIER_COMP: experts the cache dropped copied in, records reused, none left)
-        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full)",
+        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full, %llu on prompts)",
                  (unsigned long long)x.st.comp_demoted.load(), (unsigned long long)x.st.comp_reused.load(),
-                 (unsigned long long)x.st.comp_evicted.load(), (unsigned long long)x.st.comp_lost.load());
+                 (unsigned long long)x.st.comp_evicted.load(), (unsigned long long)x.st.comp_lost.load(),
+                 (unsigned long long)x.st.comp_scan.load());
         r += m;
+        // (issue #133: room of the tier the complement does not get: bytes allocated but holding no expert (and how
+        //  many records of each size they hold now), the most bytes at once in records waiting to be published or given
+        //  back (ensure's chain until its copies ran, a deep prefetch's or a fill's demotions until they settle), and
+        //  experts held by both the cache and the tier)
+        uint64_t idle = 0, big = 0;
+        size_t nr = 0, twice = 0;
+        x.st.comp_idle(idle, nr, big);
+        uint64_t pad = 0;  // (slots: the bytes the tier's records leave unused in theirs)
+        for (size_t k = 0; k < x.where.size(); ++k) {
+          const bool in = x.st.ram_src((int)(k / x.NE), (int)(k % x.NE)) != nullptr;
+          twice += x.where[k] >= 0 && in;
+          if (in && x.st.slot()) pad += x.st.slot() - x.lrec[k / x.NE];
+        }
+        char w[200];
+        snprintf(w, sizeof w, "\nRAM tier room: free %.2f GB in %zu ranges (the largest %.2f MB), holding", idle / 1e9, nr, big / 1e6);
+        r += w;
+        for (uint64_t s : xpools::sizes(x.lrec)) {
+          snprintf(w, sizeof w, " %llu x %.2f MB", (unsigned long long)x.st.comp_fits(s), s / 1e6);
+          r += w;
+        }
+        snprintf(w, sizeof w, "; waiting at most %.2f GB (records freed, not given back yet: at most %.2f GB); %zu experts "
+                 "in both the cache and the tier", x.st.comp_wait_peak.load() / 1e9, x.st.comp_wait_free_peak.load() / 1e9,
+                 twice);
+        r += w;
+        if (x.st.slot()) {
+          snprintf(w, sizeof w, "; slots of %.2f MB, %.2f GB of them padding", x.st.slot() / 1e6, pad / 1e9);
+          r += w;
+        }
       }
     }
     char h[160];
@@ -888,7 +981,8 @@
     cl_mem tab = xc_->xtab[L.il];
     int NN = G * N, xo = xoff(L, i);
     if (sl) {
-      cl_kernel k = kernel("decode", "-DXCACHE -DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) + extra, "decode_w8_sl");
+      cl_kernel k = kernel("decode", w8dec_grf() + "-DXCACHE -DQT=" + std::to_string(type) + " -DSL_NSB=" +
+                                         std::to_string(nsb) + extra, "decode_w8_sl");
       set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
       size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * nsb;
       run("decode_w8", k, 1, &g1, &l1);
@@ -896,7 +990,8 @@
     }
     size_t lx = 256;
     while (NN % lx) lx /= 2;
-    cl_kernel k = kernel("decode", "-DXCACHE -DQT=" + std::to_string(type) + extra, "decode_w8_sb");
+    cl_kernel k = kernel("decode", w8sb_grf(type, std::string(extra).find("W8_MINS") != std::string::npos) + "-DXCACHE -DQT=" +
+                                         std::to_string(type) + extra + w8sb_defs(), "decode_w8_sb");
     set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
     run("decode_w8", k, 2, gws, lws);
@@ -993,8 +1088,6 @@
     if (hp.moe_std) {
       for (int i = 0; i < 3; ++i) {
         const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
-        if (t.type == GGML_AR4_128 && (!hp.hc || !fn_precise()))  // (iGPUs too; a split: each shard streams its experts)
-          throw std::runtime_error("AR4_128 requires precise Flash Next (--precise)");
         const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
         if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
             K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
@@ -1208,13 +1301,20 @@
         const size_t kvi = opt.attn_int8 ? kvb : 64, scb = opt.attn_int8 ? (size_t)hp.n_head_kv * ctx * 4 : 64;
         L.kc = buf(opt.attn_int8 ? 64 : kvb);
         L.vc = buf(opt.attn_int8 ? 64 : kvb);
+        // (ARC_KV_V4R: V in 4 bits, half of K's bytes; zeros are its empty nibbles, read with a zero scale)
+        const size_t vqb = kv_v4r() ? kvi / 4 : kvi / 2;
         L.kq = buf(kvi / 2);
-        L.vq = buf(kvi / 2);
+        L.vq = buf(vqb);
         L.ksc = buf(scb);
         L.vsc = buf(scb);
         for (cl_mem m : {L.kc, L.vc}) fill(m, opt.attn_int8 ? 64 : kvb);
-        for (cl_mem m : {L.kq, L.vq}) fill(m, kvi / 2);
+        fill(L.kq, kvi / 2);
+        fill(L.vq, vqb);
         for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
+        if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
+          L.vwin = buf(v4w_bytes());
+          fill(L.vwin, v4w_bytes());
+        }
       }
     }
     if ((hp.hc || hp.qsa_own) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {
@@ -1234,13 +1334,31 @@
       //  its cache position: ops_flashnext.cl QSA_TAIL_POS, fix/qsa-mrope; both inside the 4 KB page qsa_tail_off gives)
       const size_t tail_bytes = (size_t)(L.qr - 1) * hp.qsa_dim * 4 + 16;
       if (tail_bytes > 4096) throw std::runtime_error("QSA: a compress ratio of " + std::to_string(L.qr) + " does not fit its tail page");
-      if (!opt.dry) {  // its tail raw keys inside a recurrent state (see conv_bytes, qsa_host)
-        cl_buffer_region r{qsa_tail_off(L.qsa_i), tail_bytes};
-        cl_int err;
-        L.qtail = clCreateSubBuffer(layers_[qsa_host()].conv_state, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
-        CL_CHECK(err);
-        mems_.push_back(L.qtail);
-      }
     }
+  }
+  // Binds every loaded QSA layer's tail sub-buffer after all recurrent layers in this stage have allocated conv_state
+  // (a stage starting at an attention layer allocates conv_state later; one with no recurrent layer uses qsa_tail_buf_)
+  void bind_qsa_tails() {
+    if (qsa_n_ == 0) return;
+    const int qh = qsa_host();
+    if (qh < 0 && !qsa_tail_buf_) {
+      const size_t sz = (size_t)qsa_n_ * 4096;
+      qsa_tail_buf_ = buf(sz);
+      if (!opt.dry) fill(qsa_tail_buf_, sz);
+    }
+    if (opt.dry) return;
+    cl_mem parent = qh >= 0 ? layers_[qh].conv_state : qsa_tail_buf_;
+    const size_t base = qh >= 0 ? qsa_tail_off(0) : 0;
+    auto bind_one = [&](Layer& L) {
+      if (L.qsa_i < 0 || L.qtail) return;
+      const size_t tail_bytes = (size_t)(L.qr - 1) * hp.qsa_dim * 4 + 16;
+      cl_buffer_region r{base + (size_t)L.qsa_i * 4096, tail_bytes};
+      cl_int err;
+      L.qtail = clCreateSubBuffer(parent, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
+      CL_CHECK(err);
+      mems_.push_back(L.qtail);
+    };
+    for (auto& L : layers_) bind_one(L);
+    if (mtp_block_) bind_one(mtp_);
   }
 

@@ -232,7 +232,9 @@ Chrome), the cache shrinks itself by 1 GB per step instead of crashing.
 
 On a GPU with memory of its own (Arc B580 / B60 / A770) the RAM is a second tier: each expert read from the SSD
 stays in RAM (up to the free RAM less 16 GiB) and the GPU copies it from there the next time it is missing from the
-GPU cache, so a large RAM saves most SSD reads. `--expert-ram-gb N` sets the size, `--expert-ram-gb 0` turns it off.
+GPU cache, so a large RAM saves most SSD reads. The automatic size is no larger than the experts the GPU cache does
+not hold plus room to pack them, and a line says when the RAM leaves it short of that. `--expert-ram-gb N` sets the
+size (at most the RAM free at load less 2 GiB, with a line saying so), `--expert-ram-gb 0` turns it off.
 Never on the iGPU, whose GPU memory is that RAM. A model split over several GPUs keeps at most 32 GiB per GPU there
 (and 128 GiB in all; `ARC_XRAM_GB=N` sets N GiB per GPU, 0 none): DeepSeek-V4.1-Flash over 4 Pro B60s generated
 9.25 tok/s with it, 3.55 without (issue #4).
@@ -347,10 +349,11 @@ issue #37). With several cards it runs one model over them:
 
 - It supports Qwen dense models, the 35B-A3B, Flash Next and DeepSeek-V4.1-Flash.
 - A model that cannot be split loads on one GPU.
-- MTP / DFlash2 and the disk caches are off on a split model for now. Images work on the tensor split of
-  DeepSeek-V4.1-Flash (its `mmproj`, `--mmproj` or the one next to the model, is loaded and encoded on GPU 0; #103);
-  the other models stay text-only on a split.
-- If a GPU hangs, `/health` answers 503 until a restart.
+- The disk caches and DFlash2 are off on a split model for now; MTP and copy drafting run on the tensor split.
+  Images work on the tensor split of DeepSeek-V4.1-Flash (its `mmproj`, `--mmproj` or the one next to the model,
+  is loaded and encoded on GPU 0; #103); the other models stay text-only on a split.
+- If a GPU hangs, `/health` answers 503 with `"status": "error"` until a restart. 503 with `"loading"` or
+  `"compiling"` is a model switch: wait, no restart.
 
 What to measure on such a card, and the switches: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split and its
 failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
@@ -607,7 +610,8 @@ While the server is running:
   (or the model currently loaded; other models in the list are loaded automatically). Supports streaming,
   `reasoning_content`, tool calls, `usage`, repetition penalties (`frequency_penalty`, `repeat_penalty`),
   `logit_bias`, `logprobs`, several answers at once (`n`, also on `/v1/completions`), guaranteed-valid JSON answers
-  (`response_format` with `json_schema`), and `tool_choice` (forcing a tool call). Limits: a request body up to
+  (`response_format` with `json_schema`; string lengths and patterns are enforced, and a schema keyword that cannot
+  be enforced gets a 400 naming it: [docs/server.md](docs/server.md)), and `tool_choice` (forcing a tool call). Limits: a request body up to
   256 MiB (larger: 413), all requests together up to 1 GiB at once (more: 503, try again); a prompt longer than the
   context gets llama-server's `exceed_context_size_error`, which Pi and other clients use to compact and retry.
 - **Other formats** (same models and features):
@@ -802,6 +806,14 @@ kept weights go (system RAM on an integrated GPU), also when none are kept.
 `zero-pi --ctx N` sets a context, `zero-pi --ctx auto` goes back to the automatic one (restarting a server that runs a
 fixed context). `--chunk 1024` frees 1.1 GiB on the 27B for more context (118,784 at 18.3 GiB; prompts of ~11K
 tokens ~4 % slower, from ~34K on no difference).
+
+`ARC_KV_V4R=1` (opt-in, since 2026-12-09) stores the KV cache's values in 4 bits after a rotation, so the cache is 25 %
+smaller and more context fits: the Qwen 3.5 / 3.6 / 3.8 models and Qwen4's fast mode. It costs some accuracy (KL
+against f32 on the 35B-A3B 0.004 -> 0.009; the same top token 98.3 -> 97.6 %), so it is off by default. Saved
+sessions remember it and refuse to load with the other setting. With it, `ARC_KV_V4R_WIN=N` (opt-in, since
+2026-12-10) also keeps the last N keys' values in 8 bits (N in steps of 64, e.g. 256): generation reads those from
+the 8-bit copy and the older ones in 4 bits, for about 66 KB a layer and kv head at 256 keys. Saved sessions do not keep this copy:
+the keys a loaded session holds are read in 4 bits, and the new tokens' keys go to the 8-bit copy.
 
 inferzero uses the whole GPU share you set except 0.5 GiB for the driver, so the share decides how much RAM is left
 for Windows: if the laptop becomes slow or stops responding while a model runs, lower the GPU memory setting.
