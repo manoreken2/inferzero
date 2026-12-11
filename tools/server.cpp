@@ -324,6 +324,9 @@ class Server {
       // the end-of-sentence token (tok_.eos, added below), and the reasoning closes with the think-close token
       // (think_close_ keeps its default "</think>")
       ds_ = true;
+      // (its template text says "reasoning_effort" but the words are its own, low / high / max: not a Qwen3.8, or
+      //  /props would offer the UI the Qwen words the template refuses; the request-side mapping lives in ds_kwargs)
+      q38_ = false;
       im_start_ = tok_.token("<\uFF5CASsistant\uFF5C>");
     } else {
       im_start_ = tok_.token("<|im_start|>");
@@ -489,6 +492,8 @@ class Server {
           for (const char* e : {"low", "medium", "xhigh"}) eff.push(e);
         if (q4_)
           for (const char* e : {"low", "high", "xhigh"}) eff.push(e);
+        if (ds_)  // (DeepSeek-V4.1's own words: the template refuses the Qwen ones; the web UI follows this list)
+          for (const char* e : {"low", "high", "max"}) eff.push(e);
         r.set("reasoning_effort", eff);
         Json smp = Json::object();
         smp.set("temperature", (double)defaults_.temperature);
@@ -1019,6 +1024,11 @@ class Server {
     if (body["reasoning_effort"].is_string() || body["reasoning_effort"].is_number()) k.set("reasoning_effort", body["reasoning_effort"]);
     const std::string e = body["reasoning_effort"].str();
     if (e == "none" || e == "minimal" || e == "off") k.set("reasoning_effort", Json());
+    // the general OpenAI words this model's template does not know (its own: low / high / max): medium -> high,
+    // xhigh -> max. The web UI carries a kept "xhigh" over from a Qwen model, which the template refused (2026-12-11).
+    // A reasoning_effort set in chat_template_kwargs stays as sent: that is the template's own option.
+    else if (e == "xhigh") k.set("reasoning_effort", Json("max"));
+    else if (e == "medium") k.set("reasoning_effort", Json("high"));
     return k;
   }
  private:

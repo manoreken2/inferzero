@@ -16,6 +16,12 @@
   cannot run it: macros, `dict()`, `sort(attribute=)`), and on the model: a thinking answer and a no-thinking one
   with nothing special left in the text, a tool round that ends `tool_calls` with `{"city":"Paris"}`, and the image
   request of the 2026-12-08 entry answering the same through the new prompt.
+  - Found on the web UI the same day: its effort menu offered the Qwen3.8 words, because the model's template text
+    says `reasoning_effort` and the check for Qwen3.8 read that. The web UI's kept choice then failed the answer
+    with "Invalid reasoning effort: xhigh" (the ChatML fallback before had swallowed the word, which is why an
+    older build "worked"). `/props` now offers DeepSeek-V4.1 its own words (low / high / max), and the general
+    OpenAI ones map: `medium` to high, `xhigh` to max; a `reasoning_effort` set in `chat_template_kwargs` stays as
+    sent, as does a wrong one there.
 - **DeepSeek-V4.1 reads images on a split model too** (issue #103, `tools/server_load.h`, `zero/engine.h`): with
   `--gpus N` (the tensor split), `--mmproj` or an `mmproj-*.gguf` next to the model is now loaded and used. The
   encoder runs on GPU 0 - it is shard 0's, and shard 0 is the engine the server drives - and an image's rows reach
