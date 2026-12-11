@@ -110,10 +110,28 @@ architecture), because what an image row does differently is of the whole chunk 
 | experts | `exp_probs_b_vl.bias` in the layers that have one (this file: layers 0-4; the other layers route an image's rows with the text bias, as llama.cpp's do) | `DsLayer::ebias_vl`, `ds_ebias()` |
 | router | the f32 router on the chunk's FFN input, as text | unchanged |
 
-Checked on the real model (no f32 reference knows image rows, and `tools/make_tiny_deepseek41.cpp` writes no
-projector): a 2,875 x 1,500 px matmul diagram gives 948 rows in 1.9 s, and the model names what the
-picture shows. A run without images takes exactly the old path: `ds_img_` 0, the Engram block runs, and `ds_ebias()`
-hands out the same `exp_probs_b.bias` buffer as before.
+Checked against llama.cpp's mtmd on the same files (2026-12-10): `llama-mtmd-cli` with `MTMD_DEBUG_EMBEDDINGS=<file>`
+dumps the projector's rows raw, and `ARC_DS41V_OUT` (see `zero/vision_testz.cpp`) dumps ours; a throwaway C++
+comparator then reads both. The same 2,875 x 1,500 px matmul diagram at the same 1,024 cap:
+
+- the same 948-row block, and the `<img_start>` / `image_newline` / `<img_end>` rows **bit-identical** -
+  the grid solver, the pad and the sentinels agree; with both caps lifted to 16,384 both sides pick the same native
+  36 x 69 grid (2,522 rows), so `plan_grid`'s solver agrees too;
+- the 924 computed cells: median relative L2 difference 0.37%, p90 1.5%, global cosine 0.99977 (llama.cpp's CPU
+  f32, ours the f16 GEMMs): what the f16 route costs over ~60 matrix products (f16 rounding 5e-4, a random walk
+  over the depth ~ 0.4%), and not clustered on any block row or column - a placement bug would cluster.
+
+Checked on the model itself: the 948-row block in 1.9 s, and the model names what the picture shows. A run without
+images takes exactly the old path: `ds_img_` 0, the Engram block runs, and `ds_ebias()`
+hands out the same `exp_probs_b.bias` buffer as before. (`tools/ref_forward` still knows no image rows, and
+`tools/make_tiny_deepseek41.cpp` writes no projector: the KL of the image rows against an f32 reference remains
+unmeasured; llama.cpp's mtmd is the reference these rows were built from, row for row.)
+
+The tensor split (`--gpus N`) reads images too since 2026-12-11 (#103): the encoder is shard 0's, its rows reach
+every shard through the mirrored `forward_embd`, and only shard 0's GPU keeps the encoder's room free. Checked on
+two Pro B60s and on `ARC_TP_SIM=1`: the same 1,035-token prompt, and the split's greedy answer is the same text on
+the cards and on the simulator - the same 102 characters of the one-GPU answer too, which adds one clause before
+its stop: the split's own sums moving a logit, as they do for text-only prompts. The layer split refuses images.
 
 ---
 

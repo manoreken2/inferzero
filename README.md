@@ -119,7 +119,7 @@ these rows: [docs/models.md](docs/models.md).
 |---|---|---|---|
 | Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts; also with Intel's AutoRound INT4 experts, `setup -Models flash-ar4`) | text, images (`mmproj`) | MTP block, DFlash2 |
 | Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path: speed untuned, a faster version comes later | text, images (`mmproj-BF16`) | MTP block |
-| DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text, images (`mmproj`, on one GPU) | |
+| DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text, images (`mmproj`, on one GPU and on the tensor split) | |
 | Gemma 4 | E4B, 12B, 26B-A4B MoE, 31B (Google's QAT Q4_0) | text, images, audio | Gemma 4 assistant drafters |
 | Inkling 2 | Mini (26B looped MoE, 128 experts; every quant type, NVFP4 UD files included) | text | DSpark drafter (both file layouts) |
 | OCR | Xiaomi-OCR-0 | images, PDFs | |

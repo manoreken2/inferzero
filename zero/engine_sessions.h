@@ -604,7 +604,8 @@
     //  now less 4 GiB. ARC_HOST_KEEP_GB: the room kept, default 2.5 GiB (the buffers at 1,024-token chunks and a
     //  32K context of the 27B))
     const bool disc = !zrt::integrated();
-    // (the room also holds what the server reserves for the encoders and speech to text (opt.stream_reserve), and a
+    // (the room also holds what the server reserves for the encoders and speech to text (opt.reserve_here(): on the
+    //  tensor split the image encoder's room is shard 0's only, #103), and a
     //  context or slot count past the 32K one slot the 2.5 GiB is sized for: the KV caches estimated from hp here,
     //  the layers not loaded yet (f32 K and f16 V at most, a sliding layer's ring at its window + 2,048). Audit
     //  2026-11-16: without them speech to text or an image encoder left a B580 no context, and --ctx 65536 ran out
@@ -660,7 +661,7 @@
     // (ARC_HOST_KEEP_GB set: its room decides whether the model is tight too, as before 2026-11-18; the automatic room
     //  had left it only the share of the weights, so =4 on a model under the 2.5 GiB line kept nothing in RAM. Self
     //  audit 2026-11-19)
-    const double keep_extra = disc ? (double)opt.stream_reserve + std::max(0.0, kv_est(ctx) * std::max(opt.slots, 1) - kv_est(32768)) : 0.0;
+    const double keep_extra = disc ? (double)opt.reserve_here() + std::max(0.0, kv_est(ctx) * std::max(opt.slots, 1) - kv_est(32768)) : 0.0;
     const double keep_def = 2.5 * GiB + keep_extra;  // (the old rule's room, without ARC_HOST_KEEP_GB)
     const double keep_old = [&] {
       if (const char* e = getenv("ARC_HOST_KEEP_GB")) return std::max(0.5, atof(e)) * GiB + keep_extra;
@@ -718,7 +719,7 @@
       //  13.22 / 15.18 / 9.94 tok/s, 0.5 paging; the automatic room was ~1.28 (9.69 tok/s). With the exact activations
       //  above it is ~0.9: below 1.0, a step above the 0.6 that ran fastest and 0.4 above the 0.5 that paged, issue #37)
       const double need = (dense_rows ? 0.25 : 0.4) * GiB + act + stage + resid + snaps + kv_est(ctx, true) * std::max(opt.slots, 1) +
-                          (double)opt.stream_reserve;
+                          (double)opt.reserve_here();
       // (less the driver's reserve, which budget already left out: d-dorok's B580 ran the 27B at 4K with 0.3 GiB
       //  more in use than the card reports (room 0.75 GiB: 7.08 tok/s, 11.64 GiB in use of 11.33) and only fell over
       //  at 11.88 (room 0.5: the prompt 1,877 -> 701 tok/s); its buffers were 1.56 GiB, this estimate 1.71. So the
@@ -751,7 +752,7 @@
                       "KV %.3f + MTP %.3f + partials %.3f + reserve %.3f - driver credit %.3f (the old rule's %.2f)\n", room / GiB,
                       (dense_rows ? 0.25 : 0.4), act / GiB, stage / GiB, resid / GiB, snaps / GiB,
                       kv_est(ctx, true) * std::max(opt.slots, 1) / GiB, mtp_part / GiB, apart / GiB,
-                      (double)opt.stream_reserve / GiB, credit / GiB, keep_def / GiB);
+                      (double)opt.reserve_here() / GiB, credit / GiB, keep_def / GiB);
       return room;
     };
     const double keep_auto = room_for(0, 16384.0, false);

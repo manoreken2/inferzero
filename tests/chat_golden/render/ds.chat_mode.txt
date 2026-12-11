@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜><｜System｜>sys<｜User｜>hi<｜ASsistant｜></think>

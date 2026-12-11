@@ -43,9 +43,11 @@ struct ServeOpts {
   // for clips of more than 4 minutes: the 14-minute file 129 -> 80 s with 4; 1 by default since 2026-10-30)
   int asr_slots = 1;
   // --gpus N: the model split over N GPUs (zero/mgpu): the server drives shard 0, its calls mirrored on the others.
-  // Text only for now: the tensor split takes Qwen3.5 / 3.6 / 3.8, Flash Next and DeepSeek-V4.1, the layer split
-  // Qwen's dense and standard MoE models; no MTP / DFlash2, images, saved prompts or sessions on either (the GPU and
-  // host snapshots do run; the kernels' warm-up runs on every GPU since 2026-11-27, #102)
+  // The tensor split takes Qwen3.5 / 3.6 / 3.8, Flash Next and DeepSeek-V4.1, the layer split Qwen's dense and
+  // standard MoE models. Images: DeepSeek-V4.1 with the tensor split since 2026-12-11 (#103: the encoder runs on
+  // shard 0's GPU and its rows reach every shard, mirrored with the forward). The other encoders, MTP / DFlash2,
+  // saved prompts and sessions: still text only on either split (the GPU and host snapshots do run; the kernels'
+  // warm-up runs on every GPU since 2026-11-27, #102)
   int gpus = 1;
   // --split layer (zero/mgpu/engine_pp.h): the GPUs as stages over ranges of the layers instead (--split tensor, the
   // default: each layer's matrices split); --tensor-split a,b,...: GPU g's share of the layers (GPU 0: the last ones)
@@ -136,12 +138,18 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  (--ctx auto) and the engine's count the same figure in this load. #127)
   Engine::note_ram_available();
   const ServeOpts so_given = so;  // (failsafe: a split that cannot load loads on one GPU with these)
+  const std::string arch = gguf_arch_peek(model);
+  // (images on a split model (#103), DeepSeek-V4.1 first: the encoder is shard 0's, on GPU 0, and an image's rows
+  //  reach every shard because Engine::forward_embd is mirrored (zero/engine.h: TP_MIRROR). The other GPU encoders
+  //  are not fed to a split yet - Qwen's inline media runs nested inside mirrored forwards - and the layer split
+  //  has no embedding input to its first stage at all)
+  const bool img_split = so.gpus > 1 && !so.split_layer && arch == "deepseek41" && so.mmproj != "-";
   if (so.gpus > 1) {  // (what a split model does not do yet: see ServeOpts::gpus)
     // (said, not dropped silently: --mmproj was accepted with --gpus 2 and /props said vision: false with no line
     //  why; catduckgnaf, issue #59)
-    if (!so.mmproj.empty() && so.mmproj != "-")
-      LOG_WRN("--gpus %d: images are not read with a split model yet; %s is not loaded (text only)\n", so.gpus,
-              so.mmproj.c_str());
+    if (!so.mmproj.empty() && so.mmproj != "-" && !img_split)
+      LOG_WRN("--gpus %d: images are not read with this split yet; %s is not loaded (DeepSeek-V4.1 on the tensor "
+              "split is the one that does, #103)\n", so.gpus, so.mmproj.c_str());
     if (so.eo.mtp || !so.eo.dflash.empty())
       LOG_INF("--gpus %d: drafting (MTP / DFlash2) is off for a split model for now\n", so.gpus);
     if (!so.split_layer && !so.shares.empty())
@@ -149,7 +157,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     so.eo.mtp = false;
     so.eo.dflash.clear();
     so.dflash_auto = false;
-    so.mmproj = "-";
+    if (!img_split) so.mmproj = "-";
     so.prefix_cache = false;
     so.sess_gb = 0;
   }
@@ -161,7 +169,6 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   bool dfl_auto = false;
   // (not for the models whose engine refuses DFlash2: Gemma 4 (its own drafter), DeepSeek-V4.1, Inkling 2. A drafter
   //  of matching sizes found for one would fail its load; 2026-11-27)
-  const std::string arch = gguf_arch_peek(model);
   const bool dfl_none = arch == "gemma4" || arch == "deepseek41" || arch == "inkling2" || arch == "inkling2_loop";
   if (eo.mtp && eo.dflash.empty() && so.dflash_auto && !dfl_none) {  // (before --ctx auto: the drafter takes GPU memory)
     eo.dflash = find_dflash(model);
@@ -346,7 +353,13 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       if (a.tight) eo.tight = true;
     }
   }
-  eo.stream_reserve = encoder_reserve(model, so.mmproj, so.img_max) + so.whisper_bytes;  // (streamed experts' cache)
+  // (streamed experts' cache. A tensor split keeps the image encoder's room on shard 0 only - its GPU is the one
+  //  the encoder runs on (#103); the speech-to-text room is every shard's own)
+  if (so.gpus > 1 && !so.split_layer) {
+    eo.stream_reserve = so.whisper_bytes;
+    eo.stream_reserve_first = encoder_reserve(model, so.mmproj, so.img_max);
+  } else
+    eo.stream_reserve = encoder_reserve(model, so.mmproj, so.img_max) + so.whisper_bytes;  // (streamed experts' cache)
   if (so.gpus > 1) {
     // (failsafe: a model that cannot be split (Gemma 4 for transcripts) or a split that fails to load
     //  (memory, the GPUs' layouts) loads on one GPU instead, with every feature, rather than failing the server)

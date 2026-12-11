@@ -347,7 +347,9 @@ issue #37). With several cards it runs one model over them:
 
 - It supports Qwen dense models, the 35B-A3B, Flash Next and DeepSeek-V4.1-Flash.
 - A model that cannot be split loads on one GPU.
-- MTP / DFlash2, images and the disk caches are off on a split model for now.
+- MTP / DFlash2 and the disk caches are off on a split model for now. Images work on the tensor split of
+  DeepSeek-V4.1-Flash (its `mmproj`, `--mmproj` or the one next to the model, is loaded and encoded on GPU 0; #103);
+  the other models stay text-only on a split.
 - If a GPU hangs, `/health` answers 503 until a restart.
 
 What to measure on such a card, and the switches: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split and its

@@ -22,6 +22,7 @@
 #include "../src/chat.h"
 #include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
+#include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -308,6 +309,12 @@ class Server {
       const int tid = tok_.token("<|content_model_end_sampling|>");
       if (tid >= 0) stop_ids_.push_back(tid);
       think_close_ = "<|content_text|>";  // (the answer has begun: a text message)
+    } else if (e.hp.ds41) {
+      // DeepSeek-V4.1: its own template (src/chat_deepseek.h); a turn starts at its role token, the answer ends with
+      // the end-of-sentence token (tok_.eos, added below), and the reasoning closes with the think-close token
+      // (think_close_ keeps its default "</think>")
+      ds_ = true;
+      im_start_ = tok_.token("<\uFF5CASsistant\uFF5C>");
     } else {
       im_start_ = tok_.token("<|im_start|>");
       for (const char* s : {"<|im_end|>", "<|endoftext|>"}) {
@@ -384,7 +391,7 @@ class Server {
     try {
       const Json msgs = defuse_contents(body["messages"]);
       prompt = jinja_ ? jinja_->render(gemma_ ? gemma_history(msgs) : msgs, body["tools"], true, co.enable_thinking)
-                      : render_qwen(msgs, body["tools"], co);
+                      : render_qwen(msgs, body["tools"], co, ds_kwargs(body));
     } catch (const std::exception&) {
       return -1;
     }
@@ -530,6 +537,7 @@ class Server {
   Tokenizer& tok_;
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
+  bool ds_ = false;  // (DeepSeek-V4.1, src/chat_deepseek.h: its own template, parser and generation marker)
   int ink_user_ = -1;  // (Inkling 2: <|message_user|>)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
@@ -893,11 +901,21 @@ class Server {
   bool can_preserve_ = false;      // the template has Qwen3.6's preserve_thinking option
   bool default_preserve_ = false;  // --preserve-thinking (requests can override it: chat_template_kwargs)
   bool q4_ = false;                // Qwen4's template (src/chat.h render_qwen4): preserve_thinking on by default
-  // the prompt text of the Qwen family's templates (not Gemma's or Inkling's)
-  std::string render_qwen(const Json& messages, const Json& tools, const ChatOptions& co) const {
+  // the prompt text of the Qwen family's templates and of DeepSeek-V4.1's (not Gemma's or Inkling's)
+  std::string render_qwen(const Json& messages, const Json& tools, const ChatOptions& co, const Json& kw = Json()) const {
     ChatOptions o = co;
     if (dsvision_) o.image_marker = img_marker_;  // (DeepSeek-V4.1: one token of its own, no vision_start / _end)
+    if (ds_) return dschat::render(messages, tools, kw, o);  // (src/chat_deepseek.h, its own thinking_mode / effort)
     return q4_ ? chat::render_qwen4(messages, tools, o) : chat::render(messages, tools, o, q38_);
+  }
+  // the chat_template_kwargs of a request for dschat: its own, plus the OpenAI reasoning_effort field; the words
+  // that only turn thinking off (the request's enable_thinking carries that) do not set a budget
+  Json ds_kwargs(const Json& body) const {
+    Json k = body["chat_template_kwargs"].is_object() ? body["chat_template_kwargs"] : Json::object();
+    if (body["reasoning_effort"].is_string() || body["reasoning_effort"].is_number()) k.set("reasoning_effort", body["reasoning_effort"]);
+    const std::string e = body["reasoning_effort"].str();
+    if (e == "none" || e == "minimal" || e == "off") k.set("reasoning_effort", Json());
+    return k;
   }
  private:
 

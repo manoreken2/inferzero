@@ -157,6 +157,9 @@ struct EngineOptions {
   //  as an automatic size is, and never warned of as a hand-set one; zero/engine_stream.h, the audit of 2026-11-23)
   bool expert_ram_auto = false;
   size_t stream_reserve = 0;  // bytes the automatic cache size leaves for GPU memory allocated later (image encoders)
+  // (a tensor split, #103: the image encoder runs on shard 0, so its room is kept free on that shard only; the
+  //  speech-to-text share is every shard's and stays in stream_reserve)
+  size_t stream_reserve_first = 0;
   int state_snaps = 0;  // recurrent-state snapshots the caller keeps per slot (serverz 3, runz none): plan_tight's room
   int slots = 1;  // conversations held at once (server --slots): each further one its own KV caches and states
   // the NPU next to the GPU for prompt chunks (zero/npu/engine_npu.h, --npu): 0 off, 1 on where it pays off (the Qwen3.8
@@ -164,6 +167,7 @@ struct EngineOptions {
   int npu = -1;
   // tensor parallel (zero/engine_tp.h, --gpus): this engine is shard tp_rank of a model split over tp_size GPUs
   int tp_rank = 0, tp_size = 1;
+  size_t reserve_here() const { return stream_reserve + (tp_rank == 0 ? stream_reserve_first : 0); }  // (the room this rank keeps free)
   // a layer split (zero/mgpu/engine_pp.h, --split layer): this engine is a stage holding the layers [pp_begin, pp_end)
   // only; the first stage embeds, the last has the norm, the head and the MTP block; -1: every layer (no split)
   int pp_begin = 0, pp_end = -1;
@@ -865,7 +869,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
     if (stream_ && opt.dry) {
       const double left = (double)device_mem() / (tp_on() && getenv("ARC_TP_SIM") ? opt.tp_size : opt.pp_size > 1 && getenv("ARC_TP_SIM") ? opt.pp_size : 1) - driver_slack() -
                           (double)gpu_bytes + (double)ctx_bytes(ctx) -
-                          (double)snapshot_bytes() - (double)opt.stream_reserve;
+                          (double)snapshot_bytes() - (double)opt.reserve_here();
       // (--slots N: 128K of context in all, each slot 128K / N; the floor of 3/4 only as far as it leaves every slot
       //  32K: with a plain floor Gemma 4 26B-A4B kept 8,192 tokens per slot, its sliding-window rings ~1.4 GB each.
       //  One slot: as before)

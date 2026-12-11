@@ -409,7 +409,7 @@
       zlog::eprintf("inferzero: resident W8: %.2f GiB allocated on the GPU, %.2f GiB in the engine's count: the room "
                     "is taken from the first\n", mine / GiB, (double)gpu_bytes / GiB);
     double room = (double)device_mem() - driver_slack() - used - 0.5 * GiB -
-                  (double)snapshot_bytes() * 1.5 * std::max(opt.slots, 1) - (double)opt.stream_reserve;
+                  (double)snapshot_bytes() * 1.5 * std::max(opt.slots, 1) - (double)opt.reserve_here();
     // (no ceiling of its own on a big iGPU since 2026-12-03: it was 16 GiB, the one size measured (gee456's B390, issue
     //  #1), not a limit found; the room left after the context is the limit as on a discrete card, the user: "the
     //  resident can be set as big as memory allow", and the start line says how much it took (engine.h))

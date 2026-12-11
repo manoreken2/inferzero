@@ -1,0 +1,3 @@
+<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)
+
+<｜User｜>q1<｜ASsistant｜><think>thought one</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜ASsistant｜><think>

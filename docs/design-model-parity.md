@@ -18,11 +18,13 @@ encoders. The queue entry is item 9 of [plan-2026-11-30.md](plan-2026-11-30.md).
 | Flash Next | yes | **no** | **partial** (precise mode: turns) | MTP, DFlash2, copy | **partial** (none in precise mode) | yes | images | yes |
 | Qwen3 dense | **no** | untested | yes | **none** | yes | n/a | **deepstack VL refused** | **partial**, not in the catalog |
 | Gemma 4 (dense, 26B MoE, E2B / E4B) | **no** | **no** | yes | own drafter, copy; DFlash2 refused | yes | **no** (26B) | images, audio | yes |
-| DeepSeek-V4.1 | yes | **no** | **refused** | **refused** | yes (own layout) | yes | images (one GPU) | **no template**, not in the catalog |
+| DeepSeek-V4.1 | yes | **no** | **refused** | **refused** | yes (own layout) | yes | images, on one GPU and on the tensor split | yes (own template, not in the catalog) |
 | Inkling 2 Mini | **refused** | **refused** | **one** | **MTP / DFlash2 refused**, DSpark; copy unreachable | **no disk sessions** | **no** | **refused** | yes |
 
-On any split model, Qwen included, the server turns off drafting, images, saved prompts and sessions
-(`tools/server_load.h:136-152`, `zero/mgpu/engine_pp.h:61-72`). So "Qwen supports everything" holds on one GPU only.
+On any split model, Qwen included, the server turns off drafting, saved prompts and sessions
+(`tools/server_load.h`, `zero/mgpu/engine_pp.h:61-72`); images are off there too except DeepSeek-V4.1 on the tensor
+split (2026-12-11, #103: the encoder on shard 0, its rows through the mirrored `forward_embd`). So "Qwen supports
+everything" holds on one GPU only.
 
 Why the gaps exist: each feature is written against a model's own forward pass. Tensor parallel knows the shapes of
 Qwen's layers (`mgpu/engine_tp_shard.h:95-105`), slots know Qwen's KV layout (`engine_slots.h:301`), sessions know

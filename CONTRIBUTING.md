@@ -242,11 +242,12 @@ or a speech model of its own. The ones here are:
 Their kernels are `ops_vit.cl`, `asr.cl` and `whisper.cl`. A new encoder, or a new model using an existing one, must
 support:
 - **Every GPU kind** of the table above, and every type the projector files come in (F16, BF16, Q8_0, F32).
-- **Several GPUs: not yet, for any model.** Today a split model (`--gpus N`, `--split layer`) runs no encoder:
-  images and audio are off there (USAGE.md, #103), and adding that is planned for the engine as a whole. Until then, a
-  new model does the same as the others: its encoder on one GPU, and a clear refusal of images and audio on a split
-  model. When the engine supports encoders on split models, every model with an encoder must pass the same checks
-  there.
+- **Several GPUs: the tensor split of DeepSeek-V4.1 since 2026-12-11 (#103).** Its encoder runs on shard 0's GPU and
+  the image's rows reach every shard, mirrored with the `Engine::forward_embd` the server already calls; that is the
+  pattern to follow. Every other model and the layer split run no encoder on a split: images and audio are off
+  there (USAGE.md), and until an encoder path reaches the split a new model does the same as the others - its
+  encoder on one GPU, and a clear refusal of images and audio on a split model. Where a split does read images,
+  every model with an encoder must pass the same checks there.
 - **The input side,** on Windows and Linux alike:
   - images: decoding (Windows' imaging component, `ffmpeg` on Linux: `src/image.h`), the resize to the encoder's
     grid (`resize_bicubic`, which matches Pillow), the token budget per image (`fit_size`'s minimum / maximum
@@ -341,7 +342,8 @@ Inkling 2 Mini is the most recent model added, and the example to follow (`zero/
    - the encoder against its f32 reference;
    - then the answer's KL with an image or a clip in the prompt;
    - several images per message, a long clip, a PDF;
-   - on Windows and Linux, on one GPU, and refused with a clear message on a split model, as for every model today.
+   - on Windows and Linux, on one GPU, and refused with a clear message on a split model unless the split's encoder
+     path covers the model (today: DeepSeek-V4.1 on the tensor split, #103).
 5. **Several GPUs:** `ARC_TP_SIM=1` with `--gpus 2 / 3 / 4` and `--split layer`, against one GPU. Then on real cards
    (a contributor's, if needed).
 6. **Every GPU kind** of 3.2: the KL and a `--bench-pp 4096 --n 128` line per kind, from contributors' cards

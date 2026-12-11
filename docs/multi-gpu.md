@@ -683,7 +683,10 @@ at once, and their logits are joined into shard 0's, so the server sees the whol
 is one pointer test (logits bit-identical to the build before). A request's cancel (the web UI's stop) is asked on
 shard 0 and its answer shared, so every shard stops at the same point.
 
-Not with `--gpus` yet: MTP / DFlash2, images, the prompt and session caches on disk, the warm-up.
+Not with `--gpus` yet: MTP / DFlash2, the prompt and session caches on disk, the warm-up. Images: DeepSeek-V4.1 on
+the tensor split since 2026-12-11 (#103) - the encoder loads on shard 0 and `Engine::forward_embd` mirrors its rows
+to every shard like every other mirrored call, and only shard 0's GPU keeps the encoder's room free
+(`EngineOptions::stream_reserve_first`); the other models and the layer split refuse images.
 
 **The sums in pieces by default (2026-11-12):** measured faster on every machine that ran it (27B 4K prompt: 2 Pro
 B60s 1,298.9 -> 1,368.8 tok/s, 4 Pro B60s 1,629.6 -> 1,734.0; a 27B IQ4_XS 32K prompt over two Arcs, the second
@@ -889,8 +892,9 @@ and 2: the parts of a sum are added in another order, and the second token is a 
   both GPUs work at once. Generation would run the GPUs one after the other: about one GPU's speed, against the tensor
   split's two. So the engine would choose it at load, from the links timed above, only when the link is too slow.
 
-- The launcher (a choice of which GPUs), and with `serverz --gpus`: MTP / DFlash2, images, the prompt and session
-  caches on disk.
+- The launcher (a choice of which GPUs), and with `serverz --gpus`: MTP / DFlash2, the prompt and session
+  caches on disk, and images for the models and splits that do not read them yet (DeepSeek-V4.1 does on the
+  tensor split, 2026-12-11).
 - MoE models: Gemma 4 26B; the 35B and Flash Next are split and measured over B60s (above).
 - Fewer host round trips per sum: **built 2026-11-18 for generation's sums, opt-in `ARC_TP_EVSUM=1`** (each GPU
   waits on every GPU's copy event, no host wait or barrier per sum; bit-identical under `ARC_TP_SIM`; two real GPUs to

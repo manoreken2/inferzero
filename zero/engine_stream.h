@@ -278,7 +278,7 @@
     // (what comes beside the cache: its staging, the 0.1 GiB of kernels and host side, the server's snapshots, the
     //  caller's encoder room, as the automatic plan counts them)
     const uint64_t beside = xc_->stage_bytes + (uint64_t)(0.1 * GiB) + snapshot_bytes() * std::max(opt.slots, 1) +
-                            opt.stream_reserve;
+                            opt.reserve_here();
     const uint64_t room = igpu::cache_room(ram, at_load, now, gpu_bytes, beside);
     if (room == 0 || want <= room) return want;
     const uint64_t least = xc_->min_bytes();
@@ -328,7 +328,7 @@
       //  their room: DeepSeek-V4.1 over 4 B60s, 262K, the cache planned to 0.01 GiB of the limit, the engine's memory
       //  then 20.48 -> 20.53 GiB on the first prompt and a launch out of device memory, issue #4, 2026-11-14)
       const uint64_t tp_sums = tp_on() ? (uint64_t)max_chunk * (uint64_t)hp.n_embd * 10 : 0;
-      const uint64_t used = gpu_bytes + xc_->stage_bytes + (uint64_t)(0.1 * GiB) + snapshot_bytes() * std::max(opt.slots, 1) + opt.stream_reserve + tp_sums;
+      const uint64_t used = gpu_bytes + xc_->stage_bytes + (uint64_t)(0.1 * GiB) + snapshot_bytes() * std::max(opt.slots, 1) + opt.reserve_here() + tp_sums;
       want = limit > used ? limit - used : 0;
       xroom_ = xc_->stage_bytes + (uint64_t)(0.1 * GiB);  // (the room left beside the cache: the server's memory line)
       // (a discrete card on Windows, 2026-12-07, #125: the cache at most what the WDDM budget leaves now, after what this

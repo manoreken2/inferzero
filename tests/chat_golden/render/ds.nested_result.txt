@@ -1,0 +1,9 @@
+<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+<｜User｜>tool said
+
+<tool_result>part one
+
+<｜deepseek_image｜></tool_result>
+
+and now?<｜ASsistant｜><think>

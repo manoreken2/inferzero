@@ -1,7 +1,9 @@
-// Renders a chat request with src/chat.h (Qwen, native) or with minja (--jinja template.jinja), for comparison
-// against the GGUF Jinja templates' renderings by Jinja2, kept as goldens (tests/test_chat_golden.ps1).
-// usage: chat_render case.json [--jinja template.jinja]   (case: {messages, tools?, enable_thinking?, reasoning_effort?, q38})
+// Renders a chat request with src/chat.h (Qwen, native), src/chat_deepseek.h (ds, DeepSeek-V4.1) or with minja
+// (--jinja template.jinja), for comparison against the GGUF Jinja templates' renderings by Jinja2, kept as goldens
+// (tests/test_chat_golden.ps1).
+// usage: chat_render case.json [--jinja template.jinja]   (case: {messages, tools?, enable_thinking?, reasoning_effort?, q38, ds, kwargs?})
 #include "../src/chat.h"
+#include "../src/chat_deepseek.h"
 #include "../src/chat_jinja.h"
 #include <cstdio>
 #include <fcntl.h>
@@ -33,7 +35,8 @@ int main(int argc, char** argv) {
   } else {
     // (q4: Qwen4's template, preserve_thinking true unless the case says false; the others' default stays false)
     o.preserve_thinking = c["preserve_thinking"].as_bool(c["q4"].as_bool());
-    out = c["q4"].as_bool() ? chat::render_qwen4(c["messages"], c["tools"], o)
+    out = c["ds"].as_bool() ? dschat::render(c["messages"], c["tools"], c["kwargs"], o)
+        : c["q4"].as_bool() ? chat::render_qwen4(c["messages"], c["tools"], o)
                             : chat::render(c["messages"], c["tools"], o, c["q38"].as_bool());
   }
   _setmode(_fileno(stdout), _O_BINARY);

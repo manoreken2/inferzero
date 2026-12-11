@@ -1,5 +1,41 @@
 # Changelog
 
+## 2026-12-11 (unreleased)
+
+- **DeepSeek-V4.1 got its chat template: `src/chat_deepseek.h`** (the GGUF template rendered line by line, like
+  `src/chat.h` does for Qwen and `src/chat_inkling.h` for Inkling 2; the template itself is kept as
+  `tests/data/ds41_template.jinja`). Before, the server rendered its prompts with the Qwen ChatML template, which the
+  model does not speak: turns were wrapped in tokens that are not role tokens of its vocabulary, so answers stopped
+  early or wrote a role token as text, and its own format (the reasoning-effort system header with a 1-100 budget,
+  tool calls as DSML blocks, tool results merged into user turns and reordered to the call order, `drop_thinking`
+  keeping the reasoning of the last turn only, task tokens) was missing. Now: `serverz` picks the template by
+  architecture, `Engine::forward` sees nothing of it, and the answer's DSML calls parse back into OpenAI tool calls
+  (`finish_reason: tool_calls`). `chat_template_kwargs`: `thinking_mode`, `drop_thinking`, `reasoning_effort` (a
+  word or 1-100), `response_format`; `thinking_token_budget` closes the thought with its own think token. Checked:
+  twelve golden renderings against the template read line by line (`tests/test_chat_golden.ps1`, suite `ds`; minja
+  cannot run it: macros, `dict()`, `sort(attribute=)`), and on the model: a thinking answer and a no-thinking one
+  with nothing special left in the text, a tool round that ends `tool_calls` with `{"city":"Paris"}`, and the image
+  request of the 2026-12-08 entry answering the same through the new prompt.
+- **DeepSeek-V4.1 reads images on a split model too** (issue #103, `tools/server_load.h`, `zero/engine.h`): with
+  `--gpus N` (the tensor split), `--mmproj` or an `mmproj-*.gguf` next to the model is now loaded and used. The
+  encoder runs on GPU 0 - it is shard 0's, and shard 0 is the engine the server drives - and an image's rows reach
+  every shard because `Engine::forward_embd` mirrors its host rows on every shard like every other mirrored call.
+  The memory plan learned whose room is whose: `EngineOptions::stream_reserve_first` is what only the first shard
+  keeps free (the image encoder lives on its GPU), and every plan figure now reads `reserve_here()`; measured on
+  two Pro B60s, shard 0's expert cache 12.32 GiB against shard 1's 13.91. The same request through one GPU, two
+  GPUs and `ARC_TP_SIM=1`: the same 1,035-token prompt, the split's greedy answer identical on the cards and on the
+  simulator, and 18.1 s of prefill against 29.9 s on one GPU. The layer split and the other models keep refusing
+  images, now with a warning that names DeepSeek-V4.1 as the one that does them. Without a mmproj a split loads
+  exactly as before (the new field is 0, `reserve_here()` is `stream_reserve`). Numbers: docs/before-after.md.
+- **the `deepseek41v` encoder checked against llama.cpp's mtmd, row for row** (no behaviour change; docs only,
+  `docs/deepseek41-spec.md`): the same image (`matmul.png`, 2,875 x 1,500) through both, with llama.cpp's
+  `llama-mtmd-cli` + `MTMD_DEBUG_EMBEDDINGS=<file>` and our `ARC_DS41V_OUT` (`zero/vision_testz.cpp`) dumping the
+  raw rows, compared with a throwaway C++ tool (temp folder: nothing new in the repository). The same 1,024-token
+  cap gives the same 948-row block, and the sentinels and the `image_newline` rows are bit-identical; lifted to
+  16,384 both pick the same native 36 x 69 grid (2,522 rows) - the resize solver agrees. The 924 computed cells
+  differ by a median 0.37% relative L2, p90 1.5%, global cosine 0.99977 against the CPU f32 reference: the f16
+  GEMMs' own budget, and not clustered on any block row or column.
+
 ## 2026-12-08 (unreleased)
 
 - **DeepSeek-V4.1 reads images: the `deepseek41v` mmproj on the GPU** (`zero/vision_deepseek41v.h`,

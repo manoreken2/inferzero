@@ -80,6 +80,41 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-11, DeepSeek-V4.1 speaks its own chat template** (`src/chat_deepseek.h`, `tools/server.cpp`,
+  `tools/server_chat.h`, goldens in `tests/chat_golden/render/ds.*.txt`):
+  - Before: its prompts went through the Qwen ChatML renderer. The model answered anyway (it is robust), but stops
+    and role markers leaked into the OpenAI text (a "Say OK." answer came back as "OK." plus a sentence-end token
+    written as text), and none of its own options existed. Now the GGUF template is rendered natively, line by
+    line: the reasoning-effort header (a word or 1-100), `thinking_mode` / `drop_thinking`, tools as a "## Tools"
+    section with DSML call blocks, tool results merged into user turns and reordered to the call order, response
+    formats, task tokens; the answer's DSML blocks parse back into `tool_calls`.
+  - Checked: twelve golden renderings read against the template (`tests/test_chat_golden.ps1`, "ALL IDENTICAL
+    (58 renderings)"; minja cannot run this template, so no second renderer could judge it - the same route as
+    Qwen4's goldens), and the model on one Pro B60: greedy "What is 17*23" answers "391" thinking on (63 characters
+    of reasoning, `stop`) and "Say OK and nothing else" answers "OK" thinking off, both with no special token left
+    in the text; a tool round ends `finish_reason: tool_calls` with `get_weather {"city":"Paris"}`; the 2026-12-08
+    image request names the picture through the new prompt as before. The prompt text is different by design (its
+    own role tokens and header), so every prompt token count moves; nothing else re-rendered is affected.
+  - Without a DeepSeek-V4.1 model nothing moves: `ds_` stays false and every route is the one the build before took.
+
+- **2026-12-11, images on a split model, DeepSeek-V4.1 first** (issue #103; `tools/server_load.h`,
+  `zero/engine.h` `EngineOptions::stream_reserve_first` / `reserve_here()`):
+  - Before: `--gpus N` turned `--mmproj` off with a warning. Now the tensor split of `deepseek41` loads the
+    projector on shard 0's GPU and reads images: the rows reach every shard through the already-mirrored
+    `Engine::forward_embd`, and only shard 0's automatic expert cache keeps the encoder's room free; the other
+    shards keep theirs. The other models and the layer split still refuse, with a warning that says so.
+  - A development machine, the IQ2_XS GSQ model + the BF16 mmproj, the same 2,875 x 1,500 picture per request:
+    one GPU 1,035 prompt tokens 29.9 s (34.6 tok/s) and 6.3 tok/s generation, the encoder 5.4 s cold;
+    `--gpus 2` (2 Pro B60s) the same 1,035 prompt tokens 18.1 s (57.3 tok/s) and 10.4 tok/s generation, shard 0's
+    expert cache 12.32 GiB against shard 1's 13.91 (the 1.59 GiB the encoder keeps on GPU 0); `ARC_TP_SIM=1`
+    `--gpus 2` on one GPU, up and answering the same.
+  - Answers: the greedy reply is byte-identical on the two cards and on the simulator, and shares its first 102
+    characters with the one-GPU reply, which adds one clause before stopping - the split's sums moving a logit,
+    as they do for text-only prompts. The encoder itself was checked against llama.cpp's mtmd row for row
+    (docs/deepseek41-spec.md, "Images").
+  - Without a mmproj nothing moves on the split path: the new reserve field is 0 and `reserve_here()` answers
+    exactly what `stream_reserve` was.
+
 - **2026-12-08, DeepSeek-V4.1 reads images: a `deepseek41v` mmproj** (`zero/vision_deepseek41v.h`,
   `zero/kernels/ops_vit.cl` `vit_rms` / `vit_swiglu`, `zero/engine.h` `forward_embd`, `zero/engine_ds41.h` `ds_img_`):
   - Before: the server refused an image for `deepseek41` ("image / audio rows are not supported yet"); the encoder,

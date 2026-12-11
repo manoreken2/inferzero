@@ -59,7 +59,9 @@
     const bool no_calls = body["tool_choice"].str() == "none";
     int no_call_tok = -1, no_call_tok2 = -1;  // (no_call_tok2: Inkling 2's call as text, which parse() takes too)
     if (no_calls && tools.is_array() && tools.size()) {
-      const std::vector<int> o = tok_.encode(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool_json|>" : "<tool_call>", true);
+      // (DeepSeek-V4.1's calls marker is not one token: the tools go out of the prompt, as before for any multi-token marker)
+      const std::vector<int> o = tok_.encode(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool_json|>"
+                                                  : ds_ ? "<\uFF5CDSML\uFF5C calls>" : "<tool_call>", true);
       if (o.size() == 1) no_call_tok = o[0];
       else tools = Json();  // (not one token: the tools left out, as before)
       if (ink_) {
@@ -82,8 +84,9 @@
         for (const Json& t : tools.items()) known = known || t["function"]["name"].str(t["name"].str()) == fname;
         if (!known) fname.clear();
       }
-      // (Inkling 2: not forced yet; its call is a message of its own, src/chat_inkling.h)
-      if (!ink_ && tools.is_array() && tools.size() && (tc.str() == "required" || !fname.empty() ||
+      // (Inkling 2: not forced yet; its call is a message of its own, src/chat_inkling.h. DeepSeek-V4.1: not forced
+      //  either, its call is a DSML block, src/chat_deepseek.h)
+      if (!ink_ && !ds_ && tools.is_array() && tools.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
@@ -106,7 +109,7 @@
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (tools.is_array() && tools.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(tools);
-        else if (!ink_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2: no constraint yet)
+        else if (!ink_ && !ds_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2 and DeepSeek-V4.1: no constraint yet)
         if (tcc && tcc->empty()) tcc.reset();
       }
     }
@@ -115,7 +118,7 @@
     if (body["chat_template_kwargs"]["enable_thinking"].is_bool()) co.enable_thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool();
     const std::string effort = body["reasoning_effort"].str(body["chat_template_kwargs"]["reasoning_effort"].str());
     if (effort == "none" || effort == "minimal" || effort == "off") co.enable_thinking = false;
-    else if (q4_) co.reasoning_effort = effort;  // (Qwen4: render_qwen4 maps the word, high by default)
+    else if (q4_ || ds_) co.reasoning_effort = effort;  // (Qwen4 and DeepSeek-V4.1 map the word or number themselves)
     else if (effort == "low") co.reasoning_effort = "low";
     else if (effort == "medium") co.reasoning_effort = "medium";
     else if (!effort.empty()) co.reasoning_effort = "xhigh";
@@ -134,7 +137,7 @@
     // Qwen's reasoning: presence_penalty 1.5 unless the request sets one (Qwen's recommendation for thinking, against
     // endless reasoning: the 35B once circled "Let's run." for 7,000 tokens without closing </think>); the answer and
     // its tool calls keep the request's value (0: code is not penalized for reusing its tokens)
-    const float think_pp = !gemma_ && !ink_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    const float think_pp = !gemma_ && !ink_ && !ds_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);
@@ -187,7 +190,7 @@
       prompt = raw_prompt ? body["__raw_prompt"].str()
                : ink_     ? inkling::render(messages, tools, ink_effort)
                : jinja_   ? jinja_->render(rmsgs, tools, true, co.enable_thinking)
-                          : render_qwen(messages, tools, co);
+                          : render_qwen(messages, tools, co, ds_kwargs(body));
     } catch (const std::exception& e) {
       return rs.send(400, "application/json", err(e.what()).dump());
     }
@@ -384,7 +387,7 @@
     // Qwen: the start of the first assistant turn after the user's last message (tool results come as user messages
     // starting with <tool_response>, which do not count); a snapshot there survives the turn's tool calls
     size_t turn_cut = 0;
-    if (!jinja_ && !ink_ && im_start_ >= 0)
+    if (!jinja_ && !ink_ && !ds_ && im_start_ >= 0)  // (Qwen's turn header only: ds41's role tokens differ)
       for (size_t i = gen_cut; i-- > 0;) {
         if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
         std::string head;
@@ -568,6 +571,7 @@
       parser_p = std::make_unique<gemma4::OutputParser>(in_thought, tools);
     }
     else if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
+    else if (ds_) parser_p = std::make_unique<dschat::OutputParser>(co.enable_thinking);  // (DeepSeek-V4.1: src/chat_deepseek.h)
     else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
@@ -677,7 +681,7 @@
     }
     // (Qwen4: "</think>" alone, as its template writes a closed reasoning: no newlines around it)
     const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
-                                                     : q4_ ? "</think>" : "\n</think>\n\n", true);
+                                                     : q4_ || ds_ ? "</think>" : "\n</think>\n\n", true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)
