@@ -80,6 +80,30 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-12, DeepSeek-V4.1 copy drafting (`zero/engine_ds41.h`, `zero/engine_drafters.h`)**
+  (`--copy-draft`, `ARC_COPY_DRAFT=1`; opt-in): the model has no MTP head in its files, so its drafting is
+  copy drafting - a draft is what followed the same n-gram earlier in the conversation, and one verification
+  pass accepts as many drafts as were right, so the text does not change. New: the undo of a verification
+  pass (`ds_spec_save` / `ds_spec_restore`, a ~6 MB GPU shadow of the window rings, the pending compressor
+  rows and the Engram history - the same ground the session snapshot `ds_save` covers).
+  - The machine runs Windows on **Power saver since 2026-12-11**, so the numbers below are that plan's; the
+    pairs are measured plain-drafted-drafted-plain (the first plain pair also carried the cache warm-up and
+    is not comparable to the later ones; the adjacent plain -> draft pair is).
+  - One Pro B60, IQ2_XS GSQ, greedy, thinking off, drafting always on for the drafted runs (`ARC_MTP_AUTO=0`):
+    a 47-token quote copy **21.0 -> 18.0 s** (+17 %), a 47-token second repeat **10.2 -> 9.5 s** (+7 %), a
+    22-token list rewrite **9.5 -> 9.2 s** (+3 %), a 15-token answer with no draft material 5.6 -> 5.6 s
+    (unchanged, as it must be: nothing to copy, the step decodes plain).
+  - Output: the reply texts of four greedy requests are the same bytes drafted and plain (md5 over four
+    server runs); plain decode is bit for bit the build before (`runz --dump-logits`, byte-identical); on
+    two Pro B60s (`--gpus 2`) the drafted answers match the one-GPU text, the server's own line counting
+    19 of 20 drafts accepted - the rejected one and the rollback included.
+  - Not a bit guarantee (2026-12-12, a later five-prompt test): a free-prose 160-token answer flipped one
+    borderline token drafted vs plain (a duplicated word at ~token 140, after five accepted-and-rolled-back
+    drafts with the first 140 tokens identical). The verify pass runs the multi-row kernels, which round the
+    same model's logits differently from the one-token GEMV - every speculative decoder shares this; the
+    guarantee is "the target's own greedy chain under the verify kernels", identity with the plain run is
+    empirical and holds while the top-two margins stay above the noise (repeat-heavy text: identical).
+
 - **2026-12-11, DeepSeek-V4.1 speaks its own chat template** (`src/chat_deepseek.h`, `tools/server.cpp`,
   `tools/server_chat.h`, goldens in `tests/chat_golden/render/ds.*.txt`):
   - Before: its prompts went through the Qwen ChatML renderer. The model answered anyway (it is robust), but stops

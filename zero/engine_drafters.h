@@ -991,6 +991,7 @@
     vrows_ = false;
     if (hp.hc && hp.ple_layer >= 0) hc_spec_save(tok);  // (before embed: it advances the token ids)
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
+    else if (hp.ds41) ds_spec_save();                   // (DeepSeek-V4.1: the shadow of ds_save's state, engine_ds41.h)
     ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
     embed(toks.data(), T, 16);
     if (dfl_) dfl_window(pos, T);
@@ -1035,6 +1036,7 @@
       }
     if (hp.hc && hp.ple_layer >= 0 && accepted < nd) hc_rollback(accepted + 1);
     else if (hp.qsa_own && accepted < nd) qsa_rollback(accepted + 1);
+    else if (hp.ds41 && accepted < nd) ds_spec_restore();  // (the shadow of the rings, the pending rows, the history)
     if (accepted < nd) pos -= nd - accepted;
     if (!has_mtp) {
       last_drafts_.clear();

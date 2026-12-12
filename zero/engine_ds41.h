@@ -479,6 +479,51 @@
     }
     ds_hist_ = h;
   }
+  // Speculative decoding (copy drafting, --copy-draft): a GPU shadow of what ds_save takes at a step boundary —
+  // every layer's window ring, every KV source's pending compressor rows, and the Engram history on the host — so
+  // verify_done() can undo the rejected drafts the way a session restore does (zero/engine_drafters.h verify /
+  // verify_done, the hc_rollback / qsa_rollback of the other stateful models). The position-indexed rows (the
+  // compressed rows, the index keys) are not saved: every pass recounts them from pos (ds_layer: n0 = pos / rt),
+  // so a rolled-back group is never read, and the next pass that completes that group writes it again — the same
+  // argument ds_save's comment makes for a restore. ~6 MB on the real model, 40 layers.
+  cl_mem ds_spec_ = nullptr;
+  std::vector<int> ds_spec_hist_;
+  void ds_spec_alloc() {
+    if (ds_spec_) return;
+    size_t total = 0;
+    for (const DsLayer& L : dsl_)
+      total += (size_t)ds_.W * hp.head_dim * ds_kvb() + (L.kv_own ? ds_pend_bytes(L) : 0);
+    ds_spec_ = buf(total);
+  }
+  void ds_spec_save() {
+    ds_spec_alloc();
+    size_t off = 0;
+    for (const DsLayer& L : dsl_) {
+      const size_t rb = (size_t)ds_.W * hp.head_dim * ds_kvb();
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.ring, ds_spec_, 0, off, rb, 0, nullptr, nullptr));  // (src, dst, srcOff, dstOff)
+      off += rb;
+      if (L.kv_own) {
+        const size_t pb = ds_pend_bytes(L);
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.pend, ds_spec_, 0, off, pb, 0, nullptr, nullptr));
+        off += pb;
+      }
+    }
+    ds_spec_hist_ = ds_hist_;
+  }
+  void ds_spec_restore() {
+    size_t off = 0;
+    for (const DsLayer& L : dsl_) {
+      const size_t rb = (size_t)ds_.W * hp.head_dim * ds_kvb();
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_spec_, L.ring, off, 0, rb, 0, nullptr, nullptr));
+      off += rb;
+      if (L.kv_own) {
+        const size_t pb = ds_pend_bytes(L);
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_spec_, L.pend, off, 0, pb, 0, nullptr, nullptr));
+        off += pb;
+      }
+    }
+    ds_hist_ = ds_spec_hist_;
+  }
   // The key caches in f16 (the window ring and the chunk's keys, the compressed rows, the index keys: half the
   // memory, ~325 MB at 128K of context on the real model; its reference simulates fp8 / fp4 there); ARC_DS_KV32=1: f32
   static bool ds_kv32() {

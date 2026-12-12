@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-12 (unreleased)
+
+- **DeepSeek-V4.1 drafts with copy drafting: `--copy-draft`** (`zero/engine_ds41.h`, `zero/engine_drafters.h`).
+  Its model files hold no MTP head (`gguf_dump`: no mtp/nextn tensors in the GSQ and the UD-Q8_K_XL files), so
+  its drafting is the model-free kind: where the last tokens appeared earlier in the conversation, the tokens
+  that followed them there are the drafts, and one pass over [token, drafts...] verifies them - the answer is
+  the target model's own greedy chain. It is not bit-guaranteed against the undrafted run, as no speculative
+  decoder is: the verify pass runs the multi-row kernels (the planner picks the one-token GEMV, the 2-8-row
+  GEMV or the tile by row count), whose logits are a different rounding of the same model, so a token whose
+  top-two margin is smaller than that noise can flip - measured: one duplicated word in a 160-token answer,
+  repeat-heavy answers identical over four runs. The plumbing was already model-independent (the server's loop, the verify
+  mirror on a split); what was missing was undoing a verification pass on this model's own state: it rewrites
+  every layer's window ring, every KV source's pending compressor rows and the Engram's token history.
+  `ds_spec_save` / `ds_spec_restore` (engine_ds41.h) copy that state to and from one GPU shadow buffer
+  (~6 MB, exactly the ground `ds_save` covers for a session); the position-indexed rows need no shadow: every
+  pass recounts the compressed rows from `pos`, so a rolled-back group is never read and the next pass that
+  completes it writes it again. Checked: plain decoding bit for bit unchanged (`runz --dump-logits` before and
+  after, byte-identical); drafted answers identical to plain ones (four greedy requests repeated over four
+  server runs, the reply texts' md5 equal, two of them repeat-heavy so drafts ran and one was rejected along
+  the way; the request with no draft material unchanged, as it must be); `ARC_COPY_DRAFT=1` on two Pro B60s
+  answers with the same text as on one, with the server counting 19 of 20 drafts accepted. The speed on one
+  Pro B60, IQ2_XS, greedy, thinking off, `ARC_MTP_AUTO=0`, Windows on the Power saver plan: a 47-token repeat
+  10.2 -> 9.5 s (+7 %), a 47-token quote copy 21.0 -> 18.0 s (+17 %), a 22-token list rewrite 9.5 -> 9.2 s
+  (+3 %). Copy drafting stays opt-in; nothing changes without `--copy-draft`.
+
 ## 2026-12-11 (unreleased)
 
 - **DeepSeek-V4.1 got its chat template: `src/chat_deepseek.h`** (the GGUF template rendered line by line, like
