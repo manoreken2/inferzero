@@ -442,6 +442,14 @@ inline std::vector<uint8_t> quantize_rows_q8_0(const float* src, int N, int K) {
   return out;
 }
 
+// A GGUF tensor's own Q8_0 rows [n][kt], copied into a Q8_0 matrix of rows K >= kt from row n0 on (the rest of `out`
+// as it is: zero bytes are zeros). Requantizing the same values (above) gives these blocks back only where a block's
+// largest value is +-127 and its scale the quotient's nearest half; a quantizer that searches its scale leaves others.
+inline void copy_rows_q8_0(const uint8_t* src, int n, int kt, int K, int n0, std::vector<uint8_t>& out) {
+  const size_t rs = (size_t)kt / 32 * 34, rd = (size_t)K / 32 * 34;
+  for (int i = 0; i < n; ++i) memcpy(out.data() + (size_t)(n0 + i) * rd, src + (size_t)i * rs, rs);
+}
+
 // Quantizes f32 rows [N][K] to GGUF Q4_0 blocks as llama.cpp's quantize_row_q4_0_ref: d = (the value of largest
 // magnitude) / -8, q = min(15, (int)(v / d + 8.5)), element i in the low nibble of byte i, element i + 16 in the high.
 inline std::vector<uint8_t> quantize_rows_q4_0(const float* src, int N, int K) {

@@ -85,6 +85,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_attn.cl` | `mtp_concat` | Phase 2 (drafters) | MTP drafter step, stays its own kernel | golden mtp | old default |
 | `ops_attn.cl` | `mtp_concat_hc` | Phase 2 (drafters) | MTP drafter step, stays its own kernel | golden mtp | old default |
 | `ops_attn.cl` | `qsa_fa_combine` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
+| `ops_attn.cl` | `rope_table_q` | Phase 2 (shared by every model) | a prologue (the Qwen attention's RoPE table) | golden | old default |
 | `ops_attn_g.cl` | `add_norm_quant` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
 | `ops_attn_g.cl` | `add_rmsnorm` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
 | `ops_attn_g.cl` | `attn_fa_g` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |

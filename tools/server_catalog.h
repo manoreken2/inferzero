@@ -712,8 +712,9 @@ static std::string hc_rows_tag(const std::string& model) {
   } catch (const std::exception&) {
     return std::string();
   }
-  // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on)
-  return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8" : "");
+  // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on, "8f"
+  //  since a Q8_0 file's own blocks are used, 2026-12-11: 1 GiB less on the GSQ-RCO files)
+  return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "");
 }
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   namespace fs = std::filesystem;
@@ -743,7 +744,10 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          // (the GPU memory kept free, in MiB: a row worked out with another margin is not this plan's. The laptop's 27B
          //  got a row of the old plan back, "kept free 1.17" and "left -0.59", #117 review, 2026-12-01)
          "|k" + std::to_string((long long)(Engine::driver_slack() / 1048576.0)) +
-         "|m30";  // engine memory layout version (m30: a row holds the resident W8 bytes the launchers show, 2026-12-02;
+         (eo.prompt_layers < 0 ? std::string() :
+          "|pl" + std::to_string(eo.prompt_layers) + (eo.slots > 1 ? "s" : "")) +  // (the segments' buffer)
+         "|m31";  // engine memory layout version (m31: the server's segment buffer only where it is used,
+                  // 2026-12-12; m30: a row holds the resident W8 bytes the launchers show, 2026-12-02;
                   // m29: --fit auto, the default: the faster form when it leaves at least
                   // 75 % of the most context, item 3 C, 2026-12-02; m28: a row holds the W8 budget its probe used, so a just-in-time
                   // plan loads just in time, 2026-12-02; m27: the key holds the kept-free margin, older rows computed again;

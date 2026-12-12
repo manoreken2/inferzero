@@ -27,6 +27,8 @@ Columns:
 The f32 HC mixers are this file's single largest block of bytes: ~1.4 GB of the 3.56 GB a token, 5.2 ms (160 mixers in
 f32, 2 in BF16). The engine stores a mixer in Q8 only where the file's own Q8_0 / Q6_K comes back bit for bit
 (`engine_load.h` hc_mixer_weight). As Q8_0 they would be 0.37 GB, and the floor 5.6 ms (~178 tok/s): step 3b.
+**Correction, 2026-12-11:** the 160 mixers are Q8_0 in this file. The loader requantized them with other scales, which
+did not come back, and fell back to f32. It now takes the file's own blocks: exact, and the 0.37 GB above.
 
 The attention's 1.34 ms at only ~512 keys is the occupancy problem at shallow depth too: each layer's decode attention
 runs a few work-groups for 133 us, far from any byte floor. Step 1 is measured at this depth as well as at 4K and 32K.
@@ -48,8 +50,8 @@ A token takes ~1,000 launches. The small kernels between the products take 3-15 
    prologue and moe_combine in its epilogue. Each expert's sums keep their order (bit for bit where it can). The
    router as Q8 rows only with KL checked in both modes. Expected: ~2 ms a token instead of 4.6.
 3. **(b) f32 HC mixers stored as Q8_0 where they don't come back exact: measured, not taken (2026-12-11, below).**
-   Fast mode already loads every mixer as Q8_0 (`engine_load.h` `load_hc_down` / `hc_mixer_weight` keep f32 / BF16
-   rows only in precise mode), so only a precise-mode opt-in was left.
+   Not needed since the correction above: the file's mixers are Q8_0 and load exactly. (This step said that fast mode
+   loads every mixer as Q8_0. It does not: `ARC_FN_HCBF16`, on by default, keeps the exact rows in both modes.)
 
 For each step:
 - the launch budget must not go OVER;
@@ -167,6 +169,93 @@ The run sets `ARC_XCPU=0`, so the split's lists don't vary the logits (the facts
 2. 2d with its test cases.
 3. 2b with the KL check.
 4. The sweep part with 2a, so owners can run it from the first build.
+
+## A drafted step (`--mtp`), toward 200 tok/s on one B70 (2026-12-12)
+
+The target: the code chat in the fast mode at 200 tok/s. WitcherWanderer's B70 (#122, 7619238773) gave 142.2 with
+`ARC_MOE_RL_GU=1`, 541 of 655 drafts accepted: ~3.5 tokens a step, ~24.5 ms; 200 tok/s needs ~17.5.
+
+**Where the counts come from:** the laptop's 125H, Qwen4 UD-IQ4_XS, fast mode, 3 drafts, 256 tokens on real text
+(`tests/draft_prompt_code.txt`, `tests/draft_prompt_story.txt`), `--prof-gen`, 2026-12-12. A B70 takes some other
+forms, and none of this is timed there.
+
+| A step | Code: ms, launches, MB (where known) | Story: ms, launches, MB (where known) |
+|---|---|---|
+| drafts accepted; tokens a pass | 183 of 211; 3.51 | 124 of 306; 1.95 |
+| verification passes of 2 / 3 / 4 rows | 2 / 4 / 67 | 28 / 31 / 72 |
+| drafting | 23.8, 100, 1,532 | 18.6, 78, 1,224 |
+| ... its output head alone | 16.3, 2.9, 1,209 | 13.2, 2.3, 977 |
+| the verification pass | 89.5, 1,206, 3,682 | 82.6, 1,194, 3,395 |
+| `verify_done` (the roll-back after a refused draft) | 1.1, 19, - | 3.6, 61, - |
+
+Host waits, without the profile's own: 47 a verification pass, 41 a plain token (734 launches), on a prompt that made
+the model repeat a token; not taken again on real text.
+
+**A verification pass against a plain token** (the code prompt, fast, GPU ms by group; 67 of the 73 passes have 4 rows):
+88.4 ms against 52.5, **1.68 x** (four profiled runs: 88.4-89.2).
+
+| Kernels | A plain token | A pass | More | Share of it |
+|---|---|---|---|---|
+| the experts (gate / up, down) | 10.96 | 27.65 | 16.7 | 47 % |
+| the mixers (`hc_up1`, `hc_down1`, the combines) | 9.06 | 17.26 | 8.2 | 23 % |
+| DeltaNet's q / k / v / z | 7.57 | 11.31 | 3.7 | 10 % |
+| DeltaNet, the rest | 7.74 | 9.58 | 1.8 | 5 % |
+| the output head | 5.94 | 7.55 | 1.6 | 4 % |
+| the router and the shared expert | 3.45 | 4.74 | 1.3 | 4 % |
+| the experts' routing, scan, scatter, quantizing, combine | 1.28 | 2.18 | 0.9 | 3 % |
+| attention and the others | 6.52 | 8.15 | 1.6 | 5 % |
+
+- **The experts' part is bytes, not launches:** a pass reads 2.5 x a token's experts (1,369 MB against 549) at the same
+  GB/s. Only fewer distinct experts or faster reads change it.
+- **The mixers and q / k / v / z are where a pass runs below a token's rate:** q / k / v / z read the same bytes (525
+  against 521 MB) at 54 and 38 GB/s instead of 69, in two launches instead of one.
+- The fusions b and d below touch groups that are together 2.2 ms of the 35.9 here. On a B70, where a launch's fixed
+  cost weighs more, the owner's profile decides.
+
+**The verification pass's launches against a plain token's** (1,201 against 734, the repeating prompt's
+4-row passes):
+
+| A plain token | 2-8 rows | More launches |
+|---|---|---|
+| `gemm_router_sh`: the router, the shared gate and up in one | three GEMVs | 80 |
+| `moe_route1`: the routing and its tiles | `moe_route`, `moe_scan`, `moe_scatter` | 80 |
+| the combines inside the next mixer | `hc_combine_rms` 80 times, not 2 | 78 |
+| the convolution's state and the gates in other launches | `conv_state_update`, `gdn_gates` | 60 |
+| one attention launch a layer | the decode attention and its combine in pieces | 53 |
+| `moe_gateup` alone | `asc_transpose` before it | 40 |
+| the down's input quantized in its kernel | `moe_quant` | 40 |
+| `gemm_qkvz` | `gemm_qkv`, `gemm_z` | 30 |
+| `qsa` | more pieces | 6 |
+
+**Sub-groups a launch at 4 rows, against a B70's 2,048 threads** (128 registers):
+
+- `moe_gateup` and `moe_down`: 512 a tile, launched for 32 tiles since 2026-12-12 (40 before: more than there can be,
+  as a tile holds at least one slot): 16,384. How many tiles there are is known on the GPU only; the rest start and
+  return.
+- **What the empty ones cost, `bench/tile_probe` (no model needed):** on the laptop nothing that shows. 8 real tiles
+  launched for 8 / 32 / 40: gate / up 187.1 / 189.1 / 187.4 us, down 182.8 / 182.9 / 183.3. 32 empty tiles alone take
+  7.2 us (one: 2.1), but behind real work that disappears. An indirect launch of the exact count is 1-2 us slower than
+  the fixed one. A B70, whose real tiles finish sooner, is to be measured; if it is the same there, no indirect launch.
+- `hc_down1`: 2,176, as one row's form (`ARC_HC_DOWN_WAVE` changes one row only). `hc_up1`: 2,048.
+- The shared gate and up: 512 each.
+
+**In hand:**
+
+1. `ARC_XALL` for 2-8 rows (feat/xall-rows): with every expert cached, 40 routing reads a pass fewer. Estimated ~1.3 ms
+   from a Pro B60's ~33 us a wait on plain tokens.
+2. `ARC_MTP_VOCAB=32768` (exists, opt-in): a draft reads the whole output head, 80 % of drafting's bytes; the reduced
+   one at least ~1.6 ms less a step at 603 GB/s. It drafts Chinese less well.
+
+**After the owner's profile, which sets the order:**
+
+- a. The expert launches for the tiles there can be: done (2026-12-12). For the tiles there are (an indirect launch,
+  whose count needs a barrier first): only if `tile_probe` shows a cost on a B70.
+- b. The router, the shared gate and up in one launch for 2-8 rows.
+- c. The combines in the next mixer for 2-8 rows: `hc_up1` with the fixed shape spilled at 3-8 rows, so check the
+  spills at 2, 3, 4 and 8 rows first, as for b and d.
+- d. The routing, scan and scatter in one launch.
+- e. DeltaNet's q / k / v / z in one launch for 2-8 rows, as one token has it: 3.7 ms of a pass on the laptop.
+- `hc_down1`'s 2,176 at 2-8 rows waits for a B70's answer on `ARC_HC_DOWN_WAVE`.
 
 ## Facts for the measurements
 

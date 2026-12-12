@@ -229,27 +229,8 @@
       }
     if (hp.ds41) alloc_ds41();
     if (hp.inkling) alloc_inkling();
-    if (lm_stream_alloc()) {  // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling)
-      // residual stream of a layer-major segment (+ one chunk of padding rows)
-      lm_seg_ = lm_seg_for(ctx);
-      const size_t rows = (size_t)lm_seg_ + max_chunk;
-      x_all_ = buf(rows * hp.hce() * 4);
-      cl_mem ple_all = has_ple() ? buf(rows * hp.n_embd * 4) : nullptr;
-      for (size_t r0 = 0; r0 + max_chunk <= rows; r0 += max_chunk) {
-        cl_buffer_region reg{r0 * hp.hce() * 4, (size_t)max_chunk * hp.hce() * 4};
-        cl_int err;
-        if (opt.dry) continue;
-        x_views_.push_back(clCreateSubBuffer(x_all_, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err));
-        mems_.push_back(x_views_.back());
-        CL_CHECK(err);
-        if (ple_all) {
-          cl_buffer_region rp{r0 * hp.n_embd * 4, (size_t)max_chunk * hp.n_embd * 4};
-          ple_views_.push_back(clCreateSubBuffer(ple_all, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rp, &err));
-          mems_.push_back(ple_views_.back());
-          CL_CHECK(err);
-        }
-      }
-    }
+    // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
+    if (lm_stream_alloc() && !lm_late()) alloc_lm_stream();
     fill(x_, M * hp.hce() * 4);
     logits_host_.resize(n_logits());
     if (has_mtp || copy_on() || opt.mtp) spec_logits_host_.resize((size_t)n_logits() * (1 + max_drafts()));
@@ -258,7 +239,13 @@
   // the layer-major residual stream (x_all_) is made: a model whose prompts can go layer by layer (engine.h forward).
   // Not Inkling 2, which never takes that path: 2026-12-02, its x_all_ was ~9 KB a chunk token plus a segment of up
   // to 16,384 rows (~150 MB at a server's context) never used (ARC_DUMP_BUFS)
-  bool lm_stream_alloc() const { return lm_prompts() && !hp.inkling && (!hp.ds41 || ds_lm_on()); }
+  // (nor in the server where prompts go chunk by chunk, zero/engine_prompt.h: 0.14-0.59 GiB it held and never used)
+  bool lm_stream_alloc() const {
+    if (lm_off_) return false;
+    if (opt.prompt_layers >= 0 && stream_ && w8_resident && (opt.prompt_layers == 0 || !prompt_order_choice()))
+      return false;
+    return lm_prompts() && !hp.inkling && (!hp.ds41 || ds_lm_on());
+  }
   // tokens per layer-major prompt segment (Flash Next: 8192, its residual rows are 4 streams wide)
   int lm_seg_for(int c) const { return std::max(max_chunk, std::min(c, hp.ds41 ? ds_lm_seg() : hp.hc ? 8192 : small_plan_ ? small_seg_ : 16384) / max_chunk * max_chunk); }  // (small_plan_: plan_tight)
   // Prompts longer than a chunk go layer by layer (forward_layer_major) with just-in-time or streamed weights, and,

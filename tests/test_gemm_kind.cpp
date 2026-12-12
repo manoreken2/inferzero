@@ -2,6 +2,7 @@
 // traits only for an ID the table does not know. No GPU needed.
 //   .\build.ps1 tests\test_gemm_kind.cpp; .\bin\test_gemm_kind.exe   (ALL OK)
 #include "../zero/gemm/kind.h"
+#include "../zero/gemm/kind_defaults.h"
 #include <cstdio>
 #include <cstring>
 
@@ -40,6 +41,23 @@ int main() {
   for (int a = 0; a < (int)K::Count; ++a)
     for (int b = a + 1; b < (int)K::Count; ++b)
       if (!strcmp(gemm::kind_name((K)a), gemm::kind_name((K)b))) { printf("FAIL two kinds, one label\n"); ++fails; }
+  // the defaults that go by the card's threads or kind (2026-12-12): the fast gate / up's row groups for every expert
+  // type up to 1,280 threads of the B-series, Alchemist's dense rows, the 140T's register file
+  const auto def = [](const char* what, bool ok) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    fails += !ok;
+  };
+  const auto d = [](K k, int threads) { return gemm::defaults_for(k, true, threads, false); };
+  def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
+  def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
+  def("B-series, threads not known: not", !d(K::Xe2HPG, 0).moe_hc_rl_gu_any);
+  def("2 rows on Alchemist only", d(K::XeHPG, 4096).gemv_v_rows == 2 && d(K::Xe2HPG, 1280).gemv_v_rows == 0 &&
+                                      d(K::XeLPG, 896).gemv_v_rows == 0);
+  def("the one-token GEMV at 256 on the 140T only",
+      d(K::XeLPGPlus, 1024).gemv_grf256 && !d(K::XeLPG, 896).gemv_grf256 && !d(K::XeHPG, 4096).gemv_grf256);
+  def("the rotary table on Alchemist and the B-series, not on the iGPUs",
+      d(K::XeHPG, 4096).rope_tab && d(K::Xe2HPG, 1280).rope_tab && d(K::Xe2HPG, 2048).rope_tab &&
+          !d(K::XeLPG, 896).rope_tab && !d(K::XeLPGPlus, 1024).rope_tab && !d(K::Xe3LPG, 0).rope_tab);
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

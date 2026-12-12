@@ -96,6 +96,9 @@ saves a round trip; most items take a minute on a small change.
     VRAM or RAM;
   - **the logits:** with your switch off, the dump is bit for bit the same as before (`runz --dump-logits`, the files'
     hashes equal), and a switch meant to give the same results is checked the same way with it on;
+  - **a generation or drafting check uses real text**, not `--bench-pp`'s tokens: `--text-file` with
+    `tests/draft_prompt_code.txt` and `tests/draft_prompt_story.txt`. With `--mtp`, its "MTP:" line shows drafts
+    both accepted and refused: a text that repeats itself accepts them all and never takes the roll-back;
   - **where your switch changes the numbers**, the accuracy against the f32 reference (`tools/ref_forward.cpp`,
     `runz --kl-ref` and `--kl-decode`), token by token over a few hundred positions of a prompt and a generated answer:
     - the mean KL at or below 0.015, with the max reported;

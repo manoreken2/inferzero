@@ -11,4 +11,6 @@
 tests/chat_golden/** -text
 # the GEMM golden set's fixed prompt and its token files: their bytes are every hash's input (tests/gemm_golden.ps1)
 tests/gemm_golden_prompt.txt -text
+tests/draft_prompt_code.txt -text
+tests/draft_prompt_story.txt -text
 tests/gemm_golden_*.ids -text

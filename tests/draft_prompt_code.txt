@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a Python module with a class LRUCache (get, put, a capacity, O(1) operations using a dict and a doubly linked list), docstrings, and unit tests with unittest.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

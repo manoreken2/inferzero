@@ -561,8 +561,9 @@ Options for start / restart:
   -SplitLayer                    with -Gpus: each GPU a range of the layers (serverz --split layer), for a model one
                                  card cannot hold (Qwen dense and the 35B-A3B; not Flash Next, Gemma or DeepSeek)
   -TensorSplit <a,b,..>          with -SplitLayer: each GPU's share of the layers (GPU 0's first; default equal)
-  -GpuOrder <a,b,..>             the cards' order for a split, GPU 0 first, by the driver's numbers (ARC_GPU_ORDER;
-                                 default: measured, the best-linked card first, kept in gpu_order.txt)
+  -GpuOrder <a,b,..>             the card to use (e.g. 1), or a split's cards, the main one first (e.g. 1,0), by the
+                                 driver's numbers (ARC_GPU_ORDER; default: measured on alike cards, the best-linked
+                                 first, kept in gpu_order.txt)
   -Slots <N>                     hold N conversations at once (default 1): two Pi sessions each keep their own
                                  KV cache and states and take turns step by step (a prompt piece, a token), so
                                  neither waits for the other's whole answer; while both write, their next tokens

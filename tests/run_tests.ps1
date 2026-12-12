@@ -209,6 +209,7 @@ if (Test-Path .\bin\test_pdf_scan.exe) { Unit "scanned PDF pages as images (JPEG
 if (Test-Path .\bin\test_audio.exe) { Unit "audio: streamed resampling, WAV, MP4 start delay, Ogg Opus" .\bin\test_audio.exe @() "test_audio: all passed" }
 Unit "expert cache pools" .\bin\test_xcache_pools.exe @() "ALL OK"
 Unit "the RAM tier's free space: merged, no slivers, slots (#133)" .\bin\test_tier_free.exe @() "ALL OK"
+Unit "a long prompt's calls, checkpoints and retries" .\bin\test_prompt_plan.exe @() "ALL OK"
 Unit "the RAM tier's room and its runtime guard (PR #100's numbers)" .\bin\test_xram_plan.exe @() "ALL OK"
 Unit "the hang marker's probe decision (#114: Linux discrete cards only)" .\bin\test_hang_probe.exe @() "ALL OK"
 Unit "a split's GPU order from the host links: ranking and cache (#113)" .\bin\test_gpu_order.exe @() "ALL OK"

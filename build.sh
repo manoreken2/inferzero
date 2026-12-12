@@ -19,13 +19,15 @@ CXX="${CXX:-g++}"
 declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zero/mgpu_probe.cpp
                 [ref_forward]=tools/ref_forward.cpp [gpu_bench]=bench/gpu_bench.cpp [xw_peak]=bench/xw_peak.cpp
                 [gguf_dump]=tools/gguf_dump.cpp [replay_probe]=bench/replay_probe.cpp [gemm_check]=tools/gemm_check.cpp
-                [membw_probe]=bench/membw_probe.cpp [clinfo]=tools/clinfo.cpp [gemv_grid]=bench/gemv_grid.cpp)
+                [membw_probe]=bench/membw_probe.cpp [clinfo]=tools/clinfo.cpp [gemv_grid]=bench/gemv_grid.cpp
+                [tile_probe]=bench/tile_probe.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)
-[ ${#targets[@]} -eq 0 ] && targets=(runz serverz mgpu_probe ref_forward gpu_bench gguf_dump membw_probe clinfo gemv_grid)
+[ ${#targets[@]} -eq 0 ] && targets=(runz serverz mgpu_probe ref_forward gpu_bench gguf_dump membw_probe clinfo
+                                gemv_grid tile_probe)
 for t in "${targets[@]}"; do
-  [ -n "${SRC[$t]:-}" ] || { echo "build.sh: unknown program '$t' (runz, serverz, mgpu_probe, ref_forward, gpu_bench, gguf_dump, membw_probe, clinfo, gemv_grid, xw_peak, replay_probe, gemm_check)" >&2; exit 2; }
+  [ -n "${SRC[$t]:-}" ] || { echo "build.sh: unknown program '$t' (one of: ${!SRC[*]})" >&2; exit 2; }
 done
 command -v "$CXX" >/dev/null || { echo "build.sh: $CXX not found (sudo apt install g++)" >&2; exit 1; }
 mkdir -p bin

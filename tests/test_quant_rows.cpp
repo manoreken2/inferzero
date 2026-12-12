@@ -44,6 +44,39 @@ static int q51_reference_test() {
   return 0;
 }
 
+// A Q8_0 file's own blocks (copy_rows_q8_0, the HC mixers' rows): two tensors one below the other, rows padded to K,
+// with scales a quantizer searched (no value at +-127, a -128): the copy gives the file's values back bit for bit,
+// where requantizing them does not.
+static int q8_copy_test() {
+  const int kt = 256, K = 512, n1 = 3, n2 = 2, N = 16;
+  std::vector<uint8_t> file((size_t)(n1 + n2) * kt / 32 * 34);
+  for (size_t b = 0; b < file.size() / 34; ++b) {
+    const uint16_t dh = f32_to_fp16(0.0123f + 0.00071f * (float)b);
+    memcpy(&file[b * 34], &dh, 2);
+    for (int i = 0; i < 32; ++i) file[b * 34 + 2 + i] = (uint8_t)(int8_t)((int)((b * 29 + i * 37) % 235) - 117);
+    if (b % 5 == 0) file[b * 34 + 2] = 0x80;
+  }
+  std::vector<float> f((size_t)(n1 + n2) * kt), want((size_t)N * K, 0.0f), got((size_t)N * K);
+  dequant_row(GGML_Q8_0, file.data(), (int64_t)f.size(), f.data());
+  for (int n = 0; n < n1 + n2; ++n) memcpy(&want[(size_t)n * K], &f[(size_t)n * kt], (size_t)kt * 4);
+  std::vector<uint8_t> q((size_t)N * K / 32 * 34, 0);
+  copy_rows_q8_0(file.data(), n1, kt, K, 0, q);
+  copy_rows_q8_0(file.data() + (size_t)n1 * kt / 32 * 34, n2, kt, K, n1, q);
+  dequant_row(GGML_Q8_0, q.data(), (int64_t)got.size(), got.data());
+  if (memcmp(got.data(), want.data(), got.size() * 4) != 0) {
+    std::printf("FAIL the Q8_0 file's rows copied: other values\n");
+    return 1;
+  }
+  const std::vector<uint8_t> r = quantize_rows_q8_0(want.data(), N, K);
+  dequant_row(GGML_Q8_0, r.data(), (int64_t)got.size(), got.data());
+  if (memcmp(got.data(), want.data(), got.size() * 4) == 0) {
+    std::printf("FAIL the test's blocks requantize to the same values: they test nothing\n");
+    return 1;
+  }
+  std::printf("test_quant_rows: a Q8_0 file's own blocks copied bit for bit (requantized: other values)\n");
+  return 0;
+}
+
 // NVFP4 (ggml type 40): the scale decode against ggml's ggml_ue4m3_to_fp32 written out literally, dequant_row against
 // ggml's dequantize_row_nvfp4 loop, the GPU raw form's per-32 addressing (zero/kernels/decode.cl decode32 QT 40) and the
 // per-32 fold nvfp4_block32_w8: exact for equal scales and power-of-two ratios up to 8, else within d / 2.
@@ -124,6 +157,7 @@ static int nvfp4_reference_test() {
 int main(int argc, char** argv) {
   if (argc == 1 || (argc == 2 && std::string(argv[1]) == "--self-test")) {
     if (const int r = nvfp4_reference_test()) return 10 + r;
+    if (const int r = q8_copy_test()) return 20 + r;
     return q51_reference_test();
   }
   if (argc < 3) { fprintf(stderr, "usage: test_quant_rows model.gguf TENSOR [row] [n]\n"); return 1; }

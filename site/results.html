@@ -7,7 +7,7 @@
 <meta name="description" content="Prompt processing and generation speed of inferzero on every setup tested: Core Ultra laptops and mini PCs, Arc A-series and B-series cards, Data Center GPU Max, several GPUs, model by model.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen, Gemma 4 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -47,11 +47,61 @@
     <dt>Generation</dt><dd>token generation (tg): how fast the answer is written, in tokens a second; one token is about three quarters of a word.</dd>
     <dt>With drafting</dt><dd>generation with the model's draft head (MTP, DFlash2 or Gemma's drafter), which gives exactly the same text.</dd>
   </dl>
-  <p class="after">Models are Qwen3.8 27B GSQ-RCO IQ3_S unless named; the others are the files the launcher downloads. Numbers move with each release, so every row says which one. Setups we have not measured are the most useful thing you can add: <a href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">how to measure yours</a>. Qwen3.8 Flash Next's numbers are its fast mode's (<code>--fast</code>): since 2026-11-22 its default is the precise mode, closer to the full-precision model on code and tables (KL against f32 0.0415 -> 0.0033 on markdown), whose prompts run at about 60 % of the fast mode's speed (the laptop, 3,584 tokens: 74.8 against 127.7 tok/s).</p>
+  <p class="after">Pick a setup below. <b>December 2026</b> has the newest runs; the others are older, and each row names its release. The model is Qwen3.8 27B unless another is named. Flash Next and Qwen4 have a precise mode (the default) and a faster one (<code>--fast</code>); Flash Next's November numbers are the fast one's. Your setup isn't here? <a href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">Measure it</a>: that helps the most.</p>
   <nav class="jump" aria-label="Setups">
-    <a href="#s-125h">Core Ultra 5 125H</a><a href="#s-140t">Arc 140T</a><a href="#s-b390">Arc B390</a><a href="#s-a770">Arc A770</a><a href="#s-a750">Arc A750</a><a href="#s-a380">Arc A380</a><a href="#s-b580">Arc B580</a><a href="#s-b60">Arc Pro B60</a><a href="#s-b65">Arc Pro B65</a><a href="#s-b70">Arc Pro B70</a><a href="#s-max1550">Data Center GPU Max</a><a href="#s-multi-b60">2-4 × Pro B60</a><a href="#s-multi-other">Other multi-GPU</a>
+    <a href="#s-latest">December 2026</a><a href="#s-125h">Core Ultra 5 125H</a><a href="#s-140t">Arc 140T</a><a href="#s-140v">Arc 140V</a><a href="#s-b390">Arc B390</a><a href="#s-a770">Arc A770</a><a href="#s-a750">Arc A750</a><a href="#s-a380">Arc A380</a><a href="#s-b580">Arc B580</a><a href="#s-b50">Arc Pro B50</a><a href="#s-b60">Arc Pro B60</a><a href="#s-b65">Arc Pro B65</a><a href="#s-b70">Arc Pro B70</a><a href="#s-max1550">Data Center GPU Max</a><a href="#s-multi-b60">2-4 × Pro B60</a><a href="#s-batch">Several conversations</a><a href="#s-multi-other">Other multi-GPU</a>
   </nav>
 </div>
+
+<section id="s-latest">
+  <div class="wrap">
+    <h2>December 2026: the newest runs</h2>
+    <p class="setup">Default settings, <code>runz --bench-pp 4096</code> (a 4,096-token prompt) and generation over 64-128 tokens, unless a row says otherwise · posted by each card's owner in the per-card threads, release or commit and comment linked in each row</p>
+    <h3 class="sub">Qwen3.8 27B (dense)</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>Card, system</th><th class="n">Prompt 4K</th><th class="n">Generation</th><th>Release, who</th></tr></thead>
+      <tbody>
+        <tr><td>Arc Pro B70, Windows <small>Q5_K_P file; the card in a chipset x4 slot</small></td><td class="n">2,940</td><td class="n">23.2-23.5</td><td>2026.12.11.01 (WitcherWanderer, <a href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7615741448">#122</a>)</td></tr>
+        <tr><td>Arc Pro B60, Linux</td><td class="n">2,011-2,015</td><td class="n">24.5</td><td>prompt 2026.12.09.07 (Andr010-lang, <a href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7546311590">#121</a>); generation main 6bbcc241, 12-07 (MaineTim, <a href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7492447939">#121</a>)</td></tr>
+        <tr><td>Arc B580 12 GB, Linux</td><td class="n">1,984-1,990</td><td class="n">11.6 <small>(0.87 GiB of the weights in RAM)</small></td><td>2026.12.09.07; generation 12-03 (Andr010-lang, <a href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7546115543">#123</a>, <a href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7375975664">#123</a>)</td></tr>
+        <tr><td>Arc A770 16 GB, Windows</td><td class="n">1,936-1,965</td><td class="n">22.8</td><td>2026.12.11.02 (lact-lab, <a href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7618666445">#125</a>)</td></tr>
+        <tr><td>Arc A770 16 GB, Linux <small>PCIe 3.0</small></td><td class="n">1,857-1,883</td><td class="n">22.5</td><td>2026.12.11.02 (skipzx-lab, <a href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7632664295">#125</a>; 1,710 on November's defaults)</td></tr>
+        <tr><td>Arc Pro B50 16 GB, Linux <small>Unraid, Docker, PCIe 3.0 x8</small></td><td class="n">1,089-1,093</td><td class="n">13.7</td><td>main dab6c2ea, 12-09 (catduckgnaf, <a href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7560653378">#124</a>)</td></tr>
+        <tr><td>Arc 140T (Core Ultra 9 285H), Linux</td><td class="n">399-405</td><td class="n">5.3-5.4</td><td>2026.12.11 (tof06, <a href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7618870810">#127</a>, <a href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7615528805">#127</a>)</td></tr>
+      </tbody>
+    </table></div>
+    <p class="note">The B60's generation is from a file without an MTP block, so plain decoding. The B580 holds the 27B only with part of it in RAM, which the CPU computes. The B50's generation is from its sweep's runs. On the B70 the same Q5_K_P file in a server chat with drafting (<code>--mtp</code>, 3 drafts) wrote a code answer at 58.9 tok/s and read an 8.5K-token document at 2,654 tok/s; llama.cpp (Vulkan, MTP on) gave 51.6 and 862 on the same card.</p>
+    <h3 class="sub">Qwen4 35B-A3B (mixture of experts, experimental)</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>Card, system, file</th><th class="n">Prompt 4K: precise / fast</th><th class="n">Generation: precise / fast</th><th>Release, who</th></tr></thead>
+      <tbody>
+        <tr><td>Arc Pro B70, Windows <small>UD-Q4_K_XL</small></td><td class="n">1,967 / –</td><td class="n">89.1-89.4 / 92.3</td><td>2026.12.11.01 (WitcherWanderer, <a href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7615741448">#122</a>)</td></tr>
+        <tr><td>Arc Pro B70, Windows <small>UD-IQ4_XS</small></td><td class="n">–</td><td class="n">93.6 / 99.7-99.8</td><td>2026.12.11.01 (WitcherWanderer, <a href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7619238773">#122</a>)</td></tr>
+        <tr><td>Arc Pro B70, Linux <small>an abliterated mixed Q4_K / IQ4_XS / Q5_K file, all experts on the card</small></td><td class="n">1,898 / –</td><td class="n">81.1 / – <small>(after the 4K prompt)</small></td><td>2026.12.11.02 (hb12za45b-collab, <a href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7626157997">#123</a>)</td></tr>
+        <tr><td>Arc Pro B60, Linux <small>UD-IQ4_XS</small></td><td class="n">1,153-1,156 / –</td><td class="n">–</td><td>main faa13b86, 12-08 (MaineTim, <a href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7516306467">#121</a>)</td></tr>
+        <tr><td>Arc Pro B60, Linux <small>GSQ-RCO IQ3_S, all experts on the card</small></td><td class="n">–</td><td class="n">58.9-59.0 / 67.6</td><td>2026.12.10.05 (Andr010-lang, <a href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7586124940">#121</a>)</td></tr>
+        <tr><td>Arc B580 12 GB, Linux <small>GSQ-RCO IQ3_S</small></td><td class="n">–</td><td class="n">57.6 / – <small>(51.5 after a 4K prompt)</small></td><td>main e029e511, 12-11 (Andr010-lang, <a href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7615933073">#123</a>)</td></tr>
+        <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ4_XS</small></td><td class="n">742 / 1,226</td><td class="n">40.9-43.0 / 43.3-43.6</td><td>main dab6c2ea, 12-09 (catduckgnaf, <a href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7560653378">#124</a>)</td></tr>
+        <tr><td>Arc A770 16 GB, Windows <small>UD-IQ4_XS</small></td><td class="n">900-904 / –</td><td class="n">36.7-36.9 / –</td><td>2026.12.11.02 (hansong80, <a href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7617374929">#125</a>)</td></tr>
+        <tr><td>Arc B390 (Core Ultra X7 358H), Windows <small>UD-IQ3_XXS</small></td><td class="n">462-470 / –</td><td class="n">21.4 / –</td><td>2026.12.05.02 (Eboytong, <a href="https://github.com/rizagp/inferzero/issues/126#issuecomment-7431531730">#126</a>)</td></tr>
+        <tr><td>Arc 140V (Core Ultra 7 258V), Windows <small>UD-IQ4_XS</small></td><td class="n">277-283 / 559-583</td><td class="n">21.7-23.4 / 24.9-26.1</td><td>2026.12.09.08 (a1ex4, <a href="https://github.com/rizagp/inferzero/issues/128#issuecomment-7551898009">#128</a>)</td></tr>
+        <tr><td>Arc 140T (Core Ultra 9 285H), Linux <small>UD-Q4_K_XL</small></td><td class="n">291-296 / 562-567</td><td class="n">16.3-16.7 / 18.4</td><td>precise 2026.12.09.08, fast 2026.12.11 (pengsolaris, <a href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7549579921">#127</a>, <a href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7617559749">#127</a>)</td></tr>
+        <tr><td>Core Ultra 5 125H, Windows <small>UD-IQ4_XS; LPDDR5x-7467</small></td><td class="n">277-281 / 481-487</td><td class="n">17.5-17.7 / 19.3-19.5</td><td>2026.12.09.07 (dramaDM, <a href="https://github.com/rizagp/inferzero/issues/129#issuecomment-7554434146">#129</a>)</td></tr>
+      </tbody>
+    </table></div>
+    <p class="note">Generation after a 512-token prompt where the run gives it (<code>--bench-pp 512 --n 128</code>), otherwise after the 4K prompt. The B50's generation is from its sweep's runs. The fast mode (<code>--fast</code>) reads prompts 1.6 to 2 times as fast as the precise mode on these cards and generates a little faster; the precise mode stays closer to the full-precision model. On the B70 under Windows, llama.cpp (Vulkan, MTP on both) was ahead on Qwen4 in server chats: code 123.8 against 90.4 tok/s, an 8.5K-token document read at 2,127 against 1,170 (<a href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7615741448">#122</a>).</p>
+    <h3 class="sub">One model over several cards</h3>
+    <div class="tbl"><table>
+      <thead><tr><th>Setup, model</th><th class="n">1 card: prompt 4K / generation</th><th class="n">Split: prompt 4K / generation</th><th>Release, who</th></tr></thead>
+      <tbody>
+        <tr><td>4 × Arc Pro B60, Windows <small>Qwen4 UD-IQ4_XS, tensor split</small></td><td class="n">471 / 45.5</td><td class="n">2 cards 702 / 48.7-49.1; 4 cards 872 / 51.4-51.5</td><td>2026.12.05.01 (manoreken2, <a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7431377155">#131</a>, the project's summary of their logs)</td></tr>
+        <tr><td>2 × Arc A770, Linux, PCIe 4.0 x8 each <small>a 35B-A3B Distill Q4_K_M (Qwen3.6 architecture)</small></td><td class="n">2,096 / 69.7</td><td class="n">tensor 3,122 / 64.9; by layers 2,864-2,872 / 71.3-71.6</td><td>2026.12.09.09 (zchef2k, <a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a>)</td></tr>
+        <tr><td>2 × Arc A770, Linux, PCIe 4.0 x8 each <small>Qwen4 UD-Q4_K_M, tensor split</small></td><td class="n">704 / 38.6</td><td class="n">1,219 / 41.8</td><td>2026.12.09.09 (zchef2k, <a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a>)</td></tr>
+      </tbody>
+    </table></div>
+    <p class="note">On the two A770s the tensor split ran with the sums through host memory (<code>ARC_TP_P2P=0</code>), now the default on Alchemist cards. For these MoE models the prompt gains more than generation from a split: the sums after each layer hold generation back. MTP drafting runs on a tensor-split model since 2026-12-10 (<code>--gpus N --mtp</code>, catduckgnaf, pull request #160): on three Pro B50s the 27B generates 40-44 % faster with 3 drafts, the same text as without drafting.</p>
+  </div>
+</section>
 
 <section id="s-125h">
   <div class="wrap">
@@ -123,9 +173,9 @@
         <tr><td>Inkling 2 Mini UD-IQ4_XS, Linux</td><td class="n">97-104 <small>(2K)</small></td><td class="n">7.8 <small>(10.3 short)</small></td><td class="n">–</td><td>2026.11.24.02 (kludged, #83)</td></tr>
       </tbody>
     </table></div>
-    <p class="note">Flash Next UD-Q4_K_XL with every expert in the expert cache; drafting on a coding question, 79 % of the drafts accepted. The 35B-A3B row: a GMKtec NucBox EVO-T2S (LPDDR5-8533, Ubuntu 24.04, runtime 26.40), MTP drafting on a 256-token coding answer with 71 % of the drafts accepted; it was 1,370 / 26 / 46 on release 2026.11.18.06.</p>
+    <p class="note">Flash Next UD-Q4_K_XL with every expert in the expert cache; drafting on a coding question, 79 % of the drafts accepted. The 35B-A3B row: a GMKtec NucBox EVO-T2S (LPDDR5-8533, Ubuntu 24.04), MTP drafting on a 256-token coding answer with 71 % of the drafts accepted; it was 1,370 / 26 / 46 on release 2026.11.18.06.</p>
     <p class="note">A Core Ultra X9 378H laptop (Arc B390, LPDDR5X-8533, 111-113 GB/s measured, Windows; cjm801, <a href="https://github.com/rizagp/inferzero/issues/75">issue #75</a>, release 2026.11.21.13), unsloth's UD-Q4_K_M files: the 27B's prompt 700 tok/s at 8K and 664 at 32K, generation 6.2-6.4 tok/s (95-98 GB/s), 15.4 with drafting on code; the 35B-A3B's prompt 1,196 at 8K and 1,100 at 18K, generation 33-35 (that file has no MTP block, so no drafting).</p>
-    <p class="note">The same laptop on release 2026.11.22.08 (cjm801, #75): the 35B-A3B's 16K prompt <b>1,714 tok/s with <code>--chunk 16384</code></b>, 1,342 with 8,192, 1,166 with the default 4,096. OpenVINO GenAI measured ~1,453 at 18K on this machine. The experts' decode into 8 bits runs once per chunk for every expert (36 % of the prompt at 4,096), so fewer, larger chunks cut it. A larger default chunk for this case is being checked for accuracy. With the HF DFlash2 drafter the 35B generates 79 tok/s on code (82 % of the drafts accepted) and 30.8 on Chinese prose (36 %). The 2D GEMM loads were 15 % slower here, as on gee456's Windows B390, so Windows keeps the plain form.</p>
+    <p class="note">The same laptop on release 2026.11.22.08 (cjm801, #75): the 35B-A3B's 16K prompt <b>1,714 tok/s with <code>--chunk 16384</code></b>, 1,342 with 8,192, 1,166 with the default 4,096. OpenVINO GenAI measured ~1,453 at 18K on this machine. The experts' decode into 8 bits runs once per chunk for every expert (36 % of the prompt at 4,096), so fewer, larger chunks cut it. With the HF DFlash2 drafter the 35B generates 79 tok/s on code (82 % of the drafts accepted) and 30.8 on Chinese prose (36 %). The 2D GEMM loads were 15 % slower here, as on gee456's Windows B390, so Windows keeps the plain form.</p>
     <p class="note">Under Linux the B390 runs the plain GEMM form again since 2026-11-22: its 2D block loads, on by default there for a day, measured slower on both Linux B390s (the 27B 4K: 542-588 tok/s against 686 for n005, 587-599 against 715-717 for kludged, #74). <code>ARC_GEMM_XW_2D=1</code> still turns them on.</p>
   </div>
 </section>
@@ -170,7 +220,7 @@
       </tbody>
     </table></div>
     <p class="note">The sweep's best switches: <code>ARC_BATCH=128 ARC_GEMV_GU=1 ARC_GEMV_DB=1</code> (batching is the Linux default since 2026.11.21.05), the same logits as the defaults. On 2026.11.21.02 the defaults gave generation 46.0 and a 4K / 512 prompt of 5,353 / 2,465 tok/s; the switches 70.8 and 5,553 / 2,821. Drafting is MTP, the same tokens as plain decoding: 75 % of the drafts accepted on the defaults; 88.7 with no switches on .21.06.</p>
-    <p class="note">Generation at 128 tokens; drafting on a 26-token list prompt, the same 128 tokens as plain decoding. The card's own measured peaks (<code>gpu_bench</code>): 202 int8 XMX TOPS, 407 GB/s. The i915 driver: sending kernels in recorded lists (<code>ARC_BATCH</code>, the default on Alchemist under Windows) gives generation +45 % here; whether it becomes the Linux default too waits on an A770 with the xe driver.</p>
+    <p class="note">Generation at 128 tokens; drafting on a 26-token list prompt, the same 128 tokens as plain decoding. The card's own measured peaks (<code>gpu_bench</code>): 202 int8 XMX TOPS, 407 GB/s. The i915 driver: sending kernels in recorded lists (<code>ARC_BATCH</code>, the default on Alchemist under Windows) gives generation +45 % here; it is the Linux default too since 2026.11.21.05.</p>
   </div>
 </section>
 
@@ -184,7 +234,7 @@
         <tr><td>Qwen3.5 4B</td><td class="n">1,220</td><td class="n">1,244</td><td class="n">852</td><td class="n">28.0</td><td class="n">36.2-36.6</td><td>2026.11.25.01, defaults</td></tr>
       </tbody>
     </table></div>
-    <p class="note">The first release that loads the 4B on this card: before it, the launcher turned on a second, decoded copy of the weights (7.3 GiB) that does not fit 5.6 GiB, and the model was refused. Now the weights are decoded just in time (3.95 GiB with the server's 24K context next to the image encoder). Generation reads 81 GB/s, 70 % of the card's measured 116; its int8 XMX peak measured 40.4 TOPS. Drafting is MTP with 2-3 drafts, the same text as plain decoding. A 131K-token context did not run: the GPU was reset during generation (under investigation).</p>
+    <p class="note">The first release that loads the 4B on this card: before it, the launcher turned on a second, decoded copy of the weights (7.3 GiB) that does not fit 5.6 GiB, and the model was refused. Now the weights are decoded just in time (3.95 GiB with the server's 24K context next to the image encoder). Generation reads 81 GB/s, 70 % of the card's measured 116; its int8 XMX peak measured 40.4 TOPS. Drafting is MTP with 2-3 drafts, the same text as plain decoding. A 131K-token context did not run: the GPU was reset during generation.</p>
   </div>
 </section>
 
@@ -246,7 +296,7 @@
         <tr><td>Qwen3.5 4B, Linux</td><td class="n">–</td><td class="n">84.7-86.3</td><td class="n">115.2</td><td>2026.11.18.08</td></tr>
         <tr><td>Qwen3.5 9B, Linux</td><td class="n">–</td><td class="n">52.3-52.8</td><td class="n">82.9</td><td>2026.11.18.08</td></tr>
         <tr><td>Qwen3.8 27B, Linux</td><td class="n">1,945-1,957</td><td class="n">23.9-24.1</td><td class="n">50.9</td><td>2026.11.21.17 (skipzx-lab, #57)</td></tr>
-        <tr><td>Qwen3.8 27B, Linux <small>runtime 26.40</small></td><td class="n">1,984-1,992</td><td class="n">24.3-24.4</td><td class="n">–</td><td>2026.11.22.10 (MaineTim, <a href="https://github.com/rizagp/inferzero/issues/19">#19</a>)</td></tr>
+        <tr><td>Qwen3.8 27B, Linux <small>CachyOS</small></td><td class="n">1,984-1,992</td><td class="n">24.3-24.4</td><td class="n">–</td><td>2026.11.22.10 (MaineTim, <a href="https://github.com/rizagp/inferzero/issues/19">#19</a>)</td></tr>
         <tr><td>Qwen3.6 35B-A3B, Linux</td><td class="n">–</td><td class="n">83.9-85.6</td><td class="n">98.5</td><td>2026.11.18.08</td></tr>
         <tr><td>Qwen3.8 Flash Next IQ3_S, Linux</td><td class="n">531 <small>(16K: 672)</small></td><td class="n">22.3-22.7</td><td class="n">–</td><td>main 566d84e / a62be02</td></tr>
         <tr><td>Inkling 2 Mini IQ4_NL, Linux</td><td class="n">~315-322 <small>(2K)</small></td><td class="n">35.2 <small>(24.6 after 512)</small></td><td class="n">36.9 <small>DSpark</small></td><td>2026.11.24.02; 24.6 on main (skipzx-lab, #45)</td></tr>
@@ -254,7 +304,7 @@
       </tbody>
     </table></div>
     <p class="note">The 27B under Windows: generation 23.9 with <code>ARC_GEMV_WAVE=0</code> on main 0cf5283 (MaineTim); on 2026.11.21.01 the prompt 1,909 (manoreken2, #4), 1,836 with <code>ARC_GEMM_XW_GU=0</code>; generation 22.7 on .14.09; the drafting figure is skipzx-lab's Linux card (main d252b86).</p>
-    <p class="note">The 27B on Linux, 2026.11.21.17 (skipzx-lab, #57): the FFN's gate and up in one GEMM launch (<code>ARC_GEMM_XW_GU</code>, the default since 2026-11-20; 1,806 without it), 1,870-1,874 with the old tile; 512 tokens 1,172 and 32K 1,680 (phase X on ec99a4a). Generation and drafting (4 drafts) on .21.13, with <code>ARC_GEMV_WAVE=0</code>, the default for one token since 2026-11-21 (23.1-23.3 before). On compute runtime 26.40 (2026.11.22.10, MaineTim on CachyOS; the tile pairs by skipzx-lab, #57): the B60's 64 x 32 tile with the lean GEMM loop, its default since then; 1,732-1,738 without the lean loop, 1,917-1,923 for the 32 x 64 tile; generation 24.6-24.7 with <code>ARC_GV_SGNPOP=1</code>; the same logits on runtimes 26.05 and 26.40.</p>
+    <p class="note">The 27B on Linux, 2026.11.21.17 (skipzx-lab, #57): the FFN's gate and up in one GEMM launch (<code>ARC_GEMM_XW_GU</code>, the default since 2026-11-20; 1,806 without it), 1,870-1,874 with the old tile; 512 tokens 1,172 and 32K 1,680 (phase X on ec99a4a). Generation and drafting (4 drafts) on .21.13, with <code>ARC_GEMV_WAVE=0</code>, the default for one token since 2026-11-21 (23.1-23.3 before). On 2026.11.22.10 (MaineTim on CachyOS; the tile pairs by skipzx-lab, #57): the B60's 64 x 32 tile with the lean GEMM loop, its default since then; 1,732-1,738 without the lean loop, 1,917-1,923 for the 32 x 64 tile; generation 24.6-24.7 with <code>ARC_GV_SGNPOP=1</code>.</p>
     <p class="note">Flash Next on Linux with 25-30 % of its experts on the card, 4,096-token prompt chunks: 32K prompt 629; generation 26.1-26.3 with <code>ARC_XCPU=1</code>; its precise mode 18.6-21.0 (20.4-23.0 with it).</p>
     <p class="note">Linux: prompts of 2K / 8K tokens, no 4K run: 4B 7,174 / 7,007 tok/s, 9B 4,874 / 4,862, 27B 1,610 / 1,754, 35B-A3B 3,236 / 3,995; 128K: 4B 3,137, 27B 905, 35B-A3B 2,129. Flash Next's experts are streamed over the PCIe 3.0 x8 link; <code>ARC_XCPU=1</code> (pull request #55) computes the experts missing from the GPU's cache on the CPU.</p>
     <p class="note">The 27B on long real prompts (the repository's docs as a question, Linux, skipzx-lab, #45, main 9053735, <code>--mtp</code>): 42,430 tokens 1,433 tok/s, then 39.5 tok/s generated; 92,605 tokens 1,075, then 34.4 (19.5 without drafting); 168,922 tokens 758, then 26.2. Its full sweep (2026.11.21.02, the defaults): a 32K prompt 1,620 tok/s, the longest that fits on the 24 GB card, 262,144 tokens, 598 tok/s.</p>
@@ -305,14 +355,14 @@
       </tbody>
     </table></div>
     <p class="note">Over two cards the 27B's prompt is held by the sums between them (1,276 of a 1,320 ms run waiting for them); its generation 33.8 -> 47.4 tok/s (12.9 ms of each 19.4 ms step in the sums). Flash Next's first prompt run fills the expert cache from the SSD (68 tok/s on one card, 24 GB in 52 s).</p>
-    <p class="note">Two Pro B70s (Intel's card, 230 W) in a Xeon workstation, PCIe 5.0 x16 each, Ubuntu 25.10, runtime 26.40 (hibagus, <a href="https://github.com/rizagp/inferzero/issues/92">issue #92</a>, release 2026.11.23.14): one card runs the 27B's prompt at 2,766-2,809 tok/s (2K-8K) and the 35B-A3B's at 4,550-5,197, generation 33.5 / 123 tok/s (73.5 / 156 with MTP). With <code>--gpus 2</code> the 27B's prompt is 1.35-1.70x one card at 2K-128K (4,204 at 8K) and its generation 1.56x (52.4); the 35B-A3B's prompt reaches 6,296 at 8K, but its generation stays at one card's (~125), held by the sums. MTP does not run on a split model yet, so one card with MTP is faster for a single conversation. Eight conversations batched on one card: 145 tok/s together on the 27B, 344 on the 35B-A3B (<a href="https://github.com/rizagp/inferzero/issues/58">#58</a>).</p>
+    <p class="note">Two Pro B70s (Intel's card, 230 W) in a Xeon workstation, PCIe 5.0 x16 each, Ubuntu 25.10 (hibagus, <a href="https://github.com/rizagp/inferzero/issues/92">issue #92</a>, release 2026.11.23.14): one card runs the 27B's prompt at 2,766-2,809 tok/s (2K-8K) and the 35B-A3B's at 4,550-5,197, generation 33.5 / 123 tok/s (73.5 / 156 with MTP). With <code>--gpus 2</code> the 27B's prompt is 1.35-1.70x one card at 2K-128K (4,204 at 8K) and its generation 1.56x (52.4); the 35B-A3B's prompt reaches 6,296 at 8K, but its generation stays at one card's (~125), held by the sums. MTP did not run on a split model in that release, so one card with MTP was faster for a single conversation; it does since 2026-12-10. Eight conversations batched on one card: 145 tok/s together on the 27B, 344 on the 35B-A3B (<a href="https://github.com/rizagp/inferzero/issues/58">#58</a>).</p>
   </div>
 </section>
 
 <section id="s-max1550">
   <div class="wrap">
     <h2>Intel Data Center GPU Max 1550</h2>
-    <p class="setup">Ponte Vecchio (Xe-HPC), two stacks a card · Linux, driver 25.18 · hibagus, <a href="https://github.com/rizagp/inferzero/pull/51">pull request #51</a>, <a href="https://github.com/rizagp/inferzero/pull/48">#48</a></p>
+    <p class="setup">Ponte Vecchio (Xe-HPC), two stacks a card · Linux · hibagus, <a href="https://github.com/rizagp/inferzero/pull/51">pull request #51</a>, <a href="https://github.com/rizagp/inferzero/pull/48">#48</a></p>
     <div class="tbl"><table>
       <thead><tr><th>Model</th><th class="n">Prompt 512</th><th class="n">Prompt 4K</th><th class="n">Generation</th><th>Release</th></tr></thead>
       <tbody>
@@ -347,7 +397,7 @@
         <tr><td>DeepSeek-V4.1-Flash UD-Q8_K_XL</td><td class="n">61 / 10.8</td><td class="n">47 / 12.4</td><td class="n">55 / 15.6</td><td class="n">66 / 9.8</td></tr>
       </tbody>
     </table></div>
-    <p class="note">manoreken2, <a href="https://github.com/rizagp/inferzero/issues/4#issuecomment-7077057933">#4</a>, <code>--bench-pp 4096 --n 128 --gpus N</code>, Windows (the sums through host memory). The slowdown of the releases after 2026.11.14.05 is fixed: the 27B over 4 cards takes 17.4 ms a token again (48.8 ms in the slow releases, 18.4 on 2026-11-07). Generation gains 1.9-2.3x on 4 cards for the dense models; the prompt barely gains, since the sums after each layer take nearly all of its time (being worked on). DeepSeek-V4.1-Flash on several cards is slower than on one in places, probably one card's experts missing its cache more than the others' (being looked into). Gemma does not split yet.</p>
+    <p class="note">manoreken2, <a href="https://github.com/rizagp/inferzero/issues/4#issuecomment-7077057933">#4</a>, <code>--bench-pp 4096 --n 128 --gpus N</code>, Windows (the sums through host memory). The slowdown of the releases after 2026.11.14.05 is fixed: the 27B over 4 cards takes 17.4 ms a token again (48.8 ms in the slow releases, 18.4 on 2026-11-07). Generation gains 1.9-2.3x on 4 cards for the dense models; the prompt barely gains,, since the sums after each layer take nearly all of its time. DeepSeek-V4.1-Flash on several cards is slower than on one in places, probably one card's experts missing its cache more than the others'. Gemma does not split yet.</p>
     <h3 class="sub">Release 2026.11.21.01 (one of the slow releases), every model over 1-4 cards (prompt 4K / generation, tok/s)</h3>
     <div class="tbl"><table>
       <thead><tr><th>Model</th><th class="n">1 card</th><th class="n">2 cards</th><th class="n">3 cards</th><th class="n">4 cards</th></tr></thead>
@@ -432,5 +482,28 @@
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>
 </footer>
+<script>
+// One setup at a time: the tab clicked, or the one in the address (results.html#s-b60); December's by default
+(function () {
+  var secs = [].slice.call(document.querySelectorAll('section[id^="s-"]'));
+  var tabs = [].slice.call(document.querySelectorAll('.jump a'));
+  function show(id) {
+    if (!document.getElementById(id) || id.indexOf('s-') !== 0) id = 's-latest';
+    secs.forEach(function (s) { s.classList.toggle('on', s.id === id); });
+    tabs.forEach(function (a) { a.setAttribute('aria-current', a.getAttribute('href') === '#' + id ? 'true' : 'false'); });
+  }
+  document.documentElement.classList.add('tabs');
+  tabs.forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      e.preventDefault();
+      var id = a.getAttribute('href').slice(1);
+      history.replaceState(null, '', '#' + id);
+      show(id);
+    });
+  });
+  window.addEventListener('hashchange', function () { show(location.hash.slice(1)); });
+  show(location.hash.slice(1));
+})();
+</script>
 </body>
 </html>

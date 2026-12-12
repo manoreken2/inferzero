@@ -18,6 +18,11 @@ std::string gemv_grf_opt() const {
   static const std::string g = grf_env("ARC_GEMV_GRF");
   return g;
 }
+// (whether it is on: the switch where set, else the kind's, GpuDefaults::gemv_grf256: the 140T / 130T)
+bool gemv_grf256() const {
+  static const bool set = getenv("ARC_GEMV_GRF") != nullptr, on = !gemv_grf_opt().empty();
+  return set ? on : gemm_defaults().gemv_grf256;
+}
 // ARC_GEMV_PF=1: the single-token GEMV (gemv, codebook / K types) issues every row's reads of a step before decoding
 // the first (GROWS x more loads in flight: a B60's GEMV reached ~55 % of its bandwidth; QUEUE F31.4). Bit-identical
 // On by default on discrete cards since 2026-11-08 for dense models: a Pro B60's 27B 22.39 -> 23.11 and 22.33 ->
@@ -269,6 +274,10 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   //  12.62 -> 13.20 tok/s, +4.8 %; batched 21.40 -> 21.19, -0.6 %; issue #45)
   static const bool gvrows_env = getenv("ARC_GVROWS") != nullptr;
   if (vk && !gvrows_env && cl_.sg8 && cl_.xmx && !zrt::integrated() && zrt::batch_max() == 0) return 1;
+  // (the dense models' rows of the kind, GpuDefaults::gemv_v_rows: Alchemist 2. One token only; gemv_mt_v keeps
+  //  gemv_v_rows' rule, its verification passes were not measured with it)
+  if (const int kr = gemm_defaults().gemv_v_rows; vk && !k4_rule && !gvrows_env && !hp.moe && kr > 0 && kr <= w.N)
+    return kr;
   // (ARC_GEMV_ROWS=n, a test: n rows per sub-group for gemv's single-token GEMVs of up to 65,536 rows, the rules
   //  above and below off for them; bit-identical, a row's sums do not depend on its sub-group)
   static const int force_rows = getenv("ARC_GEMV_ROWS") ? atoi(getenv("ARC_GEMV_ROWS")) : 0;
@@ -297,7 +306,8 @@ bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
     g.gurows = grows;
     g.guvk = vk;
     if (g.N % grows) return false;  // (the up rows must start a sub-group of their own: never kernel'd)
-    g.guk = kernel("decode", gemv_grf_opt() + "-DQT=" + std::to_string(g.type) + " -DGROWS=" + std::to_string(grows) +
+    const std::string grf = gemv_grf256() ? "-cl-intel-256-GRF-per-thread " : "";
+    g.guk = kernel("decode", grf + "-DQT=" + std::to_string(g.type) + " -DGROWS=" + std::to_string(grows) +
                                  head_defs(false) + (vk ? std::string() : gemv_pf_opt()) + " -DGU2" + iq3t_def(g) +
                                  gv_words_def(g) + gv_mask_def(g, vk) + gv_sgn_def(),
                    vk ? "gemv_v" : "gemv");
@@ -408,7 +418,7 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
   //  the work-group's rows at the launch)
   g.gdn_conv = gdn_epi_.armed && !q2mm_ && !g.head && g.split == 1 && 128 % g.srows == 0 && !w.host;
   // (both read once: no string copied or switch read a call; before, they were read only when the kernel was built)
-  static const bool grf256 = !gemv_grf_opt().empty();
+  const bool grf256 = gemv_grf256();
   // (the fused two-pass GEMV (-DQ2F) at 4 or more rows a sub-group on 8-lane GPUs (Xe-HPG, Xe-LPG): 256 registers.
   //  With 128 its two sets of sums and activations spill there (ocloc 26.24, dg2-g10 and mtl alike, scratch messages
   //  a thread: gemv Q5_K 36, Q3_K 35, Q6_K 23, Q2_K 12, Q4_K / Q8_0 6; gemv_v Q5_K / Q6_K 28; Qwen4's precise qkvz

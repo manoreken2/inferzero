@@ -95,6 +95,9 @@ footer a{color:var(--mute)}
 .jump{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
 .jump a{font-size:.9rem;padding:5px 11px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--ink);text-decoration:none}
 .jump a:hover{border-color:#bdbdb8}
+.jump a[aria-current="true"]{background:var(--ink);color:var(--bg,#fff);border-color:var(--ink)}
+/* (results.html with its script: one setup at a time, the tab chosen above; without the script every section shows) */
+html.tabs section[id^="s-"]:not(.on){display:none}
 .setup{color:var(--mute);font-size:.95rem;margin:-2px 0 16px}
 h3.sub{margin:26px 0 10px}
 section[id^="s-"]{padding:40px 0}

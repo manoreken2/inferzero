@@ -7,7 +7,7 @@
 <meta name="description" content="inferzero is a free, open-source program that runs large language models on the graphics built into Intel Core Ultra laptops and mini PCs and on Arc graphics cards, on Windows and Linux. A chat in your browser, an API for your tools, speech to text. No cloud, no account, no Python.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen, Gemma 4 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -47,10 +47,10 @@
     <span class="tag">No cloud, no account</span>
   </div>
   <h1>Run AI models on your own Intel PC.</h1>
-  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen, Gemma 4, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech into text, all on your computer.</p>
+  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen3.5 to Qwen3.8, Qwen4, Gemma 4, Inkling 2, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech into text, all on your computer.</p>
   <div class="btns">
-    <a class="btn p" href="https://github.com/rizagp/inferzero/releases/latest">Download for Windows <kbd>9 MB</kbd></a>
-    <a class="btn s" href="https://github.com/rizagp/inferzero/releases/latest">Download for Linux <kbd>6 MB</kbd></a>
+    <a class="btn p" href="https://github.com/rizagp/inferzero/releases/latest">Download for Windows <kbd>14 MB</kbd></a>
+    <a class="btn s" href="https://github.com/rizagp/inferzero/releases/latest">Download for Linux <kbd>11 MB</kbd></a>
     <a class="btn s" href="https://github.com/rizagp/inferzero">Source code on GitHub</a>
   </div>
   <p class="after">The program is small; the models are downloaded separately, most of them 4 to 20 GB.</p>
@@ -68,7 +68,7 @@
     </div>
     <div class="grid">
       <div class="card"><h3>A chat in your browser</h3><p>Ask questions, attach images, PDFs and documents, let the model search the web, or talk to it out loud and hear it answer. Also from your phone, through a password-protected link.</p></div>
-      <div class="card"><h3>Big models on ordinary hardware</h3><p>Mixture-of-experts models larger than your memory read their parts from the SSD as needed: a 35B model runs on a laptop with 32 GB of RAM.</p></div>
+      <div class="card"><h3>Big models on ordinary hardware</h3><p>Mixture-of-experts models larger than your memory read their parts from the SSD as needed: a 35B model (Qwen3.6 or Qwen4 35B-A3B) runs on a laptop with 32 GB of RAM.</p></div>
       <div class="card"><h3>Built for Intel graphics</h3><p>Made only for Intel GPUs, from the ground up. On the same laptop and the same model files, prompts are read 2.7 to 7.4 times faster than with llama.cpp.</p></div>
       <div class="card"><h3>Works with your tools</h3><p>Speaks the OpenAI, Anthropic and Ollama APIs, so most AI apps and editors can use it. One command connects the <a href="https://pi.dev">Pi</a> coding agent.</p></div>
       <div class="card"><h3>Speech and documents</h3><p>Transcripts of recordings and meetings (Me / Others), with summaries. PDFs and images read to text (OCR), tables kept as tables.</p></div>
@@ -87,11 +87,11 @@
       <dt>System</dt>
       <dd>Windows 11 (64-bit), or Linux (Ubuntu 24.04 or newer; other distributions work too).</dd>
       <dt>Intel graphics</dt>
-      <dd>A laptop, mini PC or desktop with <b>Core Ultra and Arc graphics</b> (Meteor Lake, Lunar Lake, Arrow Lake H, Panther Lake), or an <b>Arc graphics card</b>: A-series (A770, A750, A580) or B-series (B580, Pro B50, Pro B60, Pro B65, Pro B70); it has also run on Intel's Data Center GPU Max. One model can also be split over <a href="multi-gpu.html">several cards</a>.</dd>
+      <dd>A laptop, mini PC or desktop with <b>Core Ultra and Arc graphics</b> (Meteor Lake, Lunar Lake, Arrow Lake H, Panther Lake), or an <b>Arc graphics card</b>: A-series (A770, A750, A580, A380) or B-series (B580, Pro B50, Pro B60, Pro B65, Pro B70); it has also run on Intel's Data Center GPU Max. One model can also be split over <a href="multi-gpu.html">several cards</a>.</dd>
       <dt>Memory</dt>
-      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones and Qwen3.8 Flash Next. A graphics card's own memory counts too.</dd>
+      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones (Qwen4 35B-A3B among them) and Qwen3.8 Flash Next; DeepSeek-V4.1-Flash needs a discrete card and a very large RAM. A graphics card's own memory counts too.</dd>
       <dt>Disk</dt>
-      <dd>4 to 20 GB per model (Flash Next, the largest: about 85 GB); an SSD for the mixture-of-experts models.</dd>
+      <dd>4 to 20 GB per model (Flash Next about 85 GB; DeepSeek-V4.1-Flash about 231 GB); an SSD for the mixture-of-experts models.</dd>
       <dt>Driver</dt>
       <dd>Intel's graphics driver on Windows; on Linux, Intel's compute runtime and Level Zero loader.</dd>
     </dl>
@@ -107,7 +107,7 @@
     <ol class="go">
       <li>Download the zip (Windows) or the tar.gz (Linux) from the <a href="https://github.com/rizagp/inferzero/releases/latest">latest release</a> and unpack it anywhere.</li>
       <li>Start <code>zero-launcher.cmd</code> (Windows) or <code>./zero-launcher.sh</code> (Linux).</li>
-      <li>Pick a model. It downloads, and the chat opens in your browser.</li>
+      <li>Pick a model and start it. It downloads, and the chat opens in your browser.</li>
     </ol>
     <div class="btns" style="margin-top:18px">
       <a class="btn p" href="install.html">Step by step</a>
@@ -128,20 +128,21 @@
         <thead><tr><th>Hardware</th><th class="n">Reading a prompt</th><th class="n">Writing an answer</th></tr></thead>
         <tbody>
           <tr><td>Core Ultra 5 125H laptop <small>(where it started)</small></td><td class="n">135</td><td class="n">5.1 <small>(12.9 with drafting)</small></td></tr>
-          <tr><td>Core Ultra 9 285H mini PC <small>(Arc 140T)</small></td><td class="n">405</td><td class="n">6.1 <small>(14.6 with drafting)</small></td></tr>
+          <tr><td>Core Ultra 9 285H <small>(Arc 140T; December)</small></td><td class="n">399-405</td><td class="n">5.3-5.4</td></tr>
           <tr><td>Core Ultra 7 258V <small>(Arc 140V)</small></td><td class="n">444</td><td class="n">6.5 <small>(13.9 with drafting)</small></td></tr>
           <tr><td>Core Ultra X7 358H mini PC <small>(Arc B390)</small></td><td class="n">637</td><td class="n">5.9 <small>(16.8 with drafting)</small></td></tr>
-          <tr><td>Arc A770 16 GB</td><td class="n">1,760</td><td class="n">22.9 <small>(48.6 with drafting)</small></td></tr>
-          <tr><td>Arc Pro B60</td><td class="n">1,984</td><td class="n">24.1 <small>(54.3 with drafting)</small></td></tr>
+          <tr><td>Arc A770 16 GB <small>(December)</small></td><td class="n">1,936-1,965</td><td class="n">22.8 <small>(48.6 with drafting in November)</small></td></tr>
+          <tr><td>Arc Pro B50 16 GB <small>(December)</small></td><td class="n">1,089-1,093</td><td class="n">13.7</td></tr>
+          <tr><td>Arc Pro B60 <small>(December)</small></td><td class="n">2,011-2,015</td><td class="n">24.5 <small>(54.3 with drafting in November)</small></td></tr>
           <tr><td>Arc Pro B65</td><td class="n">2,077</td><td class="n">25.4 <small>(51.8 with drafting)</small></td></tr>
-          <tr><td>Arc B580 12 GB</td><td class="n">2,058</td><td class="n">13.7 <small>(the model does not fit: the CPU computes the part kept in RAM)</small></td></tr>
+          <tr><td>Arc B580 12 GB <small>(December)</small></td><td class="n">1,984-1,990</td><td class="n">11.6 <small>(the model does not fit: the CPU computes the part kept in RAM)</small></td></tr>
           <tr><td>Arc Pro B70</td><td class="n">3,135</td><td class="n">35.2 <small>(70.6 with drafting)</small></td></tr>
           <tr><td>Intel Data Center GPU Max 1550 <small>(one of its two stacks)</small></td><td class="n">2,856</td><td class="n">29.6</td></tr>
           <tr><td>4 × Arc Pro B60, one model split</td><td class="n">2,253</td><td class="n">54.1</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">Prompts of 4,000 tokens (8,000 on the 125H). Smaller models are several times faster: the Qwen3.5 4B reads 7,900 tokens a second on an Arc B580. </p>
+    <p class="note">Prompts of 4,000 tokens (8,000 on the 125H). Rows marked December were measured on releases of 3 to 11 December 2026; the others on November releases. Smaller models are several times faster: the Qwen3.5 4B reads 7,900 tokens a second on an Arc B580. Qwen4 35B-A3B (experimental, December): a 4K prompt at 1,967 tokens a second and answers at 89.1-89.4 on an Arc Pro B70, 900-904 and 36.7-36.9 on an A770, 277-283 and 21.7-23.4 on a Core Ultra 7 258V.</p>
     <p class="more"><a href="results.html">Every setup's results, model by model →</a></p>
   </div>
 </section>
@@ -169,7 +170,7 @@
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.11.21.01</span><br>An independent project, not made or endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.11.02</span><br>An independent project, not made or endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>
 </footer>

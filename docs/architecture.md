@@ -75,6 +75,8 @@
   (DeltaNet states from a host copy taken at the block start) and keeps the blocks before it.
 - Compiled kernels are cached in `%USERPROFILE%\.inferzero\kernels` (keyed by source, options and driver), so
   only the first use of a kernel variant pays the driver's compile time.
+- `serverz` chooses per model whether a long prompt goes layer by layer or chunk by chunk, and gathers its prompt
+  checkpoints from inside a segment: [design-server-layer-prompts.md](design-server-layer-prompts.md).
 - Prompts longer than 16,384 tokens go through the layer-major prefill in segments of 16,384, which keeps the
   residual-stream buffer small and lets the long contexts above fit.
 - At start the server also runs a 512-token warm-up prompt, so the first request does not pay the first use of
@@ -95,8 +97,8 @@ src/        shared code: quants.h + iq_tables.h (GGUF decoding / repacking), tok
             benchmarks and tests)
 zero/       the engine: engine.h (the forward passes, dispatch) with its parts, included inside class Engine:
             engine_setup.h, engine_load.h, engine_load_gemma.h, engine_alloc.h, engine_stream.h (setup, weights,
-            memory, expert streaming), engine_slots.h, engine_sessions.h (slots, batched decoding, saved
-            conversations), engine_gemma.h, engine_qwen.h, engine_flashnext.h, engine_moe.h, engine_drafters.h,
+            memory, expert streaming), engine_slots.h, engine_sessions.h, engine_prompt.h (slots, batched
+            decoding, saved conversations, the server's long prompts), engine_gemma.h, engine_qwen.h, engine_flashnext.h, engine_moe.h, engine_drafters.h,
             engine_ds41.h (DeepSeek-V4.1), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache),
             gguf_pack.h (MoE model packages), serverz.cpp / runz.cpp / transcribez.cpp, vision_gemma4v.h /

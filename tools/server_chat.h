@@ -425,7 +425,18 @@
     // The client going away (Pi: Esc) cancels the prompt processing within a layer (Engine::cancel): the engine keeps
     // the blocks it completed, so a request that continues the prompt goes on from there.
     bool gone = false;
-    auto client_gone = [&] { return gone || (gone = rs.client_gone()); };
+    // (the longest time between two looks at the client, logged at debug level: how late a cancel can be noticed)
+    auto looked_t = clk::now();
+    double look_gap_ms = 0;
+    auto looked = [&] {
+      const auto now = clk::now();
+      look_gap_ms = std::max(look_gap_ms, std::chrono::duration<double, std::milli>(now - looked_t).count());
+      looked_t = now;
+    };
+    auto client_gone = [&] {
+      looked();
+      return gone || (gone = rs.client_gone());
+    };
     size_t reported = 0;  // (the count only grows, up to the prompt's size)
     auto report = [&](size_t d) {
       d = reported = std::min(std::max(d, reported), P.size());
@@ -451,8 +462,50 @@
       take_turns(lock, my_slot);
       eng_.cancel = client_gone;
     };
+    // Long prompts layer by layer (docs/design-server-layer-prompts.md): a model with streamed experts reads them once
+    // a segment instead of once a chunk, with the same output bit for bit. One chunk a call while another slot is busy
+    // (its answer would stand still for a whole segment), and for a prompt that lost a segment to a cancel, until it is
+    // finished: a client that times out inside a segment and retries gets as far each time as chunk by chunk
+    const bool lost_segment = lost_.has(P);
+    prompt_plan::Grid grid;  // (the prompt checkpoints' places, set after the system prompt below; none until then)
+    auto call_tokens = [&]() -> size_t {
+      if (lost_segment) return eng_.max_chunk;
+      for (int k = 0; k < (int)slots_.size(); ++k)
+        if (k != my_slot && slots_[k].busy) return eng_.max_chunk;
+      return eng_.prompt_seg();
+    };
+    // the checkpoints of the next call, known before it runs: which stay with the new ones beside them, and the ones
+    // inside it told to the engine. The others go only once the call is done (take_ckpts): a cancelled call leaves
+    // every checkpoint there was. Until then the RAM holds both, at most a segment's new ones over the budget
+    std::vector<int> keep;
+    auto ckpt_kept = [&](int p) { return std::binary_search(keep.begin(), keep.end(), p); };
+    auto ckpts_at = [&] {
+      std::string s;
+      for (int i = 0; i < eng_.ckpt_count(); ++i) s += " " + std::to_string(eng_.ckpt_pos(i));
+      return s.empty() ? std::string(" none") : s;
+    };
+    auto plan_ckpts = [&](const prompt_plan::Piece& pc) {
+      std::vector<int> have, add = pc.inside;
+      if (grid.at(pc.to)) add.push_back((int)pc.to);
+      if (add.empty()) return false;
+      for (int i = 0; i < eng_.ckpt_count(); ++i) have.push_back(eng_.ckpt_pos(i));
+      keep =
+          prompt_plan::kept(have, add, grid.base, eng_.ckpt_one_bytes(),
+                            eng_.ckpt_cap() / std::max<size_t>(1, slots_.size()));
+      std::vector<int> in;
+      std::copy_if(pc.inside.begin(), pc.inside.end(), std::back_inserter(in), ckpt_kept);
+      if (!in.empty()) eng_.ckpt_inside(in);
+      if (pc.segment) LOG_DBG("prompt checkpoints before the segment:%s\n", ckpts_at().c_str());
+      return true;
+    };
+    auto take_ckpts = [&](size_t at) {
+      for (int i = eng_.ckpt_count() - 1; i >= 0; --i)
+        if (!ckpt_kept(eng_.ckpt_pos(i))) eng_.ckpt_drop(i);
+      if (grid.at(at) && ckpt_kept((int)at)) eng_.ckpt_take();
+    };
     // runs P[done, upto); false when cancelled (cached_ then matches the engine again)
     auto feed_tokens = [&](size_t upto) {
+      size_t segment_to = 0;  // (the end of the segment that runs; 0: a chunk)
       try {
         if (!eng_.w8_resident && upto > done) {
           // just-in-time weights: one call, so the engine runs the prompt layer by layer (each matrix decoded once);
@@ -473,11 +526,15 @@
         while (done < upto) {
           if (client_gone()) return false;
           prompt_turn();
-          const size_t n = std::min<size_t>(upto - done, eng_.max_chunk);
-          const size_t base = done;
+          const prompt_plan::Piece pc =
+              prompt_plan::next_piece(done, upto, (size_t)eng_.max_chunk, call_tokens(), grid);
+          const bool ckpt = plan_ckpts(pc);
+          const size_t n = pc.to - done, base = done;
+          segment_to = pc.segment ? pc.to : 0;
           eng_.progress = [&](int d, int) { report_in(base + d); };
           logits = eng_.forward(P.data() + done, (int)n);
           eng_.progress = nullptr;
+          if (ckpt) take_ckpts(pc.to);
           cached_.insert(cached_.end(), P.begin() + done, P.begin() + done + n);
           done += n;
           report(done);
@@ -485,6 +542,10 @@
         return true;
       } catch (const Engine::Cancelled&) {
         eng_.progress = nullptr;
+        if (segment_to != 0) {
+          lost_.add(P, segment_to);
+          LOG_DBG("prompt checkpoints after the cancel:%s\n", ckpts_at().c_str());
+        }
         if (eng_.pos < (int)done) cached_.clear();  // (Gemma: reset)
         else cached_.insert(cached_.end(), P.begin() + done, P.begin() + eng_.pos);
         done = eng_.pos;
@@ -583,35 +644,17 @@
     // at its end; an agent's growing user message) took the whole tail again. Host snapshots at the chunk boundaries
     // after the system prompt, up to the next stage's cut, let it resume at the last one before it diverges
     // (prepare_prefix). Under ARC_PROMPT_CKPT_GB of host RAM (default 1, split among the slots; 0: none): when the
-    // next would pass it, the one whose neighbours are closest goes, so they thin out evenly over a long prompt.
-    // The boundaries are the chunks' own (sys_cut + k * step, step a multiple of max_chunk): the prompt is processed
-    // in the same pieces as without them. Not with media (the token path only) or just-in-time weights (each piece
-    // would read every matrix again)
+    // next would pass it, the one whose neighbours are closest goes, so they thin out evenly over a long prompt
+    // (prompt_plan::kept). The boundaries are the chunks' own (sys_cut + k * step, step a multiple of max_chunk): the
+    // prompt is processed in the same pieces as without them; feed_tokens takes them, those inside a segment too. Not
+    // with media (the token path only) or just-in-time weights (each piece would read every matrix again)
     if (ok && !client_gone() && !rings_ && spans.empty() && eng_.w8_resident && eng_.ckpt_cap() > 0) {
-      size_t lim = P.size();
-      if (turn_cut > done && turn_cut < gen_cut) lim = turn_cut;
-      else if (gen_cut > done && gen_cut < P.size()) lim = gen_cut;
       const size_t mc = (size_t)std::max(1, eng_.max_chunk);
-      const size_t step = (std::max<size_t>(mc, 2048) + mc - 1) / mc * mc;
-      const size_t base = std::min(sys_cut, done);
-      const size_t budget = eng_.ckpt_cap() / std::max<size_t>(1, slots_.size());
-      for (size_t c = base + step; ok && c < lim && !client_gone(); c += step) {
-        if (c <= done) continue;
-        ok = feed(c);
-        if (!ok || done != c) break;
-        eng_.ckpt_take();
-        while (eng_.ckpt_count() > 1 && eng_.ckpt_bytes() > budget) {
-          int drop = 0;  // (the last one stays: the deepest)
-          size_t gap = SIZE_MAX;
-          for (int i = 0; i + 1 < eng_.ckpt_count(); ++i) {
-            const size_t lo = i > 0 ? (size_t)eng_.ckpt_pos(i - 1) : base;
-            const size_t g = (size_t)eng_.ckpt_pos(i + 1) - lo;
-            if (g < gap) { gap = g; drop = i; }
-          }
-          eng_.ckpt_drop(drop);
-        }
-        if (eng_.ckpt_bytes() > budget) eng_.ckpt_drop(0);  // (one alone over the budget)
-      }
+      grid.lim = P.size();
+      if (turn_cut > done && turn_cut < gen_cut) grid.lim = turn_cut;
+      else if (gen_cut > done && gen_cut < P.size()) grid.lim = gen_cut;
+      grid.step = (std::max<size_t>(mc, 2048) + mc - 1) / mc * mc;
+      grid.base = std::min(sys_cut, done);
     }
     if (ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
       ok = feed(turn_cut);
@@ -623,7 +666,13 @@
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
     }
     if (ok && !client_gone()) ok = feed(P.size());
-    if (ok && done == P.size()) eng_.snapshot(1);
+    if (ok && done == P.size()) {
+      eng_.snapshot(1);
+      lost_.finished(P);
+    }
+    looked();
+    LOG_DBG("[%s] prompt: the longest time between two looks at the client %.0f ms%s\n", id.c_str(), look_gap_ms,
+            lost_segment ? " (chunk by chunk: an earlier try was cancelled inside a segment)" : "");
     eng_.cancel = nullptr;  // (generation: see Engine::cancel)
     last_gen_cut_ = (int)gen_cut;
     // (the prompt checkpoints this slot holds, for the request's log line: read now, while the slot is bound)

@@ -292,6 +292,45 @@ static std::string prof_bw(Engine& e, const std::string& n, double ms) {
   return b;
 }
 
+// --prof-gen of a drafted generation: the same launches apart by the part of the step, after the table above, whose
+// rows and names stay as they are. (A row here has a "|" after its name, so the scripts that read the first table skip
+// it.)
+static void print_draft_parts(Engine& e, int steps) {
+  static const char* const nm[Engine::kProfParts] = {"plain", "drafting", "verification", "roll-back"};
+  std::array<Engine::PartStat, Engine::kProfParts> sum{};
+  std::vector<std::pair<double, std::string>> rows;
+  for (const auto& [n, ps] : e.prof_parts) {
+    double ms = 0;
+    for (int i = 0; i < Engine::kProfParts; ++i) {
+      ms += ps[i].ms;
+      sum[i].ms += ps[i].ms, sum[i].bytes += ps[i].bytes, sum[i].n += ps[i].n, sum[i].nb += ps[i].nb;
+    }
+    rows.push_back({ms, n});
+  }
+  std::sort(rows.rbegin(), rows.rend());
+  const auto cell = [&](const Engine::PartStat& p) {
+    char b[96];
+    if (!p.n) return std::string(" | ") + std::string(31, ' ') + "-";
+    snprintf(b, sizeof b, " | %8.3f ms %6.1f x %9.3f MB%s", p.ms / steps, (double)p.n / steps, p.bytes / 1e6 / steps,
+             p.nb == p.n ? " " : "*");
+    return std::string(b);
+  };
+  printf("drafted steps, GPU time by part, per step (%d steps): ms, launches, bytes read + written "
+         "(*: not all known)\n", steps);
+  std::string h = "  part                ", t = "  all kernels         ";
+  for (int i = 1; i < Engine::kProfParts; ++i) {
+    char b[64];
+    snprintf(b, sizeof b, " | %-32s", nm[i]);
+    h += b, t += cell(sum[i]);
+  }
+  printf("%s\n%s\n", h.c_str(), t.c_str());
+  for (const auto& [ms, n] : rows) {
+    printf("  %-20s", n.c_str());
+    for (int i = 1; i < Engine::kProfParts; ++i) printf("%s", cell(e.prof_parts[n][i]).c_str());
+    printf("\n");
+  }
+}
+
 // With ARC_GRF set (the register-file sweep, bench/gpu_sweep -Grf): each profile row's kernels by their build names,
 // the names ARC_GRF's list takes ("grf-names <row>: <kernel> ..."; not a table row)
 static void print_grf_names(Engine& e, const std::vector<std::pair<double, std::string>>& rows) {
@@ -1039,6 +1078,8 @@ static int run_main(int argc, char** argv) {
             "                        (their forms recorded) but not run, seconds instead of a minute on a big model;\n"
             "                        not with a MoE model, whose routing the host reads (said, the passes run).\n"
             "                        With --gpus N (the tensor split): every shard's forms and the sums' (tp.cl)\n"
+            "  --ckpt-check         the prompt's checkpoints taken chunk by chunk and from inside its segments: equal\n"
+            "                       byte for byte, and equal logits from each of them on\n"
             "  --slots-check        two conversations (the prompt's halves) alone, then held at once in slots 0 and 1\n"
             "                        with their steps interleaved and batched: every logit must be bit for bit the same\n"
             "  --sample-check       the logits compacted on the GPU (docs/design-step-waits.md step 5) against the full\n"
@@ -1098,7 +1139,9 @@ static int run_main(int argc, char** argv) {
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
+  bool ckpt_check = false;
   bool sample_check = false;
+  int prof_steps = 0;  // (the drafted steps --prof-gen's table covers, for print_draft_parts)
   int bench_batch = 0;
   std::string split_mode = "tensor";  // (--split tensor | layer: zero/mgpu/engine_tp.h or engine_pp.h)
   std::vector<double> split_shares;   // (--tensor-split a,b,...: each GPU's share of the layers with --split layer)
@@ -1161,6 +1204,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--mtp-min-p") eo.mtp_min_p = (float)atof(next());
     else if (a == "--copy-draft") eo.copy_draft = true;  // (R1: drafts copied from the context where it repeats)
     else if (a == "--kl-ref") kl_ref = next();
+    else if (a == "--ckpt-check") ckpt_check = true;
     else if (a == "--slots-check") slots_check = true;
     else if (a == "--sample-check") sample_check = true;
     else if (a == "--bench-batch") bench_batch = atoi(next());
@@ -2064,6 +2108,69 @@ static int run_main(int argc, char** argv) {
     printf("sample check: %s\n", gpu_bad || bad ? "FAILED" : "passed");
     return gpu_bad || bad ? 1 : 0;
   }
+  if (ckpt_check) {
+    // the server's prompt checkpoints (#147) at every chunk's end: chunk by chunk (ckpt_take after each call), then
+    // gathered inside one call layer by layer (ckpt_inside, zero/engine_prompt.h). Then the prompt's rest from each
+    const int n = (int)toks.size(), mc = eng.max_chunk;
+    std::vector<int> at;
+    for (int p = mc; p < n; p += mc) at.push_back(p);
+    if (at.empty() || eng.hp.ssm_d_state <= 0) {
+      printf("ckpt check: skipped (%s)\n",
+             at.empty() ? "a prompt longer than a chunk is needed" : "no recurrent layers");
+      return 0;
+    }
+    auto take_inside = [&](bool on) {
+      eng.reset();
+      if (on) eng.ckpt_inside(at);
+      const auto t0 = std::chrono::steady_clock::now();
+      const std::vector<float> l = eng.forward(toks.data(), n);
+      zlog::eprintf("ckpt check: one call, checkpoints %s: %.1f ms\n", on ? "on" : "off",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      return l;
+    };
+    eng.reset();
+    std::vector<float> lc;
+    for (int p = 0; p < n; p += mc) {
+      lc = eng.forward(toks.data() + p, std::min(mc, n - p));
+      if (p + mc < n) eng.ckpt_take();
+    }
+    // (the RAM budget is worked out from ckpt_one_bytes before any is taken: it must be what one takes)
+    const bool size_ok = eng.ckpt_bytes() == eng.ckpt_one_bytes() * (size_t)eng.ckpt_count();
+    if (!size_ok)
+      printf("ckpt check: %d checkpoints take %zu bytes, counted %zu each\n", eng.ckpt_count(), eng.ckpt_bytes(),
+             eng.ckpt_one_bytes());
+    const auto a = eng.ckpt_move_out();
+    take_inside(false);  // (the times: off, on, on, off)
+    const std::vector<float> ls = take_inside(true);
+    take_inside(true);
+    auto b = eng.ckpt_move_out();
+    take_inside(false);
+    int bad = !size_ok, inside = 0;
+    if (ls != lc) ++bad, printf("ckpt check: the two orders' logits differ\n");
+    for (const auto& c : a) {
+      const auto it = std::find_if(b.begin(), b.end(), [&](const auto& x) { return x.pos == c.pos; });
+      if (it == b.end()) {  // (a segment's own end: the caller's, not gathered)
+        if (c.pos % eng.prompt_seg_len() != 0) ++bad, printf("ckpt check: none at %d\n", c.pos);
+        continue;
+      }
+      ++inside;
+      const std::string d = Engine::ckpt_diff(c, *it);
+      if (!d.empty()) ++bad, printf("ckpt check: at %d: %s differs\n", c.pos, d.c_str());
+    }
+    // (the KV rows before each are the whole prompt's, as in the server; the first, a middle and the last one)
+    take_inside(true);
+    for (int i : std::set<int>{0, eng.ckpt_count() / 2, eng.ckpt_count() - 1}) {
+      if (i < 0 || i >= eng.ckpt_count()) continue;
+      const int p = eng.ckpt_pos(i);
+      if (!eng.ckpt_restore(i)) { ++bad; printf("ckpt check: %d not restored\n", p); continue; }
+      std::vector<float> l;
+      for (int q = p; q < n; q += mc) l = eng.forward(toks.data() + q, std::min(mc, n - q));
+      if (l != lc) ++bad, printf("ckpt check: resumed at %d, the logits differ\n", p);
+    }
+    printf("ckpt check: %d checkpoints of %zu bytes inside segments of %d tokens, chunk %d: %s\n", inside,
+           eng.ckpt_one_bytes(), eng.prompt_seg_len(), mc, bad || inside == 0 ? "FAILED" : "byte for byte equal");
+    return bad || inside == 0 ? 1 : 0;
+  }
   if (slots_check) {
     // conversation A = the first half of the prompt, B = the second half; each prompt fed in two calls, then n_gen
     // greedy tokens one by one, then (when the engine drafts) n_gen more with drafts. Alone: one after the other in
@@ -2683,6 +2790,14 @@ static int run_main(int argc, char** argv) {
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0, accepted = 0, drafted = 0, copy_steps = 0, copy_drafted = 0, copy_accepted = 0;
     double mtp_draft_ms = 0, mtp_verify_ms = 0, mtp_done_ms = 0;  // (where an MTP step's time goes, 2026-11-18)
+    // (ARC_LAUNCH_STATS=1: each part's launches and host waits; the verification passes by their rows)
+    struct StepPart { uint64_t ln = 0, sy = 0; } sp_draft, sp_verify, sp_done;
+    std::map<int, int> verify_rows;
+    const auto sp_add = [](StepPart& p, uint64_t& ln, uint64_t& sy) {
+      const uint64_t l = zrt::launch_n, s = zrt::sync_n;
+      p.ln += l - ln, p.sy += s - sy;
+      ln = l, sy = s;
+    };
     if (eng.has_mtp) {
       // speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass
       const size_t V = eng.hp.n_vocab;
@@ -2699,13 +2814,17 @@ static int run_main(int argc, char** argv) {
         gen.push_back(tok);
         if (tok == vocab.eos || (int)gen.size() >= n_gen) break;
         const auto c0 = std::chrono::steady_clock::now();
+        uint64_t s_ln = zrt::launch_n, s_sy = zrt::sync_n;
         hist.resize(toks.size());
         hist.insert(hist.end(), gen.begin(), gen.end() - 1);
         const std::vector<int> drafts = eng.mtp_draft(tok, eng.opt.mtp_drafts, &hist);
         const bool copied = eng.last_draft_copy();
         const auto c1 = std::chrono::steady_clock::now();
+        sp_add(sp_draft, s_ln, s_sy);
         const auto& lv = eng.verify(tok, drafts);
         const auto c2 = std::chrono::steady_clock::now();
+        sp_add(sp_verify, s_ln, s_sy);
+        ++verify_rows[1 + (int)drafts.size()];
         mtp_draft_ms += std::chrono::duration<double, std::milli>(c1 - c0).count();
         mtp_verify_ms += std::chrono::duration<double, std::milli>(c2 - c1).count();
         int acc = 0, next = argmax_row(lv, 0);
@@ -2721,6 +2840,7 @@ static int run_main(int argc, char** argv) {
         const auto c3 = std::chrono::steady_clock::now();
         eng.verify_done(acc);
         mtp_done_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c3).count();
+        sp_add(sp_done, s_ln, s_sy);
         ++steps;
         drafted += (int)drafts.size();
         accepted += acc;
@@ -2769,6 +2889,19 @@ static int run_main(int argc, char** argv) {
     if (steps)
       printf("MTP time: drafting %.1f ms, verification %.1f ms (%.1f ms a pass), verify_done %.1f ms\n", mtp_draft_ms,
              mtp_verify_ms, mtp_verify_ms / steps, mtp_done_ms);
+    if (steps && (zrt::launch_stats || prof_gen)) {
+      std::string vr;
+      for (const auto& [r, n] : verify_rows)
+        vr += (vr.empty() ? "" : ", ") + std::to_string(n) + " of " + std::to_string(r) + " rows";
+      printf("drafted steps: %d; verification passes: %s\n", steps, vr.c_str());
+    }
+    if (steps && zrt::launch_stats) {
+      const double ns = steps;
+      printf("per drafted step%s: drafting %.1f launches, %.1f host waits; verification %.1f, %.1f; "
+             "verify_done %.1f, %.1f\n", prof_gen ? " (the profile's own waits included)" : "", sp_draft.ln / ns,
+             sp_draft.sy / ns, sp_verify.ln / ns, sp_verify.sy / ns, sp_done.ln / ns, sp_done.sy / ns);
+    }
+    if (prof_gen) eng.collect_profile_pub(), prof_steps = steps;  // (the last verify_done's launches)
     if (eng.dsp_on() && eng.dsp_cmp_n_)  // (ARC_DSP_CMP=1: the GPU chain's drafts against the host's)
       printf("DSpark compare: %llu of %llu drafts the same on the GPU chain as on the host's (up to the first that differs)\n",
              (unsigned long long)eng.dsp_cmp_same_, (unsigned long long)eng.dsp_cmp_n_);
@@ -2791,6 +2924,7 @@ static int run_main(int argc, char** argv) {
       printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, 100 * ms / total, eng.prof_n[n],
              prof_bw(eng, n, ms).c_str());
     print_grf_names(eng, rows);
+    if (prof_steps) print_draft_parts(eng, prof_steps);
   }
   return 0;
 }

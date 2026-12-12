@@ -50,6 +50,13 @@
            " -DHC_SN=" + std::to_string(N) + " -DHC_SKP=" + std::to_string(hc_lr_pad()) +
            " -DHC_SLR=" + std::to_string(hp.hc_lr);
   }
+  // ARC_HC_DOWN_WAVE=1 (2026-12-12, opt-in until a Pro B70 measures it; plan-b60-generation): one token's hc_down1
+  // without its last work-group a slice, whose 16 rows (Qwen4: 4 inject rows and 12 of padding) go to the other groups
+  // (-DHC_TAIL, bit for bit): 2,048 sub-groups instead of 2,176, a B70's 2,048 hardware threads. Needs 16 other groups
+  bool hc_tail_ok(int T, int N) const {
+    static const bool on = getenv("ARC_HC_DOWN_WAVE") && atoi(getenv("ARC_HC_DOWN_WAVE")) != 0;
+    return on && T == 1 && hc_flat_on() && N % 16 == 0 && N >= 272;
+  }
   // cmb_ld >= 0: the combine before this mixer (hc_combine(cmb_ld, T)) is still to do; done inside the mixer where it
   // can be (ARC_HC_CFUSE), else first, as hc_combine
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
@@ -72,13 +79,15 @@
       const std::string rt = T > 1 ? "-DHC_RT=" + std::to_string(T) : std::string();
       const std::string shp = hc_shape_defs(n), cmbd = cmb ? " -DHC_CMB" : "";
       if (cmb && !hc_cw_) hc_cw_ = buf(64 * 4);
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd, "hc_down1");
+      const bool tail = hc_tail_ok(T, n);
+      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
+                                       (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
       if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)

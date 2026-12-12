@@ -477,13 +477,13 @@
     }
     // (#99: ARC_140T_RES=1 asked, but the resident copy does not fit this GPU (above): the preset just in time alone)
     if (res && !w8_resident && !tp_on() && !zrt::integrated() && !opt.dry)
-      LOG_INF("inferzero: ARC_140T_RES=1: the resident copy does not fit this GPU, the Arc 140T preset decodes just in "
+      LOG_INF("inferzero: ARC_140T_RES=1: the resident copy does not fit this GPU, the XMX + H8 preset decodes just in "
               "time only\n");
     if (w8_resident && !opt.w8_budget_set && !tp_on() && !zrt::integrated() && p140_off_resident()) {
       w8_resident = false;
       if (!opt.dry)
-        zlog::eprintf("inferzero: the decoded weights are not kept resident: the Arc 140T preset is faster on this card "
-                      "(--budget %.0f keeps them)\n", opt.w8_budget_gb);
+        zlog::eprintf("inferzero: the decoded weights are not kept resident: the XMX + H8 preset is faster on this "
+                      "card (--budget %.0f keeps them)\n", opt.w8_budget_gb);
     }
   }
 

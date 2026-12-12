@@ -165,6 +165,10 @@ struct EngineOptions {
   // runz none). A model with recurrent layers plans it: the automatic RAM tier leaves it free, and ckpt_cap() is it
   // capped at load to the RAM left (zero/engine_slots.h)
   double ckpt_gb = 0;
+  // Long prompts of a model with streamed experts in the server (zero/engine_prompt.h): -1 not the server (runz and the
+  // tools give the whole prompt in one call: layer by layer), 0 chunk by chunk, 1 layer by layer, 2 by the
+  // share of the experts the cache holds, with one conversation slot (the server's default; its ARC_PROMPT_LAYERS=0/1)
+  int prompt_layers = -1;
   int slots = 1;  // conversations held at once (server --slots): each further one its own KV caches and states
   // the NPU next to the GPU for prompt chunks (zero/npu/engine_npu.h, --npu): 0 off, 1 on where it pays off (the Qwen3.8
   // 27B), 2 forced on every Qwen model; -1: the ARC_NPU environment variable (unset: off)
@@ -603,11 +607,25 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void launch_flops(uint64_t bytes, uint64_t flops, bool f16_xmx = false) {
     lb_bytes_ = bytes, lb_ops_ = flops, lb_xmx_ = f16_xmx, lb_kind_ = f16_xmx ? 2 : 1;
   }
+  // (--prof-gen of a drafted generation: each launch also under the part of the step it belongs to, so a kernel the
+  //  drafter and the verification pass share can be told apart; prof_ms and the others above keep their names and sums.
+  //  kDraft: mtp_draft and every pass of the MTP block (its rows of accepted drafts, its upkeep in a plain step))
+  enum ProfPart : uint8_t { kPlain, kDraft, kVerify, kSettle, kProfParts };
+  struct PartStat { double ms = 0, bytes = 0; int n = 0, nb = 0; };  // (nb: the launches whose bytes are known)
+  std::map<std::string, std::array<PartStat, kProfParts>> prof_parts;
+  uint8_t prof_part_ = kPlain;
+  struct PartScope {
+    uint8_t &p, was;
+    PartScope(Engine& e, ProfPart q) : p(e.prof_part_), was(e.prof_part_) { p = q; }
+    ~PartScope() { p = was; }
+    PartScope(const PartScope&) = delete;
+    PartScope& operator=(const PartScope&) = delete;
+  };
   // (--prof only: the current MoE chunk's slots per expert, engine_moe.h; empty when not profiling or not known)
   std::vector<int> prof_cnt_;
   void prof_clear() {
     prof_ms.clear(), prof_n.clear(), prof_bytes.clear(), prof_ops.clear(), prof_ops_x.clear(), prof_nb.clear();
-    prof_ops_f.clear(), prof_ops_h.clear();
+    prof_ops_f.clear(), prof_ops_h.clear(), prof_parts.clear();
   }
   // (runz's --prof on a tensor split: a shard's pending events into prof_ms, on its own GPU (zrt::cur set by the caller);
   //  the shards' passes do not collect them themselves)
@@ -770,7 +788,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  2026-11-08, ~0.35 GB on the 27B)
     p140_ = p140_wanted();  // (the Arc 140T preset, zero/xe2/engine_xe2.h: it needs H8)
     if (!p140_ && p140_off_resident() && !opt.dry)  // (why it is off where it would apply: issue #35, an A770's 4B)
-      zlog::eprintf("inferzero: Arc 140T preset off: the decoded weights fit and stay resident (--budget %.0f GB); "
+      zlog::eprintf("inferzero: XMX + H8 preset off: the decoded weights fit and stay resident (--budget %.0f GB); "
                     "--budget 0 decodes them just in time and turns it on\n", opt.w8_budget_gb);
     h8_auto_ = !p140_ && h8_auto_wanted();  // (H8 by default on discrete cards: zero/xe2/engine_xe2.h)
     // (replay, the generation steps from recorded mutable command lists, was removed on 2026-12-05 (the user): neutral
@@ -922,7 +940,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (p140_ && first_for_device("p140")) {
       const bool res = p140_res_;
-      zlog::eprintf("inferzero: Arc 140T preset: XMX + H8 for prompt chunks of %d+ tokens, %s DP4a below (ARC_140T=0: off)\n",
+      zlog::eprintf("inferzero: XMX + H8 preset (Arc 140T, A-series): for prompt chunks of %d+ tokens, %s DP4a below "
+                    "(ARC_140T=0: off)\n",
                     p140_min(res), res ? "resident" : "just-in-time");
     }
     if (!opt.dry) x16_init();  // (the f16 XMX prompt GEMM: zero/xe2/engine_xe2.h)
@@ -974,7 +993,16 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (opt.slots > 1) add_slots(opt.slots);  // (before the expert cache takes what is left)
     w8_part_auto();  // (ARC_W8_PARTIAL_GB=auto: resident W8 in the room the context left, engine_load.h)
-    if (xc_) size_expert_cache();
+    if (xc_) {
+      if (lm_late()) {  // (the segments' buffer, where the cache without it holds few enough of the experts)
+        lm_share_ = expert_cache_share();
+        by_chunk_ = lm_off_ = lm_share_ > kLayersShare;
+        const size_t g0 = gpu_bytes;
+        if (!lm_off_) alloc_lm_stream();
+        mem_bufs_ += gpu_bytes - g0;
+      }
+      size_expert_cache();
+    }
     buffers_placement_check();  // (the model's own large buffers in system memory? #93, engine_stream.h)
     // (--ctx auto: room for an expert cache of 90 % of the experts, as far as what the weights and buffers leave
     //  allows with 128K tokens of context (32K until 18 Oct), or at least 3/4 of it. The context took the memory
@@ -1138,7 +1166,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (has_ple()) ple_refresh();  // (read back only when the host's pair may be stale, ple_known_)
     struct DflCommit { Engine& e; int p0; ~DflCommit() { if (e.dfl_) e.dfl_commit_prompt(p0); } } dfl_commit{*this, pos};
     if (dfl_) dfl_window(pos, n);
-    if (lm_prompts() && n > max_chunk && !hp.n_ple && !hp.inkling && (!hp.ds41 || ds_lm_on())) {
+    struct CkDone { std::vector<int>& w; ~CkDone() { w.clear(); } } ck_done{ck_want_};  // (ckpt_inside: this call only)
+    if (lm_prompts() && !x_views_.empty() && n > max_chunk && !hp.n_ple && !hp.inkling && (!hp.ds41 || ds_lm_on())) {
       // layer-major in segments of up to lm_seg_ tokens (each matrix is decoded once per segment)
       prog_total_ = n;
       for (int s0 = 0; s0 < n; s0 += lm_seg_) {
@@ -1221,6 +1250,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // so each matrix is decoded once per prompt instead of once per chunk. The residual stream of all chunks lives
   // in x_all_ (x_ points at the current chunk's view).
   const std::vector<float>& forward_layer_major(const int* tokens, int n) {
+    // (the server may load without the segment's buffer, lm_stream_alloc: such a call writes nothing)
+    if (x_views_.empty() || n > lm_seg_)
+      throw std::runtime_error("forward_layer_major: " + std::to_string(n) + " tokens, the segment's buffer holds " +
+                               std::to_string(x_views_.empty() ? 0 : lm_seg_));
     deferred_ = false;
     ring_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
@@ -1279,6 +1312,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (ARC_HC_LFUSE: no combine left to the next layer here, where the other chunks' rows run between)
     struct NoLfuse { bool& s; int& p; ~NoLfuse() { s = true; p = -1; } } no_lfuse{hc_lfuse_seq_, hc_pend_ld_};
     hc_lfuse_seq_ = nch <= 1;
+    CkptGather ck(*this, pos0, n);  // (the prompt checkpoints inside this segment, zero/engine_prompt.h)
     for (size_t li = 0; li < layers_.size(); ++li) {
       Layer& L = layers_[li];
       for (int c = 0; c < nch; ++c) {
@@ -1293,7 +1327,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         }
         tpo_chunk(c);
         run_layer(L, cur_T_, chunk_Mp(c));
+        ck.after_layer(L, c);
       }
+      ck.layer_done();
       if (progress) {
         const int total = prog_total_ ? prog_total_ : n;
         progress(prog_base_ + (int)((double)n * (li + 1) / layers_.size()), total);
@@ -1317,11 +1353,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       static const std::vector<float> none;
       return none;
     }
-    if (mtp_block_)
-      for (int c = 0; c < nch; ++c) {
-        x_ = x_views_[c];
-        mtp_prefill(tokens + (size_t)c * max_chunk, chunk_T(c), chunk_Mp(c), pos0 + c * max_chunk);
-      }
+    for (int c = 0; c < nch; ++c) {
+      x_ = x_views_[c];
+      if (mtp_block_) mtp_prefill(tokens + (size_t)c * max_chunk, chunk_T(c), chunk_Mp(c), pos0 + c * max_chunk);
+      ck.after_mtp(c);
+    }
+    ck.finish(tokens, pos0);
     x_ = x_views_[nch - 1];
     cur_T_ = chunk_T(nch - 1);
     x_rows_ = cur_T_;
@@ -1772,6 +1809,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "engine_slots.h"  // (sizing the context)
 #include "engine_sessions.h"  // (saved conversations)
+#include "engine_prompt.h"    // (long prompts layer by layer in the server)
 #include "engine_setup.h"  // (setup)
 #include "engine_load.h"  // (the kernels the forward passes use)
 #include "engine_stream.h"  // (expert streaming)
@@ -1807,7 +1845,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile ? &e : nullptr));
     if (profile) {
       events_.push_back({prof_group_ >= 0 ? std::string(name) + "@" + std::to_string(prof_group_) : std::string(name), e,
-                         lb_bytes_, lb_ops_, lb_xmx_, lb_kind_});
+                         lb_bytes_, lb_ops_, lb_xmx_, lb_kind_, prof_part_});
       prof_kn[events_.back().n].insert(k->name);
     }
     if (plan_on()) {  // (after the launch: the group size clrt chose is set)
@@ -1827,8 +1865,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!profile) return;
     clFinish(cl_.queue);
     for (auto& ev : events_) {
-      prof_ms[ev.n] += ClRt::event_ms(ev.e);
+      const double ms = ClRt::event_ms(ev.e);
+      prof_ms[ev.n] += ms;
       prof_n[ev.n]++;
+      PartStat& ps = prof_parts[ev.n][ev.part];
+      ps.ms += ms, ps.n++;
+      if (ev.bytes) ps.bytes += (double)ev.bytes, ps.nb++;
       if (ev.bytes) {
         prof_bytes[ev.n] += (double)ev.bytes, prof_nb[ev.n]++;
         (ev.kind == 1 ? prof_ops_f : ev.kind == 2 ? prof_ops_h : ev.xmx ? prof_ops_x : prof_ops)[ev.n] += (double)ev.ops;

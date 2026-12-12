@@ -1,0 +1,214 @@
+// A part of class Engine (zero/engine.h), included inside the class body: long prompts layer by layer in the server
+// (docs/design-server-layer-prompts.md): which order a model with streamed experts takes, the segment's buffer, and the
+// prompt checkpoints gathered from inside a segment. The pass itself is forward_layer_major (zero/engine.h).
+
+ public:
+  // The order of a model's long prompts in the server, for one with streamed experts and its other weights on the GPU
+  // (EngineOptions::prompt_layers): chunk by chunk the experts that are not cached are read again for every chunk,
+  // layer by layer once a segment. Not Gemma 4's (a cancel inside a segment needs sliding-window rows its rings no
+  // longer hold, and would drop the conversation), not Inkling 2's or DeepSeek-V4.1's (passes of their own), not a
+  // layer split (its stages run one after the other inside a call, where a cancel waits for all of them). With several
+  // conversation slots only when asked for: a request that arrives during a segment waits for its end (the laptop's
+  // Qwen4: 18.9 s to its first token, 2.6 s chunk by chunk)
+  bool prompt_order_choice() const {
+    return (opt.slots <= 1 || opt.prompt_layers == 1) && prompt_order_model();
+  }
+  bool prompt_order_model() const {
+    return stream_ && w8_resident && !hp.swa_rings && !hp.n_ple && !hp.inkling && !hp.ds41 && opt.pp_size <= 1;
+  }
+  // tokens a call of the server's prompt loop may have: a segment, or one chunk. Chosen once after the load: an expert
+  // cache that shrinks later (out of device memory) changes nothing, as the buffer is there or not
+  int prompt_seg() const {
+    return opt.prompt_layers > 0 && !by_chunk_ && prompt_order_choice() && !x_views_.empty() ? lm_seg_ : max_chunk;
+  }
+  int prompt_seg_len() const { return x_views_.empty() ? max_chunk : lm_seg_; }  // (forward's own, whoever calls)
+  // (a tensor split, whose shards size their caches each on its own: chunk by chunk when one of them made no buffer;
+  //  the server asks them all once they are loaded. With shares on both sides of the limit the others keep a buffer
+  //  they do not use, 0.14-0.59 GiB: accepted, as equal cards land on the same side)
+  bool prompt_segments() const { return prompt_seg() > max_chunk; }
+  void prompt_by_chunk() { by_chunk_ = true; }
+  // the choice in words, for the server's line after the load (empty: a model it does not concern)
+  std::string prompt_order_note() const {
+    if (opt.prompt_layers < 0 || !stream_ || !w8_resident) return std::string();
+    const int s = prompt_seg();
+    char held[96] = "";
+    if (lm_share_ >= 0)
+      snprintf(held, sizeof held, "the expert cache has room for %.0f %% of the experts, the limit is %.0f %%",
+               100 * lm_share_, 100 * kLayersShare);
+    if (s > max_chunk)
+      return "layer by layer, segments of up to " + std::to_string(s) + " tokens (" +
+             (opt.prompt_layers == 1 ? "ARC_PROMPT_LAYERS=1" : held) + ")";
+    const char* why = opt.prompt_layers == 0      ? "ARC_PROMPT_LAYERS=0"
+                      : !prompt_order_model()     ? "the only order for this model or split"
+                      : !prompt_order_choice()    ? "--slots: a segment would hold up the other conversations"
+                      : lm_off_                   ? held
+                      : by_chunk_                 ? "another GPU of the split holds enough of its experts"
+                                                  : "the context is no longer than a chunk";
+    return "chunk by chunk, " + std::to_string(max_chunk) + " tokens (" + why + ")";
+  }
+
+  // The prompt checkpoints inside the next forward(), at these positions (ascending, each a chunk's end): a call's end
+  // is the caller's own (ckpt_take). They join the slot's checkpoints when the whole call is done: a cancel or an error
+  // in between leaves none of them
+  void ckpt_inside(const std::vector<int>& at) {
+    TP_MIRROR(ckpt_inside(at), TpMirror::kNone, 0);
+    ck_want_ = at;
+  }
+  // a checkpoint's bytes on this GPU, known before one is taken (snapshot_host's parts)
+  size_t ckpt_one_bytes() const {
+    size_t n = qsa_tail_buf_ ? qsa_tail_buf_->size : 0;
+    for (const auto& L : layers_)
+      if (hp.recurrent(L.il)) n += state_bytes() + conv_bytes();
+    return n + (has_mtp ? mtp_hw() * 4 : 0);
+  }
+  // (runz --ckpt-check: the checkpoints moved out, and the first difference between two of them, empty when equal)
+  auto ckpt_move_out() { return std::exchange(ckpts_, {}); }
+  template <class HS>
+  static std::string ckpt_diff(const HS& a, const HS& b) {
+    if (a.pos != b.pos) return "position " + std::to_string(a.pos) + " against " + std::to_string(b.pos);
+    if (a.S.size() != b.S.size()) return "the number of states";
+    for (size_t i = 0; i < a.S.size(); ++i)
+      if (a.S[i] != b.S[i]) {
+        const size_t n = std::min(a.S[i].size(), b.S[i].size());
+        size_t o = 0;
+        while (o < n && a.S[i][o] == b.S[i][o]) ++o;
+        return std::string(i % 2 ? "conv state" : "state") + " of recurrent layer " + std::to_string(i / 2) +
+               ", byte " +
+               std::to_string(o) + " of " + std::to_string(n);
+      }
+    if (a.qtail != b.qtail) return "the QSA tails";
+    return a.h != b.h ? "the MTP row" : std::string();
+  }
+
+ private:
+  // The largest share of the experts in the cache at which prompts go layer by layer by themselves: the fewer are
+  // cached, the more are read again for every chunk. Measured on Qwen4: the laptop at 26 % takes 35.9 s instead of
+  // 40.7, at ~90 % 34.9 instead of 34.5 (2026-12-12); two B580s gain 14-94 % (#123, 2026-12-11; their shares, 38
+  // and 42 %, are from their logs of the week before). Nothing between 42 and 87 % is measured: the limit is next to
+  // the gains
+  static constexpr double kLayersShare = 0.5;
+  double lm_share_ = -1;   // (this GPU's share, where it decides)
+  bool by_chunk_ = false;  // (no segments)
+  bool lm_off_ = false;    // (and their buffer is not made, which left the experts their room)
+  // the buffer waits for the expert cache's size (size_expert_cache): above the limit none is made
+  bool lm_late() const {
+    return opt.prompt_layers == 2 && prompt_order_choice() && xc_ != nullptr && !opt.dry;
+  }
+  // the residual stream of a layer-major segment (+ one chunk of padding rows) and its per-chunk views
+  void alloc_lm_stream() {
+    lm_seg_ = lm_seg_for(ctx);
+    const size_t rows = (size_t)lm_seg_ + max_chunk;
+    x_all_ = buf(rows * hp.hce() * 4);
+    cl_mem ple_all = has_ple() ? buf(rows * hp.n_embd * 4) : nullptr;
+    if (opt.dry) return;
+    auto view = [&](cl_mem all, size_t r0, size_t width, std::vector<cl_mem>& to) {
+      cl_buffer_region reg{r0 * width * 4, (size_t)max_chunk * width * 4};
+      cl_int err;
+      to.push_back(clCreateSubBuffer(all, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err));
+      mems_.push_back(to.back());
+      CL_CHECK(err);
+    };
+    for (size_t r0 = 0; r0 + max_chunk <= rows; r0 += max_chunk) {
+      view(x_all_, r0, hp.hce(), x_views_);
+      if (ple_all) view(ple_all, r0, hp.n_embd, ple_views_);
+    }
+  }
+
+  // ---- checkpoints from inside a segment. Layer by layer no position has every layer's state at once, but each
+  // recurrent layer's state after chunk c is the one chunk by chunk leaves there. So a checkpoint is gathered as the
+  // layers run: after layer L's chunk c its state goes to host memory (copies in the list's order, no wait of their
+  // own), read once the layer is done. Three parts are not where the layer leaves them:
+  //  - QSA's tails lie in another layer's record (qsa_host): copied when their own layer ran, put in at the end;
+  //  - the PLE layer's last two token ids are written for the whole segment at its start: taken from the prompt;
+  //  - the MTP block runs after all layers: its row and its QSA tail are read between its chunks.
+  std::vector<int> ck_want_;
+  uint8_t* ck_stage_ = nullptr;  // (host USM for one layer's copies, kept; freed with host_ptrs_)
+  size_t ck_stage_n_ = 0;
+  struct CkptGather {
+    Engine& e;
+    std::vector<HostSnap> recs;
+    std::vector<int> chunk;  // (the chunk each record ends)
+    std::vector<std::vector<std::vector<uint8_t>>> tails;  // (record, QSA layer: its tail)
+    size_t used = 0;
+    struct Part { uint8_t* from; std::vector<uint8_t>* to; };
+    std::vector<Part> parts;
+    CkptGather(Engine& en, int pos0, int n) : e(en) {
+      if (e.hp.ssm_d_state <= 0 || e.qsa_tail_buf_) return;
+      for (int p : e.ck_want_)
+        if (p > pos0 && p < pos0 + n && (p - pos0) % e.max_chunk == 0) {
+          chunk.push_back((p - pos0) / e.max_chunk - 1);
+          recs.emplace_back();
+          recs.back().pos = p;
+        }
+      if (recs.empty()) return;
+      tails.resize(recs.size(), std::vector<std::vector<uint8_t>>(e.qsa_n_));
+      const size_t need = recs.size() * (e.state_bytes() + e.conv_bytes() + 4096);
+      if (need > e.ck_stage_n_) {
+        e.ck_stage_ = (uint8_t*)zrt::host_alloc(need);
+        e.host_ptrs_.push_back(e.ck_stage_);
+        e.ck_stage_n_ = need;
+      }
+      // (reserved: the parts point at the records' vectors)
+      size_t nr = 0;
+      for (const auto& L : e.layers_) nr += e.hp.recurrent(L.il) ? 2 : 0;
+      for (auto& r : recs) r.S.reserve(nr);
+    }
+    int rec_of(int c) const {
+      for (size_t i = 0; i < chunk.size(); ++i)
+        if (chunk[i] == c) return (int)i;
+      return -1;
+    }
+    void copy(cl_mem b, size_t n, std::vector<uint8_t>& to) {
+      uint8_t* h = e.ck_stage_ + used;
+      ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), h, b->ptr, n, nullptr, 0, nullptr));
+      used += n;
+      parts.push_back({h, &to});
+      to.resize(n);
+    }
+    void after_layer(Layer& L, int c) {
+      const int r = recs.empty() ? -1 : rec_of(c);
+      if (r < 0) return;
+      const zrt::WhyDefault why("prompt checkpoint");
+      if (e.hp.recurrent(L.il))
+        for (auto [b, n] : {std::pair{L.S, e.state_bytes()}, std::pair{L.conv_state, e.conv_bytes()}}) {
+          recs[r].S.emplace_back();
+          copy(b, n, recs[r].S.back());
+        }
+      if (L.qtail) copy(L.qtail, L.qtail->size, tails[r][L.qsa_i]);
+    }
+    void layer_done() {
+      if (parts.empty()) return;
+      clFinish(e.cl_.queue);
+      for (const Part& p : parts) memcpy(p.to->data(), p.from, p.to->size());
+      parts.clear();
+      used = 0;
+    }
+    void after_mtp(int c) {
+      const int r = recs.empty() ? -1 : rec_of(c);
+      if (r < 0 || !e.has_mtp) return;
+      recs[r].h = e.read_buf(e.hlast_, e.mtp_hw() * 4);
+      if (e.mtp_block_ && e.mtp_.qtail) tails[r][e.mtp_.qsa_i] = e.read_buf(e.mtp_.qtail, e.mtp_.qtail->size);
+    }
+    // every layer and the MTP row are in: the checkpoints are the slot's
+    void finish(const int* tokens, int pos0) {
+      if (recs.empty()) return;
+      const int qh = e.qsa_host();
+      size_t host = 0;  // (layer qh's conv state among the record's: state, conv state per recurrent layer)
+      for (int i = 0; i < qh; ++i) host += e.hp.recurrent(e.layers_[i].il) ? 2 : 0;
+      for (size_t r = 0; r < recs.size(); ++r) {
+        if (qh >= 0) {
+          std::vector<uint8_t>& conv = recs[r].S[host + 1];
+          for (size_t q = 0; q < tails[r].size(); ++q)
+            std::copy(tails[r][q].begin(), tails[r][q].end(), conv.begin() + e.qsa_tail_off((int)q));
+          if (e.has_ple()) {
+            const int k = recs[r].pos - pos0;
+            const int32_t v[2] = {tokens[k - 1] + 1, tokens[k - 2] + 1};
+            memcpy(conv.data() + e.ple_tok_off(), v, sizeof v);
+          }
+        }
+        while (!e.ckpts_.empty() && e.ckpts_.back().pos >= recs[r].pos) e.ckpts_.pop_back();
+        e.ckpts_.push_back(std::move(recs[r]));
+      }
+    }
+  };
+

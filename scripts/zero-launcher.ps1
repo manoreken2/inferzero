@@ -626,7 +626,8 @@ Update-Api
 [void](Add-Opt "API address" $apiPanel "for other apps; API key: anything; model: the id in the list" -Advanced)
 [void](Add-Opt "Conversations at once" $slotsBox "-Slots: each its own KV cache; the context is shared out (auto)" -Advanced)
 [void](Add-Opt "GPUs (one model split)" $gpusBox "-Gpus: the cards a split model uses (Multi-GPU above sets it)" -Advanced)
-[void](Add-Opt "GPU order" $gpuOrderBox "a split's cards, GPU 0 first, by the driver's numbers (e.g. 1,0); empty = measured: the best-linked card first" -Advanced)
+[void](Add-Opt "GPU order" $gpuOrderBox ("one GPU: the card to use (e.g. 1); a split: its cards, the main one " +
+  "first (e.g. 1,0). Empty = the best-linked of alike cards") -Advanced)
 [void](Add-Opt "Layer shares" $tsplitBox "with Split by layers: each GPU's share of the layers, GPU 0 first (e.g. 3,1); empty = equal" -Advanced)
 foreach ($id in $script:advSw) { $o = Get-SwRow $script:catalog $id; if ($o) { Add-SwRow $o -Advanced } }
 [void](Add-Opt "Decoded weights kept (GB)" $budgetBox "automatic: as much as fits beside the context; off: none kept (less RAM, slower prompts); or a number of GB" -Advanced)

@@ -14,7 +14,8 @@
 # --gpus N, --mtp (with --model FILE), --dspark auto|off|FILE (with --model FILE, an Inkling 2 .gguf: its DSpark drafter;
 # auto, the default: the dspark-*.gguf next to it or in its Hugging Face repository; --no-dspark = off),
 # --budget auto|off|N (the decoded weights kept to make prompts faster: auto, the default, as many as fit; off: none,
-# less memory and slower prompts; N GiB), --gpu-order a,b (a split's cards, GPU 0 first; default: measured),
+# less memory and slower prompts; N GiB), --gpu-order a,b (the card to use, e.g. 1, or a split's, GPU 0 first;
+# default: measured),
 # --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
 # --no-browser, --no-webui (API only, no web UI: /v1/*, /health, /props; for use from other machines behind a reverse
@@ -787,7 +788,10 @@ tui_tip() {  # KEY ITEM: the focused item's tip, for the lines under the lists
     img) printf 'Images: the image encoder is loaded (it takes GPU memory from the context). Off: --no-mmproj, a longer context.';;
     attn) printf '%s %s' "${CT_tip[qsa]}" "$(sw_tipline qsa)";;
     na) printf 'Options that do not apply to this model or this PC, each with the reason.';;
-    s_gpu) printf 'The GPU the server runs on. With 2 or more Arc cards, Advanced splits a model over them (GPUs); the best-linked card is GPU 0, measured once (--gpu-order a,b sets the order by hand).';;
+    s_gpu)
+      printf 'The GPU the server runs on. With 2 or more Arc cards, Advanced splits a model over them (GPUs); '
+      printf 'of alike cards the best-linked is used first, measured once '
+      printf '(--gpu-order 1 picks a card, 1,0 orders a split).';;
     s_ctx) printf 'The context: the longest conversation the server holds. By default the largest that fits next to the model (Fit: auto). Advanced sets a number; a larger one than fits keeps part of the weights in RAM or decodes them just in time (slower), and the start line says which.';;
     s_mem) printf 'The server plans the memory when it starts: the model, the context, and the decoded weights it keeps to make prompts faster (in RAM on an integrated GPU, not a leak). The ready line says how much. Advanced: Decoded weights kept off frees it (slower prompts).';;
     s_pick) printf 'What this model starts with: its drafting (fast guesses checked by the model, the same text sooner) and images; best measured settings for this PC are said when it starts (--no-auto: none). Advanced changes them.';;
@@ -1141,7 +1145,7 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
     OPT_FLAGS=("${f[@]}")
     [ "$BUDGET" = off ] && CMD+=(--budget 0) || CMD+=(--budget "$BUDGET")
   fi
-  # (--gpu-order a,b: ARC_GPU_ORDER for the server, which card is GPU 0 of a split, #120)
+  # (--gpu-order a,b: ARC_GPU_ORDER for the server, the card of a one-GPU server or a split's order, #120)
   [ -n "${GPU_ORDER:-}" ] && OPT_ENV+=("ARC_GPU_ORDER=$GPU_ORDER")
   CMD+=("${OPT_FLAGS[@]}")
   CMD+=("${EXTRA[@]}")

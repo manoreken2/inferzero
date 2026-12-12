@@ -972,6 +972,12 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
 #else
 #define HC_CMB_ARG
 #endif
+// -DHC_TAIL=n0 (ARC_HC_DOWN_WAVE, 2026-12-12; one row, with HC_SHAPE): the rows n0 .. n0 + 15 (the last 16: Qwen4's
+// 4 inject rows and their padding, n0 = 256) by sub-group 0 of work-groups 0 .. 15, after its own row, instead of by a
+// 17th group a slice: 2,048 sub-groups a launch, not 2,176. Each row's sum is the same: bit for bit
+#if defined(HC_TAIL) && (HC_RT != 1 || !defined(HC_SHAPE))
+#error "HC_TAIL: one row, with HC_SHAPE"
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_down1(__global const float* res, int r0, __global const float* w, int E, int HC, float eps,
                        __global const uchar* wd, int N, __global float* part, __global float* rinv HC_CMB_ARG) {
@@ -1035,12 +1041,26 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
   }
 #undef HC_XV
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int n = get_group_id(0) * 16 + get_sub_group_id(), nsb = HC * E / 256, s0 = k0 / 256;
+  const int nsb = HC * E / 256, s0 = k0 / 256;
+#ifdef HC_TAIL
+  const int nrow = get_sub_group_id() == 0 && get_group_id(0) < 16 ? 2 : 1;  // (uniform over the sub-group)
+  for (int t = 0; t < nrow; ++t) {
+  const int n = t ? HC_TAIL + (int)get_group_id(0) : (int)(get_group_id(0) * 16 + get_sub_group_id());
+#else
+  {
+  const int n = get_group_id(0) * 16 + get_sub_group_id();
+#endif
   if (n >= N) return;
   float acc[HC_RT];
 #pragma unroll
   for (int r = 0; r < HC_RT; ++r) acc[r] = 0.0f;
+#if defined(HC_TAIL) && !defined(NO_SG8)
+  // (32-byte registers, the kinds with 8-lane sub-groups: all four superblocks' loads at once spilled 64 bytes a thread
+  //  in the second row's loop on the laptop's driver 9175, the Q8 forms; two at a time, none)
+  __attribute__((opencl_unroll_hint(2)))
+#else
   HC_UNROLL
+#endif
   for (int sb = 0; sb < SL / 256; ++sb)
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r)
@@ -1058,6 +1078,7 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
     const float a = sub_group_reduce_add(acc[r]);
     if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
   }
+  }  // (the sub-group's rows)
 }
 // mixed[i] = mean over the streams c of xn_c[i] * sigmoid(W_up[c E + i] . silu(lo / HC)), lo = the sum of the partial
 // sums (LR values, the rest of the KP-wide input zero). grid (256 * ceil(E / 16)), local (256): a sub-group per i.

@@ -36,6 +36,8 @@ $rules = @(
   @('^ops\.cl$', '.', 'Phase 2', 'GEMM prologue / epilogue (norm, quantization, rotation)', 'golden, gemm_check fused forms'),
   @('^ops_gdn\.cl$|^gdn_x\.cl$', '.', 'Phase 2', 'the DeltaNet chain, stays its own kernel', 'golden; XMX forms: contributors'),
   @('^ops_attn\.cl$', '^mtp_concat', 'Phase 2 (drafters)', 'MTP drafter step, stays its own kernel', 'golden mtp'),
+  @('^ops_attn\.cl$', '^rope_table_q$', 'Phase 2 (shared by every model)',
+    'a prologue (the Qwen attention''s RoPE table)', 'golden'),
   @('^ops_attn\.cl$', '.', 'Phase 2', 'attention, stays its own kernel (prompt and decode forms)', 'golden at depth'),
   @('^attn_x\.cl$|^attn_fx(16)?\.cl$', '.', 'Phase 2 (discrete)',
     'attention on XMX, stays its own kernel', 'contributors, golden at depth'),

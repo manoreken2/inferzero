@@ -223,17 +223,25 @@
     //  layers neither read their experts' ids nor call ensure(): ~40 host waits a 35B token fewer, the same kernels
     //  reading the same addresses. On by default on every GPU since 2026-12-03 (discrete cards only before):
     //  xe2_xall, zero/xe2/engine_xe2.h; not multi-GPU)
+    // (2026-12-12: passes of 2-8 rows too, a verification pass or batched slots: 40 reads a pass on a 35B before.
+    //  8 rows is ensure()'s own line between generation and a prompt's chunk, whose prefetch and LRU order need it.
+    //  They share xall_prev_il_ with the one-row passes, and that holds: every pass runs its MoE layers in rising
+    //  order from the model's first, so its first index is never above the last one seen and all_in() is asked again,
+    //  whichever slots or rows it has. Only the MTP block's pass starts higher (il = n_layer), and right after a main
+    //  pass it keeps that pass's answer: once every expert is cached, only shrink() takes one out, and it clears
+    //  all_in_ok. Nothing later in the layer reads the ids on the host: stream_ids_ is stream_layer's own, and the
+    //  split's and ARC_XPREDICT's timers run for one row only)
     const bool xall = xe2_xall();
     // (a pinned layer, the MTP head from a file of its own: every expert resident, its table row fixed, no ensure())
     bool skip_x = xc_ && xc_->pinned(L.il);
-    if (!skip_x && xall && xc_ && T == 1 && !ex.use_gemm && hp.moe_std && !tp_moe()) {
+    if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std && !tp_moe()) {
       // (a token's first MoE layer: the layer index going down, or for Inkling a new forward, since its loop runs
       //  layers 6-17 three times a token; I1.7 step 2)
       if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) xc_->all_in();
       xall_prev_il_ = L.il;
       ink_seq_xall_ = ink_seq_;
       skip_x = xc_->all_in_ok;
-      if (skip_x) xc_->skip_layer(L.il, NU);
+      if (skip_x) xc_->skip_layer(L.il, T * NU);  // (each row's experts: which rows share one is not read)
     }
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     bool hits_early = false;  // (the split's hits queued right after the routing read, below)

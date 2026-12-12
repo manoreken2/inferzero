@@ -68,18 +68,37 @@ inline void v4r_wht(float* v) {
 #define V4W_ARG
 #endif
 
+// RoPE angles for attn_prep -DROPE_TAB (the engine's ARC_ROPE_TAB): a pass's rows pos0 .. pos0 + M - 1, once for all
+// its layers. rt[m] = the n_half cosines, then the n_half sines of theta = pos * theta_scale^i, the expressions
+// attn_prep computes without the table, so its results are bit for bit the same. Not Gemma's rope_table
+// (ops_attn_g.cl): that one computes base^(-2i/hd), as attn_prep_g does, which rounds differently, and stores each
+// cosine next to its sine. grid (n_half, M)
+__kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta_scale) {
+  const int fi = get_global_id(0), m = get_global_id(1);
+  const float theta = (float)(pos0 + m) * pow(theta_scale, (float)fi);
+  __global float* row = rt + (size_t)m * 2 * n_half;
+  row[fi] = cos(theta);
+  row[n_half + fi] = sin(theta);
+}
+
 // Full-attention prep: per-head RMSNorm of q and k, NeoX RoPE on the first n_rot dims, q scaled by kq_scale.
 // qkv row: [q|gate interleaved per head (nh*512) | k (nkv*256) | v (nkv*256)], row stride ldq.
 // Writes q to qout [M][nh][256] and k, v (f16) to the cache [nkv][ctx][256] at pos0 + m. Also writes int8 copies of
 // q (qi [M][nh][256], scale qsc [M][nh]) and k (kq [nkv][ctx][256], scale ksc [nkv][ctx]) for attn_q8.
 // One sub-group per (head slot, token): slots [0, nh) are q heads, [nh, nh+nkv) k/v heads.
+// -DROPE_TAB: the angles from rope_table_q, its buffer in rpos's place (text rows only: no use_rpos)
+#ifdef ROPE_TAB
+#define PREP_RPOS __global const float* rt
+#else
+#define PREP_RPOS __global const int* rpos
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __global const float* qn,
                         __global const float* kn, int M_valid, int pos0, float eps, float theta_scale, int n_rot,
                         float kq_scale, __global float* qout, __global half* kc, __global half* vc, int ctx,
                         __global char* qi, __global float* qsc, __global uint* kq, __global float* ksc,
                         __global uchar* vq, __global float* vsc, int f32_attn, int rope_shift,
-                        __global const int* rpos, int use_rpos, int4 sect V4W_ARG) {
+                        PREP_RPOS, int use_rpos, int4 sect V4W_ARG) {
   const int m = get_global_id(1), hs = get_global_id(0) / SG, lane = get_sub_group_local_id();
   if (m >= M_valid) return;
   const bool isq = hs < nh;
@@ -103,6 +122,12 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   // with use_rpos the rows carry their own (t, h, w) positions (image tokens, Qwen3-VL interleaved M-RoPE: pair fi
   // takes h when fi % 3 == 1 and fi < 3 * sect.y, w when fi % 3 == 2 and fi < 3 * sect.z, else t)
   const int pos = pos0 + m, half_rot = n_rot / 2, rp_text = pos + rope_shift;
+#ifdef ROPE_TAB
+  // (this lane's 16 pairs, neighbours in the table's row, read 4 at a time below: all 16 at once spilled on the 8-lane
+  //  kinds and Meteor Lake, ocloc 26.40)
+  __global const float* tr = rt + (size_t)m * n_rot + 16 * lane % half_rot;
+  float ct[4], st[4];
+#endif
   // (each partner value shuffled in its own step, by every lane, rather than all 16 first: one live copy instead of
   //  16. v[i] changes only in step i, after its shuffle, so the values are the same. With pv[16] the kernel spilled
   //  224 bytes a thread with -DSB=1 on the Core Ultra 5 125H (driver 32.0.101.9175) and 544 on an A750, as the
@@ -111,7 +136,12 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   for (int i = 0; i < 16; ++i) {
     const float pvi = intel_sub_group_shuffle_xor(v[i], 2);
     if (16 * lane < n_rot) {
-      const int e = 16 * lane + i, fi = e % half_rot;
+      const int e = 16 * lane + i;
+#ifdef ROPE_TAB
+      if (i % 4 == 0) vstore4(vload4(i / 4, tr), 0, ct), vstore4(vload4(i / 4, tr + half_rot), 0, st);
+      const float c = ct[i % 4], sn = st[i % 4];
+#else
+      const int fi = e % half_rot;
       int rp = rp_text;
       if (use_rpos) {
         const int sector = fi % (sect.x + sect.y + sect.z + sect.w);
@@ -120,6 +150,7 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
       }
       const float theta = (float)rp * pow(theta_scale, (float)fi);
       const float c = cos(theta), sn = sin(theta);
+#endif
       v[i] = e < half_rot ? v[i] * c - pvi * sn : v[i] * c + pvi * sn;
     }
   }

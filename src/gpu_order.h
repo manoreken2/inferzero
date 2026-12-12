@@ -1,4 +1,5 @@
-// A split's GPU order from the GPUs' measured host links (issue #113), host only: the ranking and its cache.
+// The GPU order from alike cards' measured host links (issue #113), where the user chose none: the ranking and its
+// cache, host only. A one-GPU run takes the first of it (#162).
 // GPU 0 of a split takes the largest shares (the shared expert, the head) and the server's threads work on it, so it
 // should be the best-linked card. zero/clrt.h (ClRt::link_order) times each GPU's copies to and from host memory before
 // GPU 0 is chosen, ranks them here, and keeps the order in the data folder (gpu_order.txt), keyed by the driver and the

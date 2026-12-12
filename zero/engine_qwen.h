@@ -676,6 +676,17 @@
     }
     return fgate;
   }
+  // ARC_ROPE_TAB: the rotary angles of rows rp .. rp + T - 1 (zero/kernels/ops_attn.cl rope_table_q), once a pass: they
+  // depend on the positions alone, so a table that already holds these rows stays good for every layer and slot
+  cl_mem qrope_table(int rp, int T, float theta_scale) {
+    if (qrt_pos_ == rp && T <= qrt_T_) return qrope_tab_;
+    set_args(k_rope_tab_q_, 0, qrope_tab_, hp.n_rot / 2, rp, theta_scale);
+    size_t gws[2] = {(size_t)hp.n_rot / 2, (size_t)T};
+    run("rope_table", k_rope_tab_q_, 2, gws, nullptr);
+    qrt_pos_ = rp;
+    qrt_T_ = T;
+    return qrope_tab_;
+  }
   void layer_attn(Layer& L, int T, int Mp) {
     if (hp.qwen3) return layer_qwen3_attn(L, T, Mp);
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
@@ -692,6 +703,7 @@
       linear("gemm_v", L.wv, Mp, big_, ldq, nh * hd * 2 + nkv * hd, false, a_in);
     }
     if (!batch_.empty()) {  // a batched pass: each sequence's rows with its slot's caches and position (T <= 8)
+      // (attn_prep computes its own angles here, ARC_ROPE_TAB or not: the table holds one run of positions)
       const cl_mem qi0 = qi_, qsc0 = qsc_, o0 = o_;
       if (L.qr > 0 && !hp.qsa_off) linear("qsa_ix", L.ix, Mp, qsa_ixo_, (1 + hp.qsa_heads) * hp.qsa_dim, 0, 0, a_in);
       for (const BatchSeq& q : batch_) {
@@ -719,11 +731,14 @@
       float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
       int p0 = pos, nr = hp.n_rot, cx = ctx, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
-      set_args(k_attn_prep_, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_,
-               L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rpos_ ? rpos_ : qsc_, ur, sect);
+      const bool tab = k_attn_prep_t_ && !ur;  // (ARC_ROPE_TAB: the angles' table in rpos's place)
+      cl_kernel kp = tab ? k_attn_prep_t_ : k_attn_prep_;
+      const cl_mem rp = tab ? qrope_table(p0 + rs, T, theta_scale) : rpos_ ? rpos_ : qsc_;
+      set_args(kp, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_, L.kc, L.vc,
+               cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
-      v4w_arg(k_attn_prep_, L);
-      run("attn_prep", k_attn_prep_, 2, gws, lws);
+      v4w_arg(kp, L);
+      run("attn_prep", kp, 2, gws, lws);
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float

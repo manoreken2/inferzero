@@ -7,7 +7,7 @@
 <meta name="description" content="How to split one model over several Intel Arc GPUs with inferzero, when it is faster, and how to turn on direct GPU-to-GPU copies (P2PDMA) on Linux for the best speed.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen, Gemma 4 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -59,12 +59,14 @@
         <tr><td>2 × Arc A770, Windows <small>Qwen3.8 27B, tg</small></td><td class="n">21.2</td><td class="n">16.2</td><td>Windows: every sum goes through host memory</td></tr>
         <tr><td>2 × Arc A770, Windows <small>Qwen3.6 35B-A3B, tg</small></td><td class="n">20.4</td><td class="n">28.3</td><td>the model does not fit one 16 GB card; on two, all of it does</td></tr>
         <tr><td>2 × Arc Pro B50, Linux <small>Qwen3.6 35B-A3B, tg</small></td><td class="n">46.8</td><td class="n">63-67</td><td>the same: the model fits only when split</td></tr>
+        <tr><td>2 × Arc Pro B60, Windows <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">45.5</td><td class="n">48.7-49.1</td><td>a MoE model reads little per token, so the sums weigh more; its 4K prompt gains more (471 -> 702 tok/s)</td></tr>
+        <tr><td>2 × Arc A770, Linux <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">38.6</td><td class="n">41.8</td><td>the same; the 4K prompt 704 -> 1,219 tok/s</td></tr>
       </tbody>
     </table></div>
-    <p class="note">Tokens per second. tg = generation, how fast the answer is written; pp = prompt processing, how fast the prompt is read. Every number, with its release and who measured it: <a href="results.html">results</a>.</p>
+    <p class="note">The Qwen4 rows: manoreken2's four B60s (<a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7431377155">#131</a>, release 2026.12.05.01) and zchef2k's two A770s (<a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a>, 2026.12.09.09), both with the sums through host memory. Two A770s with one card in a PCIe 3.0 x4 slot: Qwen4 generated 16.9 tok/s split by tensors and 42.0 split by layers (lact-lab, <a href="https://github.com/rizagp/inferzero/issues/151">#151</a>). Tokens per second. tg = generation, how fast the answer is written; pp = prompt processing, how fast the prompt is read. Every number, with its release and who measured it: <a href="results.html">results</a>.</p>
     <div class="grid" style="margin-top:16px">
       <div class="card"><h3>Worth splitting</h3><p>A model that does not fit on one card. And on Linux with direct copies (below), a model that does fit, for faster answers.</p></div>
-      <div class="card"><h3>Usually not</h3><p>On Windows with A-series cards, a model that fits one card: the drivers allow no direct copies between Arc cards, so the sums wait on host memory and two A770s can be slower than one (B60s still gain). And the prompt: it gains little from a second card yet.</p></div>
+      <div class="card"><h3>Usually not</h3><p>On Windows with A-series cards, a model that fits one card: the drivers allow no direct copies between Arc cards, so the sums wait on host memory and two A770s can be slower than one with a dense model (B60s still gain). A mixture-of-experts model that fits one card gains little in generation either.</p></div>
       <div class="card"><h3>A slow slot</h3><p>A card in a PCIe x4 slot (often a chipset slot) holds the pair back: one such setup read prompts at half of one card's speed. The split by layers (<code>--split layer</code>) needs far less traffic and does better there (2,075 against 1,149 tok/s on that pair).</p></div>
     </div>
   </div>
@@ -78,7 +80,8 @@
       <li><b>Linux launcher:</b> <code>./zero-launcher.sh --gpus 2</code>.</li>
       <li><b>Server or benchmark</b> (from the package folder; <code>bin\</code> on Windows): <code>./bin/serverz -m &lt;model.gguf&gt; --gpus 2</code>, or <code>./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128</code>.</li>
     </ul>
-    <p>Qwen models (dense, the 35B-A3B, Flash Next) and DeepSeek-V4.1-Flash split; a model that cannot be split loads on one GPU. Gemma 4 is not split yet, and drafting (MTP) is off on a split model. Several conversations at once (<code>--slots</code>) work split too.</p>
+    <p>Qwen models (dense, the Qwen3.6 35B-A3B, Qwen4 35B-A3B, Flash Next) and DeepSeek-V4.1-Flash split; a model that cannot be split (Gemma 4, Inkling 2) loads on one GPU. Several conversations at once (<code>--slots</code>) work split too. MTP drafting works on the split by tensors since 2026-12-10 (<code>--gpus N --mtp</code>): on three Pro B50s the 27B generates 40-44 % faster with 3 drafts, the same text as without drafting; MoE models gain less, or lose with 3 drafts (<a href="https://github.com/rizagp/inferzero/pull/160">#160</a>). DFlash2 drafting stays off on a split model.</p>
+    <p><b>Two ways to split.</b> By tensors (the default) cuts every layer over the cards and adds their results after each layer: the fast form for one request on matching cards with good links. By layers (<code>--split layer</code>, the launchers' "Multi-GPU by layers") gives each card whole layers and hands one row from card to card per token: generation runs at about one card's speed, but it needs far less traffic, so it suits slow links, cards of different kinds (a B60 and an A770 can share a model), and models too big for one card. Without <code>--tensor-split</code> it divides the layers by each GPU's free memory. Qwen4 and Flash Next run on it too since 2026-12-09; MTP drafting does not.</p>
   </div>
 </section>
 
@@ -102,9 +105,10 @@ zcat /proc/config.gz | grep P2PDMA            # if the first file is missing</pr
         <tr><td>Unraid 7.4.0, stock kernel</td><td>no: built without P2PDMA</td><td>2 × Pro B50 (<a href="https://github.com/rizagp/inferzero/issues/59">#59</a>)</td></tr>
         <tr><td>Unraid 7.4.0, kernel rebuilt with P2PDMA</td><td>yes</td><td>the same two B50s</td></tr>
         <tr><td>Windows 11</td><td>no: the driver reports no peer access</td><td>4 × Pro B60, 2 × A770</td></tr>
+        <tr><td>Fedora 44</td><td>yes, but direct sums reset the host on two A770s</td><td>2 × A770 (<a href="https://github.com/rizagp/inferzero/issues/156">#156</a>)</td></tr>
       </tbody>
     </table></div>
-    <p class="note">Other distributions have not been tested with two cards yet. The check above takes a second; please tell us what yours says.</p>
+    <p class="note">On Arc A-series cards the engine keeps the sums in host memory unless you set <code>ARC_TP_P2P=1</code>, because the first direct sums reset the whole host on two A770s under Linux (<a href="https://github.com/rizagp/inferzero/issues/156">#156</a>). Other distributions have not been tested with two cards yet. The check above takes a second; please tell us what yours says.</p>
   </div>
 </section>
 
@@ -120,7 +124,7 @@ scripts/config --enable PCI_P2PDMA
 make olddefconfig
 grep P2PDMA .config        # must still say =y</pre>
         If <code>olddefconfig</code> turned it off again, a setting it needs is off: P2PDMA needs <code>ZONE_DEVICE</code>, which needs memory hot-plug and hot-remove (<code>MEMORY_HOTPLUG</code>, <code>MEMORY_HOTREMOVE</code>). Enable those the same way, then build and install the kernel as your distribution documents, and reboot into it.</li>
-      <li><b>Unraid:</b> its stock kernel lacks it. catduckgnaf rebuilt the same kernel (6.18.60) with <code>CONFIG_PCI_P2PDMA=y</code>, and direct copies worked (<a href="https://github.com/rizagp/inferzero/issues/59">#59</a>). They now publish it as an <a href="https://github.com/catduckgnaf/unraid-p2p-kernel/releases/tag/v1.0.0">experimental Unraid P2P kernel</a>, with checksums. Its Intel-only variant has been boot-tested by its author; the variant with NVIDIA modules has not. It's still experimental, so keep a way back to the stock kernel.</li>
+      <li><b>Unraid:</b> its stock kernel lacks it. catduckgnaf rebuilt the same kernel (6.18.60) with <code>CONFIG_PCI_P2PDMA=y</code>, and direct copies worked (<a href="https://github.com/rizagp/inferzero/issues/59">#59</a>). Rebuilding it is the way, as in the step above; keep a way back to the stock kernel.</li>
     </ol>
   </div>
 </section>
@@ -161,7 +165,7 @@ ARC_TP_P2P=0 ./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128   # 
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.11.19.01</span><br>An independent project, not made or endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.11.02</span><br>An independent project, not made or endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>
 </footer>

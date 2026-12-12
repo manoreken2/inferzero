@@ -319,7 +319,9 @@ struct XCache {
   bool all_in_ok = false;
   bool all_in() {
     all_in_ok = false;
-    if (pf_.joinable() || NL <= 0) return false;  // (a prefetch still writing slots: the usual path)
+    // (a prefetch still writing slots: the usual path. Once joined, no barrier is owed for its copies, a cancelled
+    //  prompt's included: its thread ends only after list_wait(), and a failed one's experts left `where`)
+    if (pf_.joinable() || NL <= 0) return false;
     for (int l = 0; l < NL; ++l) {
       if (pool_of[l] < 0) continue;
       const Pool& P = pools[pool_of[l]];
@@ -331,7 +333,10 @@ struct XCache {
     return true;
   }
   // layer l runs without ensure() (all_in_ok): its experts are the ones shrink() keeps if a launch of its kernels
-  // runs out of memory, as ensure() would have left them (all of them: which ones the token chose is not read)
+  // runs out of memory, as ensure() would have left them (all of them: which ones the token chose is not read).
+  // used: the rows' experts, each row's counted, where ensure() counts one that several rows share once: the hit rate
+  // is 100 % either way, but the count of hits is higher, so the stats' "experts:" line cannot be compared between
+  // ARC_XALL=0 and 1, nor with logs from before 2026-12-12, for drafted or batched passes
   void skip_layer(int l, int used) {
     last_l = l;
     if (last_seen.size() != (size_t)NE || last_seen[0] != 2) last_seen.assign(NE, 2);  // (2: all, set by this)
@@ -532,6 +537,17 @@ struct XCache {
     if (l < 0 || l >= NL) throw std::runtime_error("expert cache: no table row for pinned layer " + std::to_string(l));
     pins_.push_back({l, base, rec});
     set_pin_row(pins_.back());
+  }
+  // the share of this GPU's experts that pools of `bytes` would have slots for (1: every expert)
+  double share_of(uint64_t bytes) const {
+    const xpools::Plan G = xpools::choose(lrec, nloc(), bytes);
+    int64_t have = 0, all = 0;
+    for (size_t p = 0; p < G.n.size(); ++p) {
+      const int64_t want = (int64_t)G.layers[p] * nloc();
+      have += std::min<int64_t>(G.n[p], want);
+      all += want;
+    }
+    return all > 0 ? (double)have / (double)all : 1.0;
   }
   int slots() const { int n = 0; for (auto& P : pools) n += P.n; return n; }
 

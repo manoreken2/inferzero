@@ -101,8 +101,12 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   const bool q2f = x.q2f, q2g = x.q2g;
   const int tm = T == 1 && !q2g ? 1 : q2f ? (T <= 4 ? 4 : 8) : hp.moe_std ? (T <= 8 ? tm_dec : tm_std) : 16, n = T * NU;
   x.tm = tm, x.n = n;
-  // the tile count is only known on the GPU: launch for the most tiles possible (extra work-groups exit)
-  x.max_tiles = tm == 1 ? (size_t)n : (size_t)(n + tm - 1) / tm + std::min(n, hp.n_expert);
+  // the tile count is only known on the GPU: launch for the most tiles possible (extra work-groups exit). A tile holds
+  // at least one slot, so never more than the slots: 4 rows of 8 experts 32, not 40 (2026-12-12)
+  const auto most_tiles = [&](int t) {
+    return std::min((size_t)n, (size_t)(n + t - 1) / t + std::min(n, hp.n_expert));
+  };
+  x.max_tiles = most_tiles(tm);
   // (rows per sub-group: the kind's entry, zero/gemm/kind_defaults.h (a Data Center GPU Max 4 and 8); the down
   //  projection's 512-wide rows: 4 per sub-group in generation, 5.1 -> 4.0 ms per token, 1 for prompts)
   static const int gr_gu_e = getenv("ARC_MOE_GR_GU") ? std::clamp(atoi(getenv("ARC_MOE_GR_GU")), 1, 8) : 0,
@@ -120,8 +124,16 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   static const int rl_gu_e = getenv("ARC_MOE_RL_GU") ? std::clamp(atoi(getenv("ARC_MOE_RL_GU")), 1, 8) : 0,
                    rl_dn_e = getenv("ARC_MOE_RL_DN") ? std::clamp(atoi(getenv("ARC_MOE_RL_DN")), 1, 8) : 0;
   // (the HC models' own where the kind sets them: GpuDefaults::moe_hc_rl_gu_1p (one pass, the fast mode) and
-  //  moe_hc_rl_dn)
-  const int rl_gu_d = hc1 && !q2_ && gd.moe_hc_rl_gu_1p ? gd.moe_hc_rl_gu_1p : gd.moe_rl_gu;
+  //  moe_hc_rl_dn). The gate / up one for every type on the cards whose thread count its smaller grid still fills
+  //  (moe_hc_rl_gu_any: 1,280 threads or fewer, the numbers there); on a larger one (a B70) only where gate and up
+  //  both stage a codebook (moe_stage's GRID_OFF: the IQ1 / IQ2 / IQ3 types, unmeasured there): the other types
+  //  measured slower with it, a B70's UD-Q4_K_XL tg128 100.4 -> 94.5 tok/s (#122). ARC_MOE_RL_GU=n for any type)
+  const auto codebook = [](uint32_t t) {
+    return t == GGML_IQ1_S || t == GGML_IQ1_M || t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S ||
+           t == GGML_IQ3_XXS || t == GGML_IQ3_S;
+  };
+  const bool rl_gu_type = gd.moe_hc_rl_gu_any || (codebook(L.ex_type[0]) && codebook(L.ex_type[1]));
+  const int rl_gu_d = hc1 && !q2_ && gd.moe_hc_rl_gu_1p && rl_gu_type ? gd.moe_hc_rl_gu_1p : gd.moe_rl_gu;
   const int rl_dn_d = hc1 && gd.moe_hc_rl_dn ? gd.moe_hc_rl_dn : gd.moe_rl_dn;
   x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : 1;
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
@@ -402,7 +414,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                     (rgx_part(L, 0) || rgx_part(L, 1) || rgx_part(L, 2))
                 ? rg_tm
                 : 16;
-  x.rg_max_tiles = x.rg_tm == 16 ? x.max_tiles : (size_t)(n + x.rg_tm - 1) / x.rg_tm + std::min(n, hp.n_expert);
+  x.rg_max_tiles = most_tiles(x.rg_tm);
   // (moe_gemm: ARC_MOE_CG / ARC_MOE_WY: sub-groups per work-group along the columns / the tiles, default 1 x 1 (the
   //  kind's entry: a Data Center GPU Max CG 4); the same sums in the same order whatever the shape. At most 32
   //  sub-groups per work-group: CG 1 / 2 / 4, WY up to 32 / CG; self audit 2026-11-08)

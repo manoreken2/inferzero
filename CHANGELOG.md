@@ -94,6 +94,94 @@
     are the ones of before.
   - Images need one GPU (`--gpus 1`): as for every model, a split model runs text only (until the 2026-12-11
     entry above: DeepSeek-V4.1 reads images on the tensor split too).
+## 2026-12-12, after 2026.12.12.02 (unreleased)
+
+- **The server reads long prompts of Mixture-of-Experts models layer by layer when at most half of the experts fit in
+  the GPU's cache**, so each missing expert is read once for up to 8,192 tokens, not once a chunk. The same output bit
+  for bit. On a laptop with a 4 GB cache, a 13,800-token prompt on Qwen4: 40.7 -> 35.9 s. `runz` did this already: on
+  two B580s it gained 14-94 %. With `--slots` above 1 nothing changes. `ARC_PROMPT_LAYERS=0/1`: off, or on everywhere.
+- **Where prompts go chunk by chunk, the server no longer makes a 0.14-0.59 GiB buffer it never used**: the room goes to
+  the expert cache or the context.
+- **Mixture-of-experts models, passes of 2-8 rows (`--mtp`, several conversations) and prompt chunks under ~35 tokens:
+  the experts' launches no longer cover more tiles than there can be** (4 rows: 32, not 40). The same output bit for
+  bit; no speed change on a 125H, discrete cards not measured.
+- **For owners of discrete cards: `bin\tile_probe`** times what the work-groups without a tile cost in those launches. No
+  model needed, under a minute.
+
+## 2026-12-12: released as 2026.12.12.02
+
+- **Mixture-of-experts models that fit in the GPU's cache: fewer waits with `--mtp` and with several conversations.**
+  Checking drafts, or a step of 2-8 conversations, waited for the GPU once a layer to learn which experts it needs,
+  though every one was already there. Those waits are gone, as they were for plain generation. The 35B with `--mtp` on
+  a 125H: 14.4 -> 3.8 waits a token; its speed moved less than runs differ there. Discrete cards are not measured yet.
+  The same output bit for bit; a model partly cached runs as before. `ARC_XALL=0` turns it off.
+
+- **`--prof-gen` with `--mtp`: a drafted step's GPU time by part.** A second table after the usual one gives each
+  kernel's time, launches and bytes a step in drafting, verification and roll-back. The number of drafted steps and the
+  verification passes' rows are printed too, and with `ARC_LAUNCH_STATS=1` each part's launches and host waits. It
+  needs a text or token prompt: `--bench-pp`'s generation never drafts. `ARC_XPLACE=2` now says whether the MTP block
+  comes from the model file or its own, and reads its experts where they have a buffer of their own, which no check
+  did. Logging only.
+
+- **Two or more identical Arc cards: a model on one GPU now runs on the card with the faster link.** It ran on the
+  driver's first card, also when that one sat in a slow slot. On two A770s (PCIe 3.0 x4 and 4.0 x16) a 9B loads in 3.0
+  instead of 5.6 s and generates 51.6 instead of 48.8 tok/s, the same output bit for bit (lact-lab, #162). The start
+  says which card is used. Your own choice still comes first: `ARC_GPU_ORDER=0` is the driver's first card, `1` its
+  second; in the launcher Advanced > GPU order, on Linux `--gpu-order`. Different cards keep the driver's order.
+
+- **Arc Pro B60 and the other B-series cards up to 1,280 threads (B580, B570, Pro B50 / B65): Qwen4 and Flash Next's
+  fast mode back to its faster form on every file.** 2026.12.12.01 took the one-token experts' gate / up form (row
+  groups of 4) away from files with Q4_K / Q5_K / IQ4_XS experts, because a B70 was slower with it. A B60 is faster
+  with it on the same Qwen4 UD-Q4_K_XL: 73.2 against 72.3 tok/s (skipzx-lab, #122). It is the card's size that
+  decides, not the weight type: cards of the B60's size and smaller have it for every type again (only the B60 is
+  measured), a B70 only for the codebook types (IQ1 / IQ2 / IQ3), not measured there yet. The same output bit for bit.
+  `ARC_MOE_RL_GU=1` / `=4` still force either.
+
+- **Arc A770 / A750: dense models generate ~1 % faster.** The 27B on two A770s: 22.80 -> 23.06 tok/s (lact-lab,
+  Windows) and 22.52 -> 22.80 (skipzx-lab, Linux), measured with `ARC_GVROWS=2`, now the default there for dense
+  models' single tokens (a drafter's verification passes keep their form). The same output bit for bit.
+
+- **Arc 140T / 130T: faster generation.** The one-token matrix products use 256 registers a thread. Measured with
+  `ARC_GEMV_GRF=256`: Qwen4 in the fast mode +2.8 % on UD-Q4_K_XL (pengsolaris) and about +10 % on UD-IQ4_XS (tof06),
+  the 27B about +5 % (tof06). The same output bit for bit. `ARC_GEMV_GRF=128` gives the old form.
+
+- **Arc A-series and B-series: Qwen models generate 1-3 % faster.** The rotary angles are now computed once a pass
+  there by default (`ARC_ROPE_TAB`, opt-in in 2026.12.12.01). The 27B on an A770: 22.6 -> 23.2 tok/s (lact-lab);
+  Qwen4 in the precise mode on a Pro B60: 65.6 -> 66.3 (MaineTim). The other cards of both series are not measured.
+  The same output bit for bit; 2 MB more GPU memory at a chunk of 8,192. `ARC_ROPE_TAB=0` turns it off.
+
+- **Opt-in: `ARC_HC_DOWN_WAVE=1`, for Qwen4 on an Arc Pro B70.** One of Qwen4's mixer steps started 2,176 GPU threads
+  a launch where a B70 has 2,048, so a few ran after the others. With the switch the same work fits in 2,048. The same
+  output bit for bit. Not measured on a B70 yet (#122).
+
+## 2026-12-12: released as 2026.12.12.01
+
+- **Opt-in: `ARC_ROPE_TAB=1`, the Qwen models' rotary angles computed once a pass** instead of in every attention
+  layer. The same output bit for bit. On a Core Ultra 5 125H the step before each layer's attention takes a third of
+  the time, too small a part there to show in the speed. Meant for the Arc A770, where that step is slow; not measured
+  there yet.
+
+- **Arc B-series: Qwen4 and Flash Next in the fast mode no longer slower on Q4_K / Q5_K experts.** The one-token
+  experts' gate / up form chosen on 2026-12-10 (row groups of 4) now applies only where the experts use a codebook
+  (the IQ1 / IQ2 / IQ3 types, as in the GSQ files the B60s measured it on). On a B70 with Qwen4 UD-Q4_K_XL it made
+  generation slower, 100.4 -> 94.5 tok/s (#122). Other files get the form from before 2026-12-10; the output is the
+  same bit for bit with either. `ARC_MOE_RL_GU=4` still forces it for any type.
+
+- **Arc A770 / A750 (and any GPU whose driver spills it): a smaller form of the 27B's prompt GEMM against a spill.**
+  An A770's driver printed "kernel gemm spills 256 bytes per thread" on every 27B prompt (lact-lab, #125). The engine
+  now rebuilds that kernel at 8 tokens a step instead of 16 when the driver reports a spill, as it already did for
+  another GEMM form. The same output bit for bit; drivers that do not spill it keep the build they had.
+  It does not help on that card: the smaller form spills there too and the engine keeps the first one (2026-12-12).
+
+- **Qwen4 35B-A3B from ISTA-DASLab's GSQ-RCO files: ~1 GB less GPU memory, and ~1 GB less read for every generated
+  token.** 160 of the model's matrices (its hyper-connection mixers) are 8-bit in the file, but were loaded as 32-bit
+  floats in both modes. They are now used as the file has them. On an Arc Pro B60 they took 43 % of a 4K prompt's time
+  and about a third of each generated token's in the fast mode. Measured on a B60 (MaineTim, #121): the 4K prompt 1,613 ->
+  2,380 tok/s fast and 938 -> 1,170 precise, generation after it 61.5 -> 72.8 and 51.2 -> 60.4 tok/s. Other
+  files, Unsloth's included, already loaded them as 8-bit: unchanged, bit for bit. With the GSQ-RCO
+  files the answers can differ slightly: in generation on every GPU, and in prompts on the GPUs that run the mixers in
+  8-bit. Accuracy against a 32-bit reference is no worse than with the 32-bit mixers within the noise (precise mode
+  under 0.015 on prose, code and USAGE).
 
 ## 2026-12-11: released as 2026.12.11.02
 

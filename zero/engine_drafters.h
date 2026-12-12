@@ -545,6 +545,7 @@
   // gated-attention layer and the FFN (own KV cache). With `logits`, the shared head on the last row -> logits_.
   void mtp_rows(const int* toks, cl_mem hsrc, int n, int p0, bool logits, cl_mem hout = nullptr) {
     MtpDims mtp_dims(*this);  // (a split: GPU 0's whole-shape layer; see engine_tp_shard.h)
+    const PartScope part(*this, kDraft);
     if (hp.hc) return mtp_rows_hc(toks, hsrc, n, p0, logits, hout);
     const int E = hp.n_embd;
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
@@ -891,6 +892,7 @@
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
+    const PartScope part(*this, kDraft);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
@@ -979,6 +981,7 @@
   // verify_done() can drop rejected drafts.
   const std::vector<float>& verify(int tok, const std::vector<int>& drafts) {
     TP_MIRROR(verify(tok, drafts), TpMirror::kSpecLogits, 1 + (int)drafts.size());
+    const PartScope part(*this, kVerify);
     deferred_ = false;  // (engine_compact.h)
     if (dsp_) return dsp_verify(tok, drafts);
     const int T = 1 + (int)drafts.size();
@@ -1011,6 +1014,7 @@
   // The first `accepted` drafts of the last verify() turned out right; the rest are dropped.
   void verify_done(int accepted) {
     TP_MIRROR(verify_done(accepted), TpMirror::kNone, 0);
+    const PartScope part(*this, kSettle);
     if (dsp_) return dsp_verify_done(accepted);
     const size_t E4 = mtp_hw() * 4;  // (h rows: Flash Next hc * E)
     const cl_mem dfl_src = vrows_ ? dfl_vrows_ : nullptr;  // (a batched pass: the slot's own copy of its rows)

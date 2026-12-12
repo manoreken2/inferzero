@@ -202,6 +202,7 @@ GEN=(
   "ARC_GEMV_PF|0 1|0 1"                    # all rows' reads issued first
   "ARC_GEMV_SMALL_WG|0 1|0 1"              # small matrices' work-groups
   "ARC_GEMV_GU|0 1|0 1"                    # gate + up in one launch
+  "ARC_ROPE_TAB|0 1|0 1"                   # the rotary angles from one table a pass
   "ARC_GV_IQ3S|0 1|0 1"                    # IQ3_S through gemv_v
   "ARC_IQ3S_TILE|0 1|0 1"                  # IQ3_S repacked as planes at load
   "ARC_WIDE_ROWS|0 1|0 1"                  # row kernels over many work-groups

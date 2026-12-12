@@ -113,7 +113,6 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Output:** the same, bit for bit.
 - **Measured:** a code edit on the laptop with --mtp: the 27B 17.5 -> 22.1 tok/s, the 4B 42.0 -> 58.5; summaries unchanged.
 - **Note:** without --mtp since 2026-12-10 (#127): useful where MTP drafting is slower than none.
-- **Works with:** on its own, or with `--mtp`.
 - **More:** [CHANGELOG.md](../CHANGELOG.md), experimental.
 
 ## Drafts from the common tokens (English and code) (`ARC_MTP_VOCAB=32768`)
@@ -156,8 +155,8 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Best for:** multi-gpu, dense.
 - **Cost:** about one card's speed for one request (a token visits each GPU in turn).
 - **Output:** the same, bit for bit.
-- **Measured:** bit for bit against one GPU (ARC_TP_SIM, the 4B and 27B, 2 and 3 GPUs); an A770 pair not measured yet.
-- **Note:** needs --gpus 2 or more; Qwen dense only; no --mtp, images, saved prompts or sessions yet.
+- **Measured:** bit for bit against one GPU (ARC_TP_SIM, the 4B and 27B, 2 and 3 GPUs); two A770s, one in a PCIe 3.0 x4 slot: Qwen4 generation 16.9 tok/s on the tensor split, 42.0 by layers (lact-lab, #151, 2026-12-10).
+- **Note:** needs --gpus 2 or more; Qwen dense, standard MoE, Flash Next and Qwen4 models (not Gemma 4, DeepSeek or Inkling 2); no --mtp, images, saved prompts or sessions yet.
 - **Works with:** needs `--gpus 2` or more; not with Multi-GPU sums; not with Attention: sparse (on) or full (off); not with Attention by kv-head (3+ GPUs).
 - **More:** [docs/multi-gpu.md](multi-gpu.md), experimental.
 

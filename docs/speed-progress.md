@@ -1,7 +1,8 @@
-# arcinferzero speed progress
+# inferzero speed progress
 
-One file that tracks the speed of arcinferzero over time on the same laptop (Core Ultra 5 125H, Arc Xe-LPG 112 EU, no
-XMX, DP4a, ~75 GB/s, 32 GB LPDDR5x-6400, Windows 11). The newest measurements come first; each dated section keeps
+One file that tracks the speed of inferzero (named arcinferzero until 2026-11-10) over time, first on the same laptop
+(Core Ultra 5 125H, Arc Xe-LPG 112 EU, no XMX, DP4a, ~75 GB/s, 32 GB LPDDR5x-6400, Windows 11), and since November
+also on users' discrete Arc cards and other Intel GPUs (each number names its card). The newest measurements come first; each dated section keeps
 what was measured then; where a later change overturned a statement, a **Later:** note says so. Add a new dated
 section at the top when the speed changes, and update "Where it stands" in [before-after.md](before-after.md).
 The story behind the numbers: [review.md](review.md); what helped and what did not: [lessons-intel-arc-igpu.md](lessons-intel-arc-igpu.md).
@@ -12,6 +13,156 @@ The current numbers for every model are in one place: [before-after.md](before-a
 ("Where it stands"). In short (24 Oct; 25 Oct: the 27B with `--npu on` +13-15 % on prompts of 2K-34K): 35B UD-IQ4_XS prompt 604 tok/s (32K), generation 20.6 tok/s; 27B prompt
 ~135 tok/s (4K), generation 4.9 tok/s; Flash Next prompt ~164 tok/s (4K), generation 6-7 tok/s; Gemma 4 26B-A4B
 prompt 252 tok/s (4K), generation ~25 tok/s with its drafter; Gemma 4 E4B 724 tok/s (4K), 32 tok/s. The sections below keep what was measured on each date.
+Newer laptop numbers for every model (2026-11-09, `bench/website_bench.ps1`) are in the README's "Results at a
+glance"; users' cards in the README's "Discrete Arc GPUs".
+
+The sections from 3 November on are short: each line names the date, the GPU, the model, what was measured and
+whether the change is a default or opt-in. Their measurements and checks are in [before-after.md](before-after.md)
+and the [CHANGELOG](../CHANGELOG.md). "tg" is generation, "pp4096" a 4,096-token prompt; tok/s throughout.
+
+## 2026-12-07 to 12-11: Qwen4 35B-A3B on every kind of GPU
+
+- **12-07, the laptop (125H), Qwen4 35B-A3B, tg128 after a 4K prompt:** the hyper-connection mixers' down rows kept
+  as Q8_0, precise 11.8 -> 13.2-13.8, fast 12.9 -> 15.4; then their up rows as int8 with Q6_K's scales, precise
+  13.3 -> 15.3, fast 15.5 -> 18.3 (the logits bit for bit). On a Pro B60 (MaineTim): tg128 44.6 -> 52.2. Default.
+- **12-07, Qwen4 mixer forms (`ARC_HC_UPQSG`, `ARC_HC_UPN`, `ARC_HC_RINV`) made default:** a B390 14.7 -> 20.3 tok/s
+  generation; the laptop 15.54 -> 16.25.
+- **12-08, Pro B60, Qwen4 35B-A3B UD-IQ4_XS, precise pp4096:** 447 -> 1,110 (2.5x, A B B A) with `ARC_MOE_RG_KQ`,
+  `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` and `ARC_HC_W8` on by default on the B-series; a B390 (Xe3) 276 -> 497 with
+  `ARC_MOE_RG_KQ` and `ARC_HC_W8` (one order only). Default.
+- **12-08, the laptop (125H), Qwen4 precise pp4096:** `ARC_MOE_Q2_GEMM` 238 -> 279; the attention form `vb` 272 ->
+  287. Default on Meteor Lake.
+- **12-08, Arc 140T, Qwen4 precise pp4096:** 177.2 / 178.9 -> 196.9 / 197.7 (`ARC_HC_W8`, `ARC_MOE_Q2_GEMM`, `vb`).
+  Default.
+- **12-09, Arc 140T on Linux, Qwen4 35B-A3B:** kernels sent in recorded lists of 64 (`ARC_BATCH=64`), tg 14.1 ->
+  21.2, a 512-token prompt +7 %; `ARC_MOE_RG_KQ`, precise pp4096 203 -> 319. Default on the 140T / 130T.
+- **12-09, Lunar Lake (Arc 140V), Qwen4 35B-A3B UD-IQ4_XS, precise pp4096:** 147.0 -> 304.2 (`ARC_MOE_RG_KQ` and
+  `ARC_HC_W8`). Default.
+- **12-09, Pro B60 / B580, Qwen3.8 27B pp4096:** the XMX prompt GEMM forms that spilled built with 256 registers, B60
+  2,015 -> 2,064, B580 1,995 -> 2,032. Default.
+- **12-09, the laptop (125H), Qwen4 tg:** `ARC_HC_LFUSE`, precise 15.83 -> 16.79, fast 17.54 -> 18.63. Default.
+- **12-09, the server, Qwen4 35B on the laptop:** prompt checkpoints in host RAM (`ARC_PROMPT_CKPT_GB`, default 1):
+  a 10K-token system prompt and a growing user message, the sixth request answered after 9.0 s instead of 31.8 s.
+  Default.
+- **12-10, Arc A770, Qwen4 35B-A3B UD-IQ4_XS, precise:** pp4096 809.8 -> 959.1, tg 34.6 -> 36.7 (`ARC_HC_W8`,
+  `ARC_MOE_Q2_GEMM`, `ARC_MOE_Q2F_GRF=fit`). Default on Alchemist.
+- **12-10, Arc A770, streamed experts:** the split of cached and missing experts off (`ARC_XSPLIT`), Qwen4 35B
+  precise (87 % cached) 24.97 -> 28.21, Tiel-Coder 35B-A3B (67 %) 17.20 -> 19.30; the copy engine for expert copies
+  (`ARC_XCOPY`), Tiel-Coder 19.25 -> 21.10. Default on Alchemist / on discrete cards with a copy engine.
+- **12-10, B580 / Pro B60, Qwen4 35B-A3B, tg with experts streamed from RAM:** the CPU computing the missed experts
+  (`ARC_XCPU`) was slower, B580 41.3 with it against 56.9 without, a B60 with an 8 GB cache 44.45 against 54.68; now
+  off by default on the B-series except for Flash Next.
+- **12-10, 3 Pro B50s, MTP drafting on the tensor split (`--gpus 3 --mtp`, new):** Qwen3.8 27B IQ3_S code edit
+  +43.7 %; Ornith 35B-A3B -14.5 % at 3 drafts, 82.0 -> 96.6 at `--mtp-drafts 1`. Opt-in (`--mtp`).
+- **12-10, 2 A770s (one in a PCIe 3.0 x4 slot), Qwen4 by layers (`--split layer`, new for Qwen4 / Flash Next):** tg
+  16.9 -> 42.0 against the tensor split.
+- **12-10, the laptop, Qwen4 precise with 4 slots:** batched steps, 1.73-1.80x the total speed of one slot. Default.
+- **12-11, Arc A770, Qwen4 35B-A3B precise:** the one-token attention at one sub-group a work-group (`fz=1`), tg
+  37.7 -> 38.6 after 512, 35.6 -> 36.6 after 4K (bit for bit). Default on Alchemist.
+- **12-11, the laptop (125H), Qwen4 35B-A3B precise:** the same `fz=1`, tg 14.94 -> 15.33 after a 32K prompt (the
+  attention 28 % shorter). Default on Xe-LPG (not the 140T).
+
+## 2026-11-27 to 12-06: Inkling 2 Mini, memory tiers, the shared GEMM layer
+
+- **11-27, the laptop (125H), Qwen3.5 9B UD-Q4_K_XL:** Q5_K weights decoded for prompts 3.5-3.8x faster (149 ->
+  39-43 ms per 4K prompt). Default.
+- **11-27, 4 Pro B60s with 1 TB of RAM, DeepSeek-V4.1-Flash:** the expert file through the OS file cache
+  (`ARC_XBUF=1`), 8K prompt 63-64 -> 96, generation 16.3-16.5 -> 15.8-15.9. Decided at load since 2026.11.27.02.
+- **11-30, Arc 140T, Qwen3.8 27B IQ3_S:** `ARC_140T_BIG` made default, pp4096 405.0 -> 469.9, pp512 247.8 -> 268.8
+  (PascalSoftwares, Windows); a 285H on Linux 329.6 -> 357.7.
+- **12-01, the laptop (125H), Inkling 2 Mini UD-IQ4_XS:** `ARC_INK_DOWN_TILE` pp512 67 -> 95, pp4096 45 -> 56;
+  `ARC_INK_ATTN_PP` pp512 102 -> 129, pp4096 60 -> 109; `ARC_INK_ATTN_DEC` tg after 16,384 tokens 5.2 -> 8.1. Default
+  on iGPUs.
+- **12-02, the laptop, Inkling 2 Mini:** 4,096-token chunks with the expert GEMM, a 4,096-token prompt 128-130 ->
+  197-202, 32,768 tokens 54-64 -> 75-80. Default on iGPUs.
+- **12-02, Arc A770, Inkling 2 Mini:** six switches made default, UD-IQ4_XS pp4096 252.4 -> 835.6 and tg128 10.67 ->
+  18.46 (lact-lab); GSQ-RCO IQ3_S 312.9 -> 868.0 and 11.84 -> 23.62 (casteng).
+- **12-02, Pro B70 on Linux, Inkling 2 Mini Q4_K:** four switches made default, pp4096 448 -> 1,062, tg128 17.3 ->
+  39.4; after a 32K prompt 527 / 29.8.
+- **12-02, 3 Pro B50s on Linux, Qwen3.6 35B-A3B UD-IQ4_XS:** attention by kv-head (`ARC_TP_ATT_KVSPLIT=1`), 64K
+  prompt 1,657-1,665 -> 1,852, 4K prompt 2,159-2,163 -> 2,078-2,092. Opt-in (the same top token 97.8 %).
+- **12-02, the server:** the tool-call constraint check 4-41x faster on the CPU (6,254 -> 153 ms in one case).
+  Default.
+- **12-03, the laptop, Qwen3.5 9B:** runz keeps the decoded weights resident where they fit, pp512 295 -> 495, pp4096
+  unchanged. Default.
+- **12-04, B580 12 GB, Qwen3.6 35B-A3B Q3_K_M:** the RAM tier holds the experts the GPU's cache does not
+  (`ARC_XTIER_COMP`), the SSD read over 35 requests 815 -> 215 GB, generation median 23.5 -> 41.0 tok/s (45.0 with
+  `--expert-ram-gb 7.5`); another B580 with Inkling 2 Mini Q4_K_M 6.19 -> 12.23. Default.
+- **12-06, the laptop (125H), Qwen3.6 35B-A3B, 32K prompt:** the attention's `k4` form 665.1 / 662.8 -> 675.1 /
+  673.9. Default on Meteor Lake.
+
+## 2026-11-18 to 11-26: Alchemist's GEMM plan, the B60's own tile, Flash Next precise by default
+
+- **11-18, Arc A770 on Windows, Qwen3.8 27B, tg (`--bench-pp 128 --n 64`):** kernels sent in recorded lists
+  (`ARC_BATCH=64`), 12.67 -> 21.58 (hansong80) and 14.33 -> 22.66 (TheUniKian); the 35B-A3B 24.87 -> 42.00. Default on
+  Alchemist.
+- **11-18, Arc A770, Qwen3.5 4B pp4096:** the 140T's preset for small models, 3,600 -> 4,821. The 27B's pp4096 with
+  H8 split-K 17: 1,150 -> 1,223. Default.
+- **11-18, Pro B70, Qwen3.8 27B pp4096:** `ARC_H8_NORM`, 2,890 -> 2,972. Default on discrete cards.
+- **11-19, Arc B580 12 GB, Qwen3.8 27B, tg:** the weights kept in RAM computed by the CPU (`ARC_HOST_CPU`), 0.49 GiB
+  in RAM 7.11 -> 13.70, the default room 4.54 -> 11.88. Default on discrete cards.
+- **11-19, the laptop, Flash Next:** BF16 mixer rows by default, KL on 160 code tokens 0.0153 -> 0.0046; a 2,048-token
+  prompt 138 -> 116 tok/s.
+- **11-20, Pro B60 on PCIe 3.0 x8, Flash Next IQ3_S, tg:** CPU experts (`ARC_XCPU`) 22.66 / 22.59 / 22.25 -> 26.33 /
+  26.34 / 26.11. Default on the B-series (for Flash Next only since 12-10).
+- **11-20, Pro B70, Flash Next:** 4,096-token chunks, 4K / 16K prompts 1,150 / 1,110 -> 1,257 / 1,216.
+- **11-21, Pro B60 (skipzx-lab), Qwen3.8 27B:** its own 64 x 32 prompt tile, 512 / 4K / 32K 1,109.9 / 1,872.5 /
+  1,619.3 -> 1,171.8 / 1,954.2 / 1,680.0. Default on the B60's die (B60 / B580 / B50).
+- **11-21, Arc A770 (150 W), Qwen3.8 27B IQ3_S:** the 32 x 32 local-memory tile, 4K 1,286.0 -> 1,488.4, 16K 1,191.6
+  -> 1,358.1; `ARC_GEMM_XW_PTR`, 4K 1,432 -> 1,528. Default on Alchemist.
+- **11-21, Qwen3.8 27B with MTP on a real coding prompt:** an A770 22.4 -> 48.6, a B60 23.3 -> 54.3 (plain ->
+  drafting).
+- **11-21, Data Center GPU Max 1550 (one stack):** its own defaults, the 27B tg 27.77 -> 29.70, pp4096 2,645 -> 2,910;
+  the 35B-A3B tg 81.6 -> 88.0, pp4096 4,665 -> 5,138.
+- **11-22, Arc B390, Qwen3.6 35B-A3B (all experts on the GPU), 16K prompt:** 8,192-token chunks under `--ctx auto`,
+  1,362-1,411 -> 1,659. Default.
+- **11-22, Pro B60 on Linux with compute runtime 26.40, Qwen3.8 27B pp4096:** the lean GEMM loop
+  (`ARC_GEMM_XW_PFL=1`), 1,946.3-1,949.4 -> 1,984.6-1,991.8 (skipzx-lab). Default there.
+- **11-22, Flash Next, precise mode made the default:** KL on 480 markdown tokens 0.0033 (fast 0.0415); on the
+  laptop a 3,584-token prompt 74.8 tok/s against the fast mode's 127.7.
+- **11-23, Arc A770 on Linux, Qwen3.8 27B pp4096:** the split DPAS (`ARC_GEMM_XW_DPASW`), 1,703.7-1,715.0 -> 1,774.4 /
+  1,772.1. Default on Alchemist.
+- **11-23, the laptop, Qwen3.5 4B Q4_1:** Q4_1 / Q5_0 / Q8_1 read by the GPU as they are, GPU memory 7.95 -> 6.60
+  GiB, tg 15.2 -> 22.2. Default.
+- **11-24, Pro B60, Inkling 2 Mini UD-Q4_K_XL, tg:** NVFP4 experts read exactly per 16, 11.40 -> 20.22; then read
+  into registers, 20.24 -> 21.73. Default.
+- **11-26, the laptop (125H), Qwen3.5 4B / 9B:** H8 prompt GEMMs, 4B pp4096 841-867 -> 852-896, 9B 455-461 ->
+  462-476 (short prompts slower), the 4B's KL 0.0122 -> 0.0017. Default on Xe-LPG.
+
+## 2026-11-03 to 11-17: discrete cards' first defaults
+
+- **11-03, Pro B60, Qwen3.8 27B with MTP:** 128 registers for the 2-8-token GEMV, 43.3 -> 47.1. Default on discrete
+  cards.
+- **11-06, Pro B60, Qwen3.8 27B prompt:** 2D block loads, 608 -> 763. Default on discrete cards.
+- **11-08, Pro B60, Qwen3.8 27B:** H8 with `ARC_GEMM_CG=4`, 512 / 4K / 16K prompts 615 -> 677, 766 -> 1,024, 706 ->
+  937. Default on discrete cards.
+- **11-09, Pro B60, Qwen3.6 35B-A3B, tg:** `ARC_XALL`, 78.77 -> 88.05. Default on discrete cards.
+- **11-10, Pro B60, 64K prompts:** the prompt attention on XMX (`ARC_ATTN_XMX`), the 35B-A3B 1,808 -> 1,993. Default
+  on discrete cards.
+- **11-11, Arc 140T, Qwen3.8 27B:** `gemm_xw8`, 512 / 4K / 16K prompts 147.6 / 214.1 / 205.4 -> 204.9 / 298.6 /
+  283.1. Default on the 140T.
+- **11-12, Pro B60s, Qwen3.8 27B pp4096 split over GPUs:** the pipelined sums (`ARC_TP_PIPE`), 2 cards 1,298.9 ->
+  1,368.8, 4 cards 1,629.6 -> 1,734.0. Default. One B60, the 35B-A3B tg: `ARC_GEMV_SMALL_WG` off 55.85 -> 80.35,
+  `ARC_GEMV_PF` for MoE 79.93 -> 88.91.
+- **11-13, Pro B60, Qwen3.8 27B:** `ARC_GEMM_XW`, 512 / 4K / 16K prompts 691.1 / 1,066.5 / 978.9 -> 716.8 / 1,291.7 /
+  1,169.5. Default on discrete cards.
+- **11-14, Pro B60, Qwen3.8 27B:** the weight prefetch (`ARC_GEMM_XW_PF=1`, `PFD=1`), 4K 1,321.7 -> 1,529.0. Default
+  on 16-lane XMX. Two B60s on Linux: direct GPU-to-GPU sums, 4K prompt 1,442.2 -> 1,625.2 (best runs), tg 36.07 ->
+  37.82.
+- **11-14, the laptop, Flash Next precise mode repaired (PR #21):** KL on 160 code tokens 0.00455 / 0.02056 ->
+  0.00173 / 0.00221 (prompt / generation), precise tg 5.39 -> 6.88. Opt-in then (default since 11-22).
+- **11-15, Pro B70, Qwen3.8 27B, 64K prompt:** flash attention for prompts (`attn_fx`, PR #29), 1,284 -> 1,943.
+  Default on discrete 16-lane XMX.
+- **11-16, Pro B70, Qwen3.8 27B pp4096:** resident decoded weights (`ARC_W8_PARTIAL_GB=auto`), 2,490 -> 2,694; GEMV
+  rows from the thread count, tg 32.3 -> 35.2. Default on discrete cards.
+- **11-16, Arc B390, 65K prompts:** the prompt attention on XMX, the 4B 950.1 -> 1,079.3, the 27B 205.7 -> 215.4, the
+  35B 794.9 -> 903.9. Default on iGPUs with 16-lane XMX.
+- **11-16, 4 Pro B60s, DeepSeek-V4.1-Flash UD-Q8_K_XL:** 32 GiB of experts per GPU kept in RAM, a 512-token prompt
+  14.4 -> 23.9, tg 3.55 -> 9.25. Default.
+- **11-17, Pro B70 on Linux, Qwen3.8 27B IQ3_S pp4096:** the 2D GEMM with its prefetch, 2,768.1 -> 2,896.7. Default on
+  the B-series. Flash Next pp4096 with `ARC_MOE_GEMM_PAD=1`: 1,182 -> 1,414.
+- **11-17, Arc B390, Qwen3.8 27B IQ3_S pp4096:** H8 on the wide-tile XMX GEMM, flash attention and 16 GB of resident
+  decoded weights, 258-268 -> 583-592 (KL 0.00175). Default.
 
 ## 2026-10-25: the NPU next to the GPU for prompts (`--npu on`)
 

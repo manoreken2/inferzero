@@ -83,6 +83,18 @@
                       "and kv head instead of %zu)\n", kv_pos_bytes(), 2 * (size_t)hp.head_dim + 8);
     }
     k_attn_prep_ = kernel("ops", sb_opt(256) + v4r_opt(), "attn_prep");
+    // (ARC_ROPE_TAB=1 / 0, else the kind's, gemm::GpuDefaults::rope_tab: the rotary angles from one table a pass,
+    //  qrope_table, in place of every layer's own cos / sin / pow; bit-identical. Not for a batched pass's rows or an
+    //  image's, which have their own positions. Only where n_rot is a multiple of 32 up to 256: attn_prep -DROPE_TAB
+    //  reads a lane's 16 pairs as one run of the table's row, which must not wrap past n_rot / 2 as the old path's e
+    //  % half_rot does; a file with another rope.dimension_count keeps the old path. Every Qwen file known has 64)
+    static const int rope_env = getenv("ARC_ROPE_TAB") ? (atoi(getenv("ARC_ROPE_TAB")) != 0 ? 1 : 0) : -1;
+    const bool rope_tab = rope_env >= 0 ? rope_env == 1 : gemm_defaults().rope_tab;
+    if (rope_tab && hp.n_rot % 32 == 0 && hp.n_rot > 0 && hp.n_rot <= 256) {
+      k_attn_prep_t_ = kernel("ops", sb_opt(256) + v4r_opt() + " -DROPE_TAB", "attn_prep");
+      k_rope_tab_q_ = p("rope_table_q");
+      qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
+    }
     k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt(), "attn_gate_quant");
     k_gdn_gates_ = p("gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
@@ -744,8 +756,9 @@
       if ((int)ti.dims[0] != K || (int)ti.dims[1] != NI) throw std::runtime_error("unexpected tensor shape: " + inject);
       dequant_row(ti.type, ti.data, (int64_t)NI * K, v.data() + (size_t)LR * K);
     }
-    if (hc_bf16()) return hc_mixer_weight(v, N, K);
-    auto q8 = quantize_rows_q8_0(v.data(), N, K);
+    const std::vector<const GgufTensor*> src = {&td, NI ? &f_.get(inject) : nullptr};
+    if (hc_bf16()) return hc_mixer_weight(v, N, K, src);
+    auto q8 = hc_q8_rows(v, N, K, src);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
   }
   // Flash Next's precise mode, ARC_FN_PRECISE=1 (QUEUE 2, 2026-10-24; 363 tokens of README text against the f32
@@ -811,8 +824,9 @@
     return w;
   }
   // The mixers' rows when hc_bf16() asks for the file's values (both of Qwen4's modes, Flash Next's default): BF16 rows
-  // as BF16; rows the engine's Q8_0 form holds exactly as Q8_0 (2026-12-07): a Q8_0 file's values (Qwen4-35B-A3B's
-  // mixers) requantize to the same blocks, checked here value by value. Q8_0 is a quarter of f32's bytes and the
+  // as BF16; rows the engine's Q8_0 form holds exactly as Q8_0 (2026-12-07): a Q8_0 file's own blocks (2026-12-11:
+  // requantized before, which gives a searched scale back as another one, so the GSQ-RCO Qwen4 files' 160 mixers fell
+  // back to f32), checked here value by value. Q8_0 is a quarter of f32's bytes and the
   // default form of hc_down1 / hc_up1 / hc_gemm_f32, still on f32 inputs (f32_mode follows hc_bf16(), not the rows'
   // type). hc_gemm_f32 multiplies each value as d x q, the f32 form's products (prompt logits unchanged); hc_down1 /
   // hc_up1 sum a lane's 16 q x x and then multiply by d, another rounding (decode KL 0.0039 -> 0.0013, precise mode,
@@ -874,10 +888,24 @@
     }
     return true;
   }
-  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const GgufTensor* src = nullptr) {
+  // (src: the file's tensors whose rows give v, one below the other, each row padded with zeros to K)
+  static std::vector<uint8_t> hc_q8_rows(const std::vector<float>& v, int N, int K,
+                                         const std::vector<const GgufTensor*>& src) {
+    std::vector<uint8_t> q8((size_t)N * (K / 32) * 34, 0);
+    int n0 = 0;
+    for (const GgufTensor* t : src) {
+      if (!t) continue;
+      const int n = (int)t->dims[1], kt = (int)t->dims[0];
+      if (t->type != GGML_Q8_0 || kt > K || n0 + n > N) return quantize_rows_q8_0(v.data(), N, K);
+      copy_rows_q8_0(t->data, n, kt, K, n0, q8);
+      n0 += n;
+    }
+    return q8;
+  }
+  GpuWeight hc_mixer_weight(const std::vector<float>& v, int N, int K, const std::vector<const GgufTensor*>& src) {
     const bool exact16 = hc_bf16_exact(v);
     if (hc_q8exact() && !exact16) {
-      const auto q8 = quantize_rows_q8_0(v.data(), N, K);
+      const std::vector<uint8_t> q8 = hc_q8_rows(v, N, K, src);
       std::vector<float> back(v.size());
       dequant_row(GGML_Q8_0, q8.data(), (int64_t)v.size(), back.data());
       if (memcmp(back.data(), v.data(), v.size() * sizeof(float)) == 0) {
@@ -885,7 +913,7 @@
         return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
       }
       std::vector<uint8_t> q8s;
-      if (hc_q8s_rows(v, N, K, src, q8s)) {
+      if (src.size() == 1 && (int)src[0]->dims[0] == K && hc_q8s_rows(v, N, K, src[0], q8s)) {
         ++hc_rows_n_[1];
         GpuWeight w;
         w.type = kHcQ8S;
@@ -960,8 +988,8 @@
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
-    if (hc_bf16()) return hc_mixer_weight(v, N, KP, K == KP ? &t : nullptr);  // (Q6_K rows unpadded: -DHC_Q8S)
-    auto q8 = quantize_rows_q8_0(v.data(), N, KP);
+    if (hc_bf16()) return hc_mixer_weight(v, N, KP, {&t});
+    auto q8 = hc_q8_rows(v, N, KP, {&t});
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, KP);
   }
 

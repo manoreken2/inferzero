@@ -1,0 +1,101 @@
+// How the server cuts a long prompt into calls of the engine, host only (tools/server_chat.h;
+// tests/test_prompt_plan.cpp; docs/design-server-layer-prompts.md): chunk by chunk, or in segments of several chunks
+// that go through the layers together; where the prompt checkpoints (#147) fall, which of them fit their RAM, and which
+// prompts lost a segment to a cancel.
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace prompt_plan {
+
+// The checkpoints' places: base + k * step (k >= 1) below lim; step 0: none. A step is a multiple of the chunk.
+struct Grid {
+  size_t base = 0, step = 0, lim = 0;
+  bool at(size_t p) const { return step > 0 && p > base && p < lim && (p - base) % step == 0; }
+  size_t next(size_t p) const {  // (the first one past p; 0: none)
+    if (step == 0) return 0;
+    const size_t n = p < base ? base + step : base + ((p - base) / step + 1) * step;
+    return n < lim ? n : 0;
+  }
+};
+
+struct Piece {
+  size_t to = 0;            // the call runs the tokens [done, to)
+  bool segment = false;     // more than one chunk: layer by layer
+  std::vector<int> inside;  // the checkpoints' places strictly inside it
+};
+
+// The next call from `done`, at most to `upto`. seg: the tokens a call may have (the chunk: chunk by chunk). The chunks
+// inside a segment start where chunk by chunk starts them, so both give the same output bit for bit: a segment only
+// starts where the next checkpoint is whole chunks away. Under two whole chunks it is a chunk: a short second one reads
+// most of the first one's experts again, whatever the order, and a cancel would lose more.
+inline Piece next_piece(size_t done, size_t upto, size_t chunk, size_t seg, const Grid& g) {
+  Piece p;
+  const size_t nb = g.next(done);
+  if (seg >= 2 * chunk && (nb == 0 || (nb - done) % chunk == 0)) {
+    const size_t to = std::min(upto, done + seg / chunk * chunk);
+    if (to - done >= 2 * chunk) {
+      p.to = to;
+      p.segment = true;
+      for (size_t c = nb; c != 0 && c < to; c = g.next(c)) p.inside.push_back((int)c);
+      return p;
+    }
+  }
+  p.to = std::min(upto, done + chunk);
+  if (nb != 0) p.to = std::min(p.to, nb);
+  return p;
+}
+
+// The checkpoints left when `add` (ascending, past the others) join `have` one after the other, each `one` bytes, under
+// `budget`: past it the one whose neighbours are closest goes, so they thin out evenly; the last one always stays,
+// unless it alone is over the budget. Worked out before the tokens run, so no checkpoint is copied only to be dropped;
+// the caller drops the old ones after the call, so a cancelled one loses none.
+inline std::vector<int> kept(std::vector<int> have, const std::vector<int>& add, size_t base, size_t one,
+                             size_t budget) {
+  for (int a : add) {
+    while (!have.empty() && have.back() >= a) have.pop_back();
+    have.push_back(a);
+    while (have.size() > 1 && have.size() * one > budget) {
+      size_t drop = 0, gap = SIZE_MAX;
+      for (size_t i = 0; i + 1 < have.size(); ++i) {
+        const size_t lo = i > 0 ? (size_t)have[i - 1] : base, g = (size_t)have[i + 1] - lo;
+        if (g < gap) gap = g, drop = i;
+      }
+      have.erase(have.begin() + drop);
+    }
+    if (have.size() * one > budget) have.clear();
+  }
+  return have;
+}
+
+// The prompts whose segment a client cancelled (a timeout, then a retry): the same prompt goes chunk by chunk until it
+// is finished, so every retry gets as far as it does without segments. Known by their tokens up to the lost segment's
+// end, not by slot: another conversation in between, a saved session or another slot does not forget them.
+class Lost {
+ public:
+  void add(const std::vector<int>& P, size_t to) {
+    if (has(P)) return;
+    if (l_.size() >= 32) l_.erase(l_.begin());
+    l_.push_back({to, hash(P, to)});
+  }
+  bool has(const std::vector<int>& P) const {
+    return std::any_of(l_.begin(), l_.end(), [&](const One& o) { return same(o, P); });
+  }
+  void finished(const std::vector<int>& P) {
+    l_.erase(std::remove_if(l_.begin(), l_.end(), [&](const One& o) { return same(o, P); }), l_.end());
+  }
+
+ private:
+  struct One { size_t n; uint64_t h; };
+  std::vector<One> l_;
+  static uint64_t hash(const std::vector<int>& P, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ (uint32_t)P[i]) * 1099511628211ull;
+    return h;
+  }
+  static bool same(const One& o, const std::vector<int>& P) { return P.size() >= o.n && hash(P, o.n) == o.h; }
+};
+
+}  // namespace prompt_plan

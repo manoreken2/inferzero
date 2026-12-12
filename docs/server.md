@@ -176,13 +176,22 @@
   automatic RAM tier for a MoE model's experts is that much smaller, and the budget is capped to the RAM left after
   the load less 2 GiB, as the load's line "prompt checkpoints: up to X GiB of host RAM" says. The request's log line
   says how many it holds.
+- Long prompts of a Mixture-of-Experts model (Qwen4, the 35B-A3B, Flash Next) go **layer by layer** when the GPU's
+  expert cache has room for at most half of the experts, in segments of up to 8,192 tokens (16,384 on the 35B): the
+  experts that are not on the GPU are read once a segment, not once a chunk. The same output bit for bit, and
+  checkpoints at the same places. The load says the order and why in one line, `long prompts: ...`.
+  - With several conversation slots (`--slots`), one chunk at a time as before: a segment would hold up the others.
+  - A cancelled request loses the segment it stopped. The same prompt sent again then goes chunk by chunk until it is
+    finished, so a client that times out and retries gets there.
+  - `ARC_PROMPT_LAYERS=0` turns it off; `=1` turns it on at any cache share and with several slots. Gemma 4, Inkling 2,
+    DeepSeek-V4.1 and `--split layer` always go chunk by chunk.
 - The NPU next to the GPU (`--npu on|off|force`, default off): the Intel AI Boost NPU computes part of each prompt
   chunk's matrix products while the GPU computes the rest, through Level Zero alone (Qwen3.8 27B and Gemma 4 12B;
   generation unchanged). Where it pays off, how it is turned on and off, and the results:
   [docs/npu-experiment.md](npu-experiment.md).
 - Several GPUs (`--gpus N`, inferzero): `--split tensor` (the default: every layer cut over the GPUs) or `--split
-  layer` (each GPU a range of layers, also for unlike cards); `--tensor-split 3,1` gives the GPUs shares other than
-  equal ([multi-gpu.md](multi-gpu.md)).
+  layer` (each GPU a range of layers, also for unlike cards; without `--tensor-split` the shares follow each GPU's
+  free memory, since 2026-12-10); `--tensor-split 3,1` gives the GPUs shares of your own ([multi-gpu.md](multi-gpu.md)).
 - Copy drafting (`--copy-draft`): drafts copied from an earlier place in the context where the last tokens appear,
   for edits of code or text already in the conversation ([options.md](options.md#copy-drafting---copy-draft)).
 - The log: `--log-dir D` puts the log file in D (default `~/.inferzero/logs`, [logging.md](logging.md)); runz has
@@ -316,10 +325,11 @@ Several GPUs and GPU tuning:
 .\bench\gpu_sweep.ps1 -Model model.gguf                      # every setting, tile and drafting mode swept on this GPU
 ```
 
-What to run on a discrete Arc card (B580 / B60 / B70, A770 / A750 / A580): [docs/xe2-tuning.md](xe2-tuning.md).
+What to run on a discrete Arc card (B580 / B570 / Pro B50 / B60 / B65 / B70, A770 / A750 / A580 / A380, a Data
+Center GPU Max): [docs/xe2-tuning.md](xe2-tuning.md).
 
-`--gpus N` (runz and serverz) splits the model over N GPUs (Qwen3.5 / 3.6 / 3.8 dense, the 35B-A3B, Flash Next and
-DeepSeek-V4.1), and each reads 1/N of the weights per token:
+`--gpus N` (runz and serverz) splits the model over N GPUs (Qwen3.5 / 3.6 / 3.8 dense, the 35B-A3B, Flash Next,
+Qwen4 and DeepSeek-V4.1; not Inkling 2), and each reads 1/N of the weights per token:
 - the heads and FFN columns are divided, and the MoE models' experts too;
 - `--slots` gives batched decoding over the split.
 
