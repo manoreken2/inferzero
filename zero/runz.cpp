@@ -2665,7 +2665,12 @@ static int run_main(int argc, char** argv) {
     //  build compiled them inside the generation: the laptop's 35B 21.3 tok/s plain, 4.6 with MTP that first time
     //  and ~35 after; a B70's 27B 8.4-8.7 tok/s in its first MTP round, issue #27, 2026-11-18)
     if (eng.has_mtp) eng.warm_up_once(toks[0], false);
-    else { int w = toks[0]; eng.forward(&w, 1); eng.reset(); }
+    else {  // (a short prompt and a token: their kernels loaded, as warm_up_once does)
+      const std::vector<int> w(std::max(1, std::min({32, eng.max_chunk, eng.ctx - 2})), toks[0]);
+      eng.forward(w.data(), (int)w.size());
+      if (eng.pos + 1 < eng.ctx) eng.forward(w.data(), 1);
+      eng.reset();
+    }
     // (ARC_PROMPT_WARM=N: N untimed runs of the whole prompt first, e.g. to fill the expert cache)
     for (int r = 0, nw = getenv("ARC_PROMPT_WARM") ? atoi(getenv("ARC_PROMPT_WARM")) : 0; r < nw; ++r) {
       auto tw = std::chrono::steady_clock::now();

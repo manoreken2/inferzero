@@ -1511,7 +1511,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // Runs the generation kernels once so that a first request does not wait for their just-in-time compilation: a
   // short prompt and a token, then with MTP / DFlash2 drafts and a verification pass of every row count (DFlash2 and
   // the MTP block each); leaves the engine reset. Only when this model, these options and these kernel sources have
-  // not been warmed before (a marker in the kernel cache, "w4": since a QSA model also warms its steps past the trained key count, #151): after an update the first requests took seconds per new
+  // not been warmed before (a marker in the kernel cache): after an update the first requests took seconds per new
   // kernel (27B with DFlash2: a 27-token prompt 37 s, then 1-3 tok/s), later starts skip it. Returns true when it ran.
   // A split model (serverz --gpus, 2026-11-27): called on shard 0 / the last stage, its forward and reset calls are
   // mirrored on every GPU (zero/mgpu/tp_mirror.h), so each shard or stage builds its own kernels; split_key names the
@@ -1520,15 +1520,25 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (force: runz --spill-scan, every pass whatever the marker says, and no marker written)
   bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string(), bool force = false) {
     const std::string& dir = cl_.cache_dir;
-    char hex[17];
-    snprintf(hex, sizeof hex, "%016llx",
-             (unsigned long long)ClRt::fnv1a(gemm_src_ + "\x01" + ops_.all() + "\x01" + dec_.all() + "\x01" + moe_src_ + "\x01" + f_.path + warm_key_extra() + split_key +
-                                             "|" + std::to_string(opt.mtp) + "|" + opt.dflash + (opt.mtp_block ? "" : "|nomtp") +
-                                             "|" + std::to_string(opt.mtp_drafts) +
-                                             "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w4" +
-                                             (copy_on() && !has_mtp ? "|copy" : "") +
-                                             (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string())));
-    const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
+    // (which parts run is in the key: "p" the server's, "q" past a QSA model's trained key count. Until 2026-12-12 it
+    //  was not, and a runz --mtp run's marker made the server skip the parts only it warms; #122)
+    const bool qsa = hp.n_qsa > 0 && !hp.qsa_off && hp.qsa_topk + 32 < ctx;
+    auto marker_of = [&](bool server) {
+      const std::string key = gemm_src_ + "\x01" + ops_.all() + "\x01" + dec_.all() + "\x01" + moe_src_ + "\x01" +
+                              f_.path + warm_key_extra() + split_key + "|" + std::to_string(opt.mtp) + "|" +
+                              opt.dflash + (opt.mtp_block ? "" : "|nomtp") + "|" +
+                              std::to_string(opt.mtp_drafts) + "|" + std::to_string(max_chunk) + "|" +
+                              cl_.device_id + "|w5" + (server ? "p" : "") + (server && qsa ? "q" : "") +
+                              (copy_on() && !has_mtp ? "|copy" : "") +
+                              (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string());
+      char hex[17];
+      snprintf(hex, sizeof hex, "%016llx", (unsigned long long)ClRt::fnv1a(key));
+      return dir + PLAT_SEP "warm-" + hex;
+    };
+    const std::string marker = dir.empty() || force ? std::string() : marker_of(prompt);
+    // (the server's warm-up holds all of runz's)
+    const bool warmed = !marker.empty() && (std::filesystem::exists(marker) ||
+                                            (!prompt && std::filesystem::exists(marker_of(true))));
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first
     //  use in a process cost seconds even from the kernel cache; 35B with drafters, a first 1,749-token request 8.6 s
     //  (203 tok/s), the next ones 3.5 s)
@@ -1578,14 +1588,59 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       xs_warm_ = true;
       forward(&tok, 1);
     };
-    if (!marker.empty() && std::filesystem::exists(marker)) {
-      if (prompt) {
-        std::vector<int> w(nwarm, tok);
-        forward(w.data(), nwarm);
+    // (Gemma 4's drafter too, through the same calls, its code unchanged: an E4B first request after an update
+    //  generated at 3.7 tok/s, its drafter and verification kernels compiling, the next ones at 26)
+    // (every start, since 2026-12-12: a kernel's first use in a process loads it, also from the cache. A Pro B70's 256
+    //  tokens with --mtp: 119.4-120.3 tok/s, 129.3 in the run that had just warmed up; #122)
+    auto warm_drafts = [&] {
+      if (has_mtp) {
+        for (int round = 0; round < (dfl_ ? 2 : 1); ++round) {
+          for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
+            dfl_ema_ = round == 0 ? 4.0 : 0.0;  // (round 0 with DFlash2: its drafts; round 1: the MTP block's)
+            dfl_wait_ = 0;
+            dfl_gap_ = 1 << 16;
+            mtp_draft(tok, k);
+            verify(tok, std::vector<int>(k, tok));
+            verify_done(k);  // (every draft accepted: the next draft pass runs the MTP block over k + 1 rows)
+          }
+        }
+        // (the MTP block over 2 .. max_drafts + 1 rows: its rows of the accepted drafts and the next token. With
+        //  verify_done(0) here it only ever ran on 1 row, and a head in a file of its own (Flash Next's Q8_0
+        //  mtp-*.gguf, its own experts) compiled its 2-8 row kernels in the first real generation: a Pro B70, 11
+        //  kernels, drafting 18 s of a 20 s, 96-token answer (4.8 tok/s, 52.8 once built); issue #27, 2026-11-19)
+        if (pos + 2 < ctx) mtp_draft(tok, 1);
+      } else if (copy_on() && !hp.gemma) {
+        // (copy drafting without a drafter (--copy-draft alone, #127): its verification passes of 2 .. max_drafts + 1
+        //  rows, built here and not in the first answer: the laptop's 4B, a first code edit 4.5 tok/s, 19.1 once built)
+        for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
+          verify(tok, std::vector<int>(k, tok));
+          verify_done(k);
+        }
       }
+      dfl_ema_ = 4.0;
+      dfl_wait_ = 0;
+      dfl_gap_ = 8;
+      dfl_probe_ = false;
+    };
+    // (the server: the head's own argmax with its self-check, and the kernels that compact the logits for its sampler)
+    auto warm_compact = [&] {
+      if (!prompt || !compact_ok() || pos + 2 >= ctx) return;
+      struct Off { bool& f; ~Off() { f = false; } } off{defer_logits};
+      defer_logits = true;
+      forward(&tok, 1);
+      int t = 0;
+      head_argmax(t);
+      std::vector<CompactRow> rows;
+      if (compact_pending()) compact_logits(1, 64.0f, 2, {tok}, rows);
+    };
+    if (warmed) {
+      std::vector<int> w(nwarm, tok);
+      forward(w.data(), nwarm);
       warm_mid();
       forward(&tok, 1);
       warm_split();
+      warm_drafts();
+      warm_compact();
       reset();
       warm_batch();
       dsp_stats_reset();
@@ -1601,37 +1656,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (int n = 2; n <= 8 && pos + n + 1 < ctx; ++n) forward(t.data(), n);
     forward(&tok, 1);
     warm_split();
-    // (Gemma 4's drafter too, through the same calls, its code unchanged: an E4B first request after an update
-    //  generated at 3.7 tok/s, its drafter and verification kernels compiling, the next ones at 26)
-    if (has_mtp) {
-      for (int round = 0; round < (dfl_ ? 2 : 1); ++round) {
-        for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
-          dfl_ema_ = round == 0 ? 4.0 : 0.0;  // (round 0 with DFlash2: its drafts; round 1: the MTP block's)
-          dfl_wait_ = 0;
-          dfl_gap_ = 1 << 16;
-          mtp_draft(tok, k);
-          verify(tok, std::vector<int>(k, tok));
-          verify_done(k);  // (every draft accepted: the next draft pass runs the MTP block over k + 1 rows)
-        }
-      }
-      // (the MTP block over 2 .. max_drafts + 1 rows: its rows of the accepted drafts and the next token. With
-      //  verify_done(0) here it only ever ran on 1 row, and a head in a file of its own (Flash Next's Q8_0 mtp-*.gguf,
-      //  its own experts) compiled its 2-8 row kernels in the first real generation: a Pro B70, 11 kernels, drafting
-      //  18 s of a 20 s, 96-token answer (4.8 tok/s, 52.8 once built); issue #27, 2026-11-19)
-      if (pos + 2 < ctx) mtp_draft(tok, 1);
-    } else if (copy_on() && !hp.gemma) {
-      // (copy drafting without a drafter (--copy-draft alone, #127): its verification passes of 2 .. max_drafts + 1
-      //  rows, built here and not in the first answer: the laptop's 4B, a first code edit 4.5 tok/s, 19.1 once built)
-      for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
-        verify(tok, std::vector<int>(k, tok));
-        verify_done(k);
-      }
-    }
+    warm_drafts();
+    warm_compact();
     reset();
     // (QSA models, after an update only: past the trained key count the attention turns sparse, and its 1-8 row steps
     //  use the seen tiles' list (QSA_LIST, QLIST): a prompt to qsa_topk + 16 positions, then 1 .. 8 rows there. The
     //  first long conversation built 4 such forms in its first tokens; the laptop's Qwen4 35B, ~6 s once; #151)
-    if (prompt && hp.n_qsa > 0 && !hp.qsa_off && hp.qsa_topk + 32 < ctx) {
+    if (prompt && qsa) {
       std::vector<int> w(std::min(max_chunk, hp.qsa_topk + 16), tok);
       while (pos < hp.qsa_topk + 16) forward(w.data(), std::min((int)w.size(), hp.qsa_topk + 16 - pos));
       for (int n = 1; n <= 8 && pos + n + 1 < ctx; ++n) forward(w.data(), n);
@@ -1639,10 +1670,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     warm_batch();
     dsp_stats_reset();  // (DSpark: runz's counts are the run's, not the warm-up's drafts)
-    dfl_ema_ = 4.0;
-    dfl_wait_ = 0;
-    dfl_gap_ = 8;
-    dfl_probe_ = false;
     if (!marker.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);

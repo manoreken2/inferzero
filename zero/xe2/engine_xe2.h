@@ -43,13 +43,16 @@
   // GSQ IQ3_S 312 / 11.8 -> 868 / 23.6). =0 turns each off.
   // (2026-12-02, after the B70 below: ARC_MOE_GU2 there back to the iGPUs' rule, chunks of up to 8 rows: in prompt chunks
   //  the per-tile form with it was 6 % slower on the B70, and the A770 owners only ran it on)
-  bool ink_alch() const { return hp.inkling && cl_.sg8 && xmx_ && !zrt::integrated(); }
+  // (the kind of card decides, the driver offering DPAS (cl_.xmx), not the start-up speed check's pick (xmx_): until
+  //  2026-12-12 an A770 whose check chose DP4a for the dense GEMMs had all six off, pp4096 300 / tg128 25.3 tok/s
+  //  against 954 / 27.2 with them on, GSQ IQ3_S (skipzx-lab, #125). None of the six needs the XMX GEMM)
+  bool ink_alch() const { return hp.inkling && cl_.sg8 && cl_.xmx && !zrt::integrated(); }
   // ---- Inkling 2 on B-series (discrete, 16-lane XMX: B580, Pro B50 / B60 / B70 / B65), 2026-12-02: ARC_INK_ATTN_PP,
   // ARC_INK_ATTN_DEC, ARC_INK_CTRL_TILE and ARC_INK_MOE_GEMM on by default (#117, hb12za45b-collab's Pro B70, Linux,
   // Inkling Q4_K, release 2026.12.01.03, pp4096 / tg128: defaults 448 / 17.3 -> the four 1,062 / 39.4; at 32K 527 /
   // 29.8. Each alone: PP 657 / 17.3, DEC 448 / 39.6, CTRL 474 / 17.3, MOE_GEMM 562 / 17.2). ARC_INK_DOWN_TILE (neutral)
   // and ARC_MOE_GU2 (-6 % prompt) stay off there. =0 turns each off
-  bool ink_bseries() const { return hp.inkling && !cl_.sg8 && xmx_ && !zrt::integrated(); }
+  bool ink_bseries() const { return hp.inkling && !cl_.sg8 && cl_.xmx && !zrt::integrated(); }  // (as ink_alch)
   // (the four switches above on: either discrete kind)
   bool ink_disc4() const { return ink_alch() || ink_bseries(); }
   const char* ink_kind() const { return ink_alch() ? "Alchemist" : ink_bseries() ? "B-series" : "an integrated GPU"; }

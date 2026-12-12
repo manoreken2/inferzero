@@ -316,7 +316,7 @@ else {
   else {
     [string[]]$tools = @("tools\tok_test.cpp", "tools\chat_render.cpp", "tools\ref_forward.cpp", "tools\tool_stream_test.cpp",
                          "tests\test_http.cpp", "tests\test_api_compat.cpp", "tests\test_xcache_pools.cpp",
-                         "tests\test_xram_plan.cpp", "tests\test_prompt_plan.cpp",
+                         "tests\test_xram_plan.cpp", "tests\test_prompt_plan.cpp", "tests\test_draft_guard.cpp",
                          "tests\test_hang_probe.cpp", "tests\test_sampler.cpp",
                          "tests\test_hc.cpp", "tests\test_quant_rows.cpp", "tests\test_web_tools.cpp",
                          "tests\test_gguf_pack.cpp", "tests\test_json.cpp", "tests\test_fa.cpp", "tests\test_cpu_kquants.cpp",

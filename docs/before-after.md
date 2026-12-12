@@ -170,6 +170,50 @@ That property is what every speed change is held to:
     against `tools/ref_forward`: the reference knows no image rows (and the mmproj's aligner is its own program).
   - Images still need one GPU: a split model (`--gpus N`) turns them off, as for every other model (until
     2026-12-11: DeepSeek-V4.1 on the tensor split, two rows above).
+- **2026-12-12, the warm-up runs the drafting passes at every start, and its marker names what ran** (`warm_up_once`,
+  `zero/engine.h`; `zero/runz.cpp`; #122). The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, 2026.12.12.02
+  against the change; the same answers, greedy and at temperature 0.7, on one GPU and on a simulated split:
+  - The server with `--mtp`, kernels cached, 128 tokens, `ARC_MTP_AUTO=0`, three starts each:
+
+    | | before | after |
+    |---|---|---|
+    | first answer, tok/s | 16.25 / 16.56 / 16.06 | 17.48 / 17.64 / 17.47 |
+    | the same question again, tok/s | 17.50 / 17.68 / 17.29 | 17.81 / 17.79 / 17.63 |
+    | ready after, s | 21.9 / 21.5 / 21.3 | 24.4 / 22.7 / 24.5 |
+
+  - An empty kernel cache, `runz --mtp`, then the server: before, it found runz's marker and skipped its warm-up: 2
+    kernels built before "ready", 1 in the first answer, 7 not at all (ready after 39.0 s). After: 10 / 0 / 0 (52.4 s).
+    Whether this is the 11.5 s step on the Pro B70 of #122 is not known. The first start after an update still has a
+    slower first answer (15.5-15.8 against 17.4-17.7 tok/s), as before.
+  - `runz`, 128 tokens after 74, before / after / after / before. **The measuring changed, not the engine**:
+
+    | | before | after | after | before |
+    |---|---|---|---|---|
+    | `--mtp`, tok/s | 18.20 | 19.13 | 19.50 | 18.12 |
+    | plain, tok/s | 17.91 | 17.91 | 17.88 | 17.80 |
+    | plain, first token, ms | 1,034 | 836 | 839 | 1,031 |
+- **2026-12-12, the server's check of whether drafting pays: slow first steps not counted, a short wait after a small
+  loss** (`src/draft_guard.h`, `tools/server.cpp`; #122, #125):
+  - Before: one first step of 11.5 s (a Pro B70, the code chat with `--mtp`) turned drafting off for 256 steps of the
+    next answer: 128.5 tok/s, 152.8 without that. Any loss above 5 % over 24 steps cost 256 steps too.
+  - After: the first 8 drafted steps after a load and up to two outliers of the last 24 are left out. A loss of up to
+    15 % waits 32 steps, a larger one 256; both double while the loss lasts, up to 4,096.
+  - The laptop (Core Ultra 5 125H), Inkling 2 Mini UD-IQ4_XS `--dspark`, one code question asked twice, greedy, 2,217
+    tokens each; generation, first / second request:
+
+    | | plain | always drafting (`ARC_MTP_AUTO=0`) | after |
+    |---|---|---|---|
+    | tok/s | 10.80 / 10.94 | 13.64 / 13.68 | 13.71 / 13.74 |
+    | drafting off, times | - | - | 5 / 3 |
+
+    All six answers are the same text. Before (256 steps) was not run on this question; the host test
+    (`tests/test_draft_guard.cpp`) covers the rule: 24 steps at 5.5 % or 8 % more, then code: off once. Not yet run
+    with this change on the B70 or the A770.
+- **2026-12-12, Inkling 2's defaults on discrete cards by the kind of card, not by the XMX speed check** (`ink_alch`,
+  `ink_bseries`, `zero/xe2/engine_xe2.h`; #125). An A770 whose check chose DP4a (2.6-2.9 ms against 4.6) ran without
+  its kind's six defaults. skipzx-lab's A770, Linux, 2026.12.12.02, GSQ IQ3_S, `--bench-pp 4096 --n 128`, the six unset
+  / set to 1 by hand: prompt 300 / 954 tok/s, generation 25.3 / 27.2. The default itself is not yet run on a card with
+  this change. Where the check picks XMX, and on integrated GPUs, nothing changes.
 - **2026-12-11, the Qwen attention's rotary angles once a pass, `ARC_ROPE_TAB=1` (opt-in)** (`rope_table_q` and
   `attn_prep` -DROPE_TAB in `zero/kernels/ops_attn.cl`, `zero/engine_qwen.h` `qrope_table`):
   - Before: every attention layer's `attn_prep` computed cos / sin / pow of the same positions. After: one launch a pass
@@ -217,6 +261,10 @@ That property is what every speed change is held to:
     `--mtp`, an image in the prompt, two slots, a simulated 2-GPU split, and after cancels, retries and edits.
   - A split whose GPUs land on both sides of the limit goes chunk by chunk on all of them (forced in a test build).
   - The cost: a cancel inside a segment loses up to 8,192 tokens of work instead of a chunk.
+  - Cards that hold every expert, `runz`, 2026.12.12.02, a prompt of ~18,910 tokens, chunk 4,096, layer by layer / chunk
+    by chunk, fast and precise: a Pro B60 of Andr010-lang 2,159 / 2,154 and 1,094 / 1,094 tok/s, one of skipzx-lab
+    2,109 / 2,108 and 1,229 / 1,228 (#121), WitcherWanderer's Pro B70 3,013 / 3,006 and 1,770 / 1,765 (#122). The output
+    equal in both orders.
 
 - **2026-12-12, a one-GPU run on the best-linked of alike cards (#162)** (`ClRt::link_order`, `zero/clrt.h`)
   - Before: the driver's first card. After: with `ARC_GPU_ORDER` not set, the first of the order a split already

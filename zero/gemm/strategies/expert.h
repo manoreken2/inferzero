@@ -262,7 +262,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   if (down_tile && !ink_down_tile_said_ && (ink_down_tile_said_ = true))
     zlog::eprintf("inferzero: Inkling 2: the prompt's expert down projection per tile, not moe_rg (%s)\n",
                   ink_down_env == 1 ? "ARC_INK_DOWN_TILE=1: an integrated GPU, XMX off or NVFP4 experts"
-                  : ink_alch()      ? "Alchemist, as =1: NVFP4 experts; ARC_INK_DOWN_TILE=0 off"
+                  : ink_alch()      ? "Alchemist, as =1: XMX off or NVFP4 experts; ARC_INK_DOWN_TILE=0 off"
                                     : "an integrated GPU; ARC_INK_DOWN_TILE=0 off");
   // (ARC_INK_MOE_GEMM: the down projection too, K = Fp = 1,280: the expert records' down rows are padded to whole
   //  superblocks with zero bytes, which decode to zero codes and zero scales, and moe_quant (-DFV) writes h's tail as

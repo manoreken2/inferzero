@@ -233,8 +233,11 @@
   After a model switch, a head that does not belong to the loaded model is skipped with a line in the log.
   Drafting only while it is faster (since 2026-12-10): per slot, the server times its drafted steps and, now and
   then, a few plain ones, as milliseconds per token produced. When drafting costs more than plain decoding plus
-  5 %, over at least 24 drafted steps, that slot decodes without drafts for 256 steps, then tries drafting again;
-  each try that loses again doubles the wait (up to 4,096 steps). A new conversation in the slot drafts again. The
+  5 %, over at least 24 drafted steps, that slot decodes without drafts for 32 steps (256 after a loss of more than
+  15 %), then tries drafting again; each try that loses again doubles the wait (up to 4,096 steps). A new
+  conversation in the slot drafts again, also with one slot (since 2026-12-12). The first 8 drafted steps after a
+  load are not counted, nor the one or two slowest of the last 24 where they took over twice the median: a
+  kernel's first use cannot turn drafting off. The
   log says when drafting goes off or on again, and each request's line how many steps ran without drafts. Which
   steps draft is all that changes: drafts are verified as before, so the answers are the same. `ARC_MTP_AUTO=0`
   drafts at every step, as before.

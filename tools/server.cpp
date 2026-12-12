@@ -33,6 +33,7 @@
 #include "../zero/vision_qwen3vl.h"
 #include "../zero/vision_deepseek41v.h"
 #include "../src/http.h"
+#include "../src/draft_guard.h"  // (--mtp: a slot drafts only while that is faster)
 #include "../src/full_speed.h"
 #include "../src/prompt_plan.h"  // (a long prompt's calls and checkpoints)
 #include "api_compat.h"
@@ -633,88 +634,8 @@ class Server {
   // verification pass). Between two steps it hands the engine to a waiting request whose engine time is behind its
   // own (take_turns), so a request's tokens do not wait behind each 8K-token piece of another's long prompt: the
   // short steps run until they have used as much time. cached_ / cur_saved_ / last_gen_cut_ are the bound slot's.
-  // Drafting turned off for a slot while it loses (2026-12-10; pengsolaris' 140T on #127: Flash Next --fast with --mtp
-  // 15.2-16.8 tok/s against 17.3-17.7 plain at ~49 % accepted). Each generation step is timed to the next one, with
-  // the tokens it committed: drafted steps and plain ones apart, a moving average of a step's ms and of its tokens
-  // each, their ratio the ms per token. (Not the average of each step's ms per token: a drafted step whose drafts are
-  // all refused commits one token, so those steps weighed as much as the ones that commit four, and the 35B-A3B on the
-  // laptop, 23-30 tok/s drafting against 20.5 plain, measured drafting as slower.)
-  // - Plain decoding is measured by probes: kProbe plain steps after the first kMinDrafted drafted steps, then 2 every
-  //   kProbeEvery drafted steps, or 1 every kProbeFar while drafting is well ahead (under 0.8 of plain's time). (A
-  //   probe costs what drafting would have won: on the 27B, 77 ms a token drafted against 210 plain, probes of 3 steps
-  //   every 32 cost 3-5 % of the speed.)
-  // - Drafting that costs more than plain's (1 + kMargin), over at least kMinDrafted steps, goes off for `retry` plain
-  //   steps, then is tried again. Each try that loses again doubles `retry` (kRetry up to kRetryMax); a try that wins
-  //   sets it back. (On the laptop's 35B-A3B, sampled at temperature 1.3: 10-11.6 tok/s drafting at every step against
-  //   14.4-14.8 plain; with a fixed 256 the tries cost 4-8 %.) A wrong "off" costs far more than a late one: after 12
-  //   drafted steps at a 3 % margin, a greedy answer that drafts at 25.8 tok/s against 21 plain went off (21.0-21.4).
-  // - A new conversation in the slot drafts again (claim_slot, new_conversation). Steps batched with other slots, or run
-  //   while other requests generate, are not measured (their time is shared).
-  // Only which steps draft changes: a step's drafts are verified as before, so greedy answers stay the same, and sampled
-  // ones with a seed. ARC_MTP_AUTO=0: drafting at every step, as before
-  struct DraftGuard {
-    static constexpr int kProbeEvery = 32, kProbeFar = 256, kProbe = 3, kMinDrafted = 24;
-    static constexpr int kRetry = 256, kRetryMax = 4096;
-    static constexpr double kMargin = 0.05, kAlpha = 0.1;
-    double d_ms = 0, d_tok = 0, p_ms = 0, p_tok = 0;  // a step's ms and committed tokens: drafted, plain (averages)
-    int d_n = 0, p_n = 0;       // steps in each average
-    int plain_left = 0;         // plain steps still to run (a probe, or drafting off)
-    int since_probe = 0;        // drafted steps since the last probe
-    int retry = kRetry;         // the next off period's plain steps
-    bool off = false;           // in an off period (plain_left counts it down)
-    static bool enabled() {
-      static const bool on = !getenv("ARC_MTP_AUTO") || atoi(getenv("ARC_MTP_AUTO")) != 0;
-      return on;
-    }
-    double d_per() const { return d_tok > 0 ? d_ms / d_tok : 0; }  // ms a token, drafting
-    double p_per() const { return p_tok > 0 ? p_ms / p_tok : 0; }  // ms a token, plain
-    bool draft_now() const { return !enabled() || plain_left <= 0; }
-    // another conversation: drafting measured afresh and on (its text drafts as well or as badly as it does); plain
-    // decoding's measure and `retry` kept (the GPU's, not the text's)
-    void new_conversation() {
-      d_ms = d_tok = 0;
-      d_n = 0;
-      plain_left = 0;
-      since_probe = 0;
-      off = false;
-    }
-    // a step's time to the next step and the tokens it committed; returns 1 when drafting just went off, 2 back on
-    int add(bool drafted, double ms, size_t ntok) {
-      if (!enabled() || ntok == 0) return 0;
-      auto avg = [](double& a, double& t, int& n, double x, double k) {
-        if (n == 0) a = x, t = k;
-        else a += kAlpha * (x - a), t += kAlpha * (k - t);
-        ++n;
-      };
-      if (!drafted) {
-        avg(p_ms, p_tok, p_n, ms, (double)ntok);
-        if (plain_left > 0 && --plain_left == 0 && off) {
-          off = false;
-          d_n = 0;  // (drafting measured afresh)
-          since_probe = 0;
-          return 2;
-        }
-        return 0;
-      }
-      avg(d_ms, d_tok, d_n, ms, (double)ntok);
-      const bool known = p_n >= kProbe && d_n >= kMinDrafted;
-      if (known && d_per() > p_per() * (1.0 + kMargin)) {
-        off = true;
-        plain_left = retry;
-        retry = std::min(retry * 2, kRetryMax);
-        return 1;
-      }
-      if (known) retry = kRetry;  // (this try wins)
-      const bool ahead = known && d_per() < p_per() * 0.8;
-      if (++since_probe >= (p_n < kProbe ? kMinDrafted : ahead ? kProbeFar : kProbeEvery)) {
-        since_probe = 0;
-        plain_left = p_n < kProbe ? kProbe - p_n : ahead ? 1 : 2;
-      }
-      return 0;
-    }
-  };
   struct SlotSrv {
-    DraftGuard dg;  // (this slot's drafting against plain decoding: DraftGuard)
+    DraftGuard dg;  // (this slot's drafting against plain decoding: src/draft_guard.h)
     std::vector<int> cached;
     bool cur_saved = false, busy = false;
     bool stale = false;  // a step of its conversation threw: its engine state is reset when it is next bound
@@ -812,7 +733,12 @@ class Server {
   // more than the system prompt), else an empty one, else the one used longest ago (its conversation goes to the
   // session cache when the request does not continue it).
   int claim_slot(std::unique_lock<std::mutex>& lk, const std::vector<int>& P) {
-    if (slots_.size() < 2) return 0;
+    if (slots_.size() < 2) {
+      // (one slot: another conversation when it shares no more than the system prompt, as below. Until 2026-12-12 it
+      //  kept the last one's: a text that drafts badly left drafting off for the next answer's first 136 steps; #122)
+      if (common_prefix(P, cached_) <= system_end(P) + 8) slots_[0].dg.new_conversation();
+      return 0;
+    }
     slot_cv_.wait(lk, [&] {
       for (const auto& x : slots_)
         if (!x.busy) return true;
