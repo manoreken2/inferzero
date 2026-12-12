@@ -89,20 +89,32 @@ That property is what every speed change is held to:
   - The machine runs Windows on **Power saver since 2026-12-11**, so the numbers below are that plan's; the
     pairs are measured plain-drafted-drafted-plain (the first plain pair also carried the cache warm-up and
     is not comparable to the later ones; the adjacent plain -> draft pair is).
-  - One Pro B60, IQ2_XS GSQ, greedy, thinking off, drafting always on for the drafted runs (`ARC_MTP_AUTO=0`):
-    a 47-token quote copy **21.0 -> 18.0 s** (+17 %), a 47-token second repeat **10.2 -> 9.5 s** (+7 %), a
-    22-token list rewrite **9.5 -> 9.2 s** (+3 %), a 15-token answer with no draft material 5.6 -> 5.6 s
-    (unchanged, as it must be: nothing to copy, the step decodes plain).
+  - One Pro B60, IQ2_XS GSQ, greedy, thinking off, drafting always on for the drafted runs (`ARC_MTP_AUTO=0`),
+    Windows on **High performance**, measured plain-drafted-drafted-plain (the same requests' reply texts
+    matched byte for byte within a mode; the drift inside plain was 0-7 %):
+    a repeated quote **7.7 -> 10.1 t/s (+31 %)**, a 160-token prose answer 8.5 -> 8.4 t/s (-1 %, drafts were
+    all rejected and the rollback costs next to nothing), a 13-token list rewrite 10.0 -> 8.6 t/s (-14 % -
+    one-token-short outputs cannot repay the verify passes even at 11/15 drafts accepted, which is why the
+    mode stays opt-in). An earlier Power-saver round showed the same signs (quote +17 %, list +3 %).
+  - `runz --snap-test` on this model: a snapshot at 901 tokens, 900 other tokens fed, the next 900 tokens'
+    logits bit-identical after the restore (device and host, and through a saved conversation). The state
+    the verify pass shadows (`ds_save`'s ground) therefore round-trips bit for bit - the drafted/plain
+    wording difference is the verify kernels' rounding, not a rollback gap.
   - Output: the reply texts of four greedy requests are the same bytes drafted and plain (md5 over four
     server runs); plain decode is bit for bit the build before (`runz --dump-logits`, byte-identical); on
     two Pro B60s (`--gpus 2`) the drafted answers match the one-GPU text, the server's own line counting
     19 of 20 drafts accepted - the rejected one and the rollback included.
-  - Not a bit guarantee (2026-12-12, a later five-prompt test): a free-prose 160-token answer flipped one
-    borderline token drafted vs plain (a duplicated word at ~token 140, after five accepted-and-rolled-back
-    drafts with the first 140 tokens identical). The verify pass runs the multi-row kernels, which round the
-    same model's logits differently from the one-token GEMV - every speculative decoder shares this; the
-    guarantee is "the target's own greedy chain under the verify kernels", identity with the plain run is
-    empirical and holds while the top-two margins stay above the noise (repeat-heavy text: identical).
+  - Not a bit guarantee (2026-12-12, a five-prompt prose test): free-prose answers of ~300 tokens flip at
+    least one borderline token in four of five prompts drafted vs plain (first flip anywhere from ~token 10
+    to ~90 % through; one duplicated word in the 160-token case). The control is clean: the one prompt where
+    no draft was ever proposed is byte-identical, and an all-rejected 305-token answer stayed identical for
+    its first 1,498 characters through five rollbacks - the state the verify pass rewrites comes back right.
+    The flips are the verify pass's multi-row kernels rounding the same model's logits differently from the
+    one-token GEMV - every speculative decoder shares this; the guarantee is "the target's own greedy chain
+    under the verify kernels", identity with the plain run is empirical and holds while the top-two margins
+    stay above the noise (repeat-heavy text: identical). In practice: drafting stays opt-in, and on a
+    quantized model a long free-prose answer usually changes wording drafted - a different valid branch, not
+    a wrong one.
 
 - **2026-12-11, DeepSeek-V4.1 speaks its own chat template** (`src/chat_deepseek.h`, `tools/server.cpp`,
   `tools/server_chat.h`, goldens in `tests/chat_golden/render/ds.*.txt`):

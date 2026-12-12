@@ -21,9 +21,12 @@
   server runs, the reply texts' md5 equal, two of them repeat-heavy so drafts ran and one was rejected along
   the way; the request with no draft material unchanged, as it must be); `ARC_COPY_DRAFT=1` on two Pro B60s
   answers with the same text as on one, with the server counting 19 of 20 drafts accepted. The speed on one
-  Pro B60, IQ2_XS, greedy, thinking off, `ARC_MTP_AUTO=0`, Windows on the Power saver plan: a 47-token repeat
-  10.2 -> 9.5 s (+7 %), a 47-token quote copy 21.0 -> 18.0 s (+17 %), a 22-token list rewrite 9.5 -> 9.2 s
-  (+3 %). Copy drafting stays opt-in; nothing changes without `--copy-draft`.
+  Pro B60, IQ2_XS, greedy, thinking off, `ARC_MTP_AUTO=0`, Windows on High performance, measured
+  plain-drafted-drafted-plain: a repeated quote 7.7 -> 10.1 t/s (+31 %), a 160-token prose answer
+  8.5 -> 8.4 t/s (all drafts rejected, the rollback costs next to nothing), a 13-token list rewrite
+  10.0 -> 8.6 t/s (answers that short cannot repay the verify passes - which is why the mode stays
+  opt-in). `runz --snap-test` on this model: the state the verify pass shadows round-trips bit for bit
+  (900 tokens apart, device and host). Copy drafting stays opt-in; nothing changes without `--copy-draft`.
 
 ## 2026-12-11 (unreleased)
 
