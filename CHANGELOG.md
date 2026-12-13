@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-13 (unreleased)
+
+- **DeepSeek-V4.1 tool calls are constrained: `tcon::DsmlCall`** (`tools/tool_constraint.h`, `tools/server_chat.h`).
+  Its calls are DSML blocks (`<｜DSML｜ calls>` with `<｜DSML｜ invoke name="...">` and `<｜DSML｜ parameter ...>`;
+  src/chat_deepseek.h), which had no constraint - Qwen and Gemma did. The failures it now makes impossible
+  (all reproduced at temperature 0 before, several from a user's OpenCode session): a call cut at the end of
+  the generation with half its arguments, a boolean or integer arriving as a text, a stray quote joining a
+  listed value ("celsius">celsius"), broken markers (`</｜DSML｜>` for `</｜DSML｜ parameter>`) swallowed into a
+  string value along with the text of the parameters after it, and an invoke closed without its required
+  parameters. The constraint keeps every token that leaves the block well formed and fitting the tool's
+  schema (the same Step/jcon machinery as Qwen's), and refuses a started close while a required parameter is
+  missing - refusing only the finished tag is not enough: a started close has no other continuation, and the
+  sampler's no-allowed-token fallback would then write it unconstrained. A call the model writes well formed
+  is sampled exactly as without the constraint (the token set only loses broken ones). Four bugs found and
+  fixed while testing it: the open marker was searched in a fixed 16-byte window, which DSML's multi-token
+  18-byte markers miss (now the marker's own length); the started-close trap above; a string value swallowing
+  a marker head (a head inside a value must now grow into a whole marker); and a listed string that could
+  never start closing, because the close's first bytes looked like value characters (a marker head growing at
+  the text's end is cut from the value before it is checked). `ARC_TOOL_CONSTRAINT=0` turns the constraint off,
+  as elsewhere.
+- **DeepSeek-V4.1: a final answer's cut call is salvaged** (`src/chat_deepseek.h`). When the generation ends
+  inside a call (length, stop), the finished parameters are kept and the rest dropped; before, one malformed
+  or cut invoke dropped every call after it too. The streaming path is unchanged: a call still appears only
+  when it is whole. `ARC_LOG_TOOLCALLS=file` also fires for DSML calls now (its marker list missed DeepSeek).
+  Measured (Q8_K_XL on 4 GPUs, copy drafting, temperature 0, the suite of 12 calls: single, parallel, typed,
+  enum, long content, chat mode, round trip, streaming): before, 2 of 6 short chat-mode calls came back empty
+  or with garbage arguments and 4 of the 12 failed their schema check; after, 18 of 18 carry the right values
+  and types, with the constraint correcting 2-8 model tokens per call on the way (the marker refusals logged
+  with `ARC_DEBUG_TOOLFIX=1`). No logits change outside a call: the answer text and its tokens are untouched.
+
 ## 2026-12-12 (unreleased)
 
 - **DeepSeek-V4.1 drafts with copy drafting: `--copy-draft`** (`zero/engine_ds41.h`, `zero/engine_drafters.h`).

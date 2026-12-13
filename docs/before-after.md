@@ -80,6 +80,17 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-13, DeepSeek-V4.1 tool-call constraint (`tools/tool_constraint.h` DsmlCall, src/chat_deepseek.h)**:
+  DSML calls had no constrained decoding (Qwen and Gemma did), so a model that wrote one marker character
+  wrong shipped a broken call. Accuracy of the calls, same suite of 12 (single, parallel, typed, enum, long
+  content, chat mode, round trip, streaming), Q8_K_XL on 4 GPUs, copy drafting, temperature 0:
+  - before: 2 of 6 short chat-mode calls empty or with garbage arguments (a broken close swallowed the text of
+    the following parameters into a string value), 4 of 12 failed their schema check (wrong type, empty
+    required argument), 1 cut call dropped every call behind it.
+  - after: 18 of 18 calls carry the right values and types (a call the model writes well formed is sampled
+    unchanged; the constraint refuses only broken tokens, 2-8 per call on this suite).
+  - answers without tool calls are untouched (no logits change outside a call); `ARC_TOOL_CONSTRAINT=0` off.
+
 - **2026-12-12, DeepSeek-V4.1 copy drafting (`zero/engine_ds41.h`, `zero/engine_drafters.h`)**
   (`--copy-draft`, `ARC_COPY_DRAFT=1`; opt-in): the model has no MTP head in its files, so its drafting is
   copy drafting - a draft is what followed the same n-gram earlier in the conversation, and one verification

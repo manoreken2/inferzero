@@ -117,7 +117,8 @@
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (tools.is_array() && tools.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(tools);
-        else if (!ink_ && !ds_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2 and DeepSeek-V4.1: no constraint yet)
+        else if (ds_) tcc = std::make_unique<tcon::DsmlCall>(tools);  // (DeepSeek-V4.1: the DSML block, since 2026-12-13)
+        else if (!ink_ && !ds_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2: no constraint yet)
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -1085,8 +1086,12 @@
       gen.push_back(t);
       const size_t before = text.size();
       text += tok_.piece(t);
-      if (tcc) {  // the open tool call, followed piece by piece (the markers are single tokens; a little slack anyway)
-        const size_t from = before > 16 ? before - 16 : 0;
+      if (tcc) {  // the open tool call, followed piece by piece
+        // (the window must hold the whole open marker: Gemma's / Qwen's are single tokens, but DeepSeek's DSML markers
+        //  are plain text written over several tokens, and a 1-byte final piece would leave the marker's start outside
+        //  a fixed slack)
+        static const size_t tcon_slack = std::max(strlen(tcc->open()), strlen(tcc->close()));
+        const size_t from = before > tcon_slack ? before - tcon_slack : 0;
         // (Qwen: a <tool_call> its reasoning writes is no call: taken as one, the answer after </think> failed the
         //  constraint at every token, each a scan of the whole vocabulary, and the real call went unchecked)
         const bool thinking = !gemma_ && co.enable_thinking && text.find(think_close_) == std::string::npos;
@@ -1210,7 +1215,7 @@
     // ARC_LOG_TOOLCALLS=file: every answer that writes a tool call, raw text and parsed calls (to see what a model
     // wrote when a call fails), one JSON line each
     if (const char* lf = getenv("ARC_LOG_TOOLCALLS")) {
-      if (text.find(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool" : "<tool_call>") != std::string::npos) {
+      if (text.find(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool" : ds_ ? "<｜DSML｜ calls>" : "<tool_call>") != std::string::npos) {
         Json j = Json::object(), pc = Json::array();
         for (const auto& c : calls) {
           Json o = Json::object();

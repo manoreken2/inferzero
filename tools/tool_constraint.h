@@ -438,6 +438,233 @@ class QwenCall : public ToolCon {
   }
 };
 
+// DeepSeek-V4.1 (src/chat_deepseek.h render / parse_tool_calls): one block per turn,
+//   <｜DSML｜ calls>\n  <｜DSML｜ invoke name="NAME">\n  <｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>\n ...  </｜DSML｜ invoke>\n [more invokes] </｜DSML｜ calls>
+// A string= parameter's value is any text (string="true") or a JSON value of its schema (string="false"). The
+// template tells the model string="true" for string parameters and string="false" for every other type, so a known
+// parameter type fixes that flag: the constraint requires it, which is what keeps a boolean or integer from arriving
+// as a raw string (the wrong-type calls seen on ds41) and keeps an unfinished call from ending at the end-of-sentence
+// token (the truncated calls). A value the model wrote well forms is sampled exactly as without the constraint.
+class DsmlCall : public ToolCon {
+ public:
+  explicit DsmlCall(const Json& tools) : ToolCon(tools) {}
+  // the markers, byte for byte as chat_deepseek.h writes them (the sources are UTF-8, /utf-8 keeps the literals)
+  const char* open() const override { return kOpen; }
+  const char* close() const override { return kCallsClose; }
+
+  static constexpr const char* kOpen = "<｜DSML｜ calls>";
+  static constexpr const char* kCallsClose = "</｜DSML｜ calls>";
+  static constexpr const char* kInvokeOpen = "<｜DSML｜ invoke name=\"";
+  static constexpr const char* kInvokeClose = "</｜DSML｜ invoke>";
+  static constexpr const char* kParamOpen = "<｜DSML｜ parameter name=\"";
+  static constexpr const char* kParamMid = "\" string=\"";
+  static constexpr const char* kParamGT = "\">";
+  static constexpr const char* kParamClose = "</｜DSML｜ parameter>";
+  // the markers' first characters: a close always starts `</｜DSML｜`, an open `<｜DSML｜ ` (the space then says
+  // which marker follows); a value must not hold one of these that does not grow into a whole marker
+  static constexpr const char* kCloseHead = "</｜DSML｜";
+  static constexpr const char* kOpenHead = "<｜DSML｜ ";
+
+  // s: the text after <｜DSML｜ calls>. FAIL / PARTIAL / DONE (the whole block, its </｜DSML｜ calls> included).
+  Res check(const std::string& s) const override {
+    size_t i = 0;
+    for (;;) {
+      skip_ws(s, i);
+      if (i >= s.size()) return PARTIAL;
+      // the block ends once every invoke is written; only the calls close is allowed once no invoke follows
+      if (starts(s, i, kCallsClose)) {
+        const Res r = literal(s, i, kCallsClose);
+        return r == DONE && i == s.size() ? DONE : r == PARTIAL ? PARTIAL : FAIL;
+      }
+      if (!starts(s, i, kInvokeOpen)) {  // could still be growing into an invoke or the close
+        if (is_prefix_of(s, i, kInvokeOpen) || is_prefix_of(s, i, kCallsClose)) return PARTIAL;
+        return FAIL;
+      }
+      const Res r = check_invoke(s, i);
+      if (r != DONE) return r;
+    }
+  }
+
+ private:
+  // one invoke block after <｜DSML｜ calls>, from i at its <｜DSML｜ invoke name="; advances past its </｜DSML｜ invoke>
+  Res check_invoke(const std::string& s, size_t& i) const {
+    Res r = literal(s, i, kInvokeOpen);
+    if (r != DONE) return r;
+    const size_t n0 = i;
+    while (i < s.size() && s[i] != '"') ++i;
+    std::string name = s.substr(n0, i - n0);
+    if (i >= s.size()) return name_prefix(name) ? PARTIAL : FAIL;  // (the name still being written)
+    if (s[i] != '"') return FAIL;
+    // the tool: strip a "ns::" the template may have prefixed, then look the parameters up
+    const size_t sep = name.rfind("::");
+    const std::string bare = sep == std::string::npos ? name : name.substr(sep + 2);
+    bool prefix = false;
+    const Json* params = find(bare, &prefix);
+    if (!params) params = find(name, &prefix);
+    if (!params) return prefix ? PARTIAL : FAIL;
+    ++i;  // the closing quote of the name
+    if ((r = literal(s, i, ">")) != DONE) return r;  // name="X" is followed by ">"
+    std::vector<std::string> seen;
+    const Json& props = (*params)["properties"];
+    const Json& addl = (*params)["additionalProperties"];
+    const bool any_key = addl.is_object() || addl.as_bool(false) || (!props.is_object() && !addl.is_bool());
+    for (;;) {
+      skip_ws(s, i);
+      if (i >= s.size()) return PARTIAL;
+      // A close, or even its first characters, is allowed only with every required parameter written: refusing just
+      // the finished tag is not enough, the model can only complete a started one and every other token is refused
+      // then, so the no-allowed-token fallback would write the refused close unconstrained (measured 2026-12-13:
+      // empty invokes on a cornered model). The same holds for a parameter's open where no key can be added.
+      const bool closing = starts(s, i, kInvokeClose);
+      // a bare `<` is still ambiguous (a parameter may follow and write the missing keys): the close starts at `</`
+      const bool close_part = !closing && is_prefix_of(s, i, kInvokeClose) && !is_prefix_of(s, i, kParamOpen);
+      if (closing || close_part) {
+        if (!required_ok(*params, seen)) return FAIL;
+        return closing ? literal(s, i, kInvokeClose) : PARTIAL;
+      }
+      if (!starts(s, i, kParamOpen)) {
+        // an ambiguous `<`: allowed if either way can still end well: a parameter can be added, or the invoke may
+        // close (every required key written). The started-close trap lives in the unambiguous branch above.
+        const bool ico = is_prefix_of(s, i, kInvokeClose);
+        const bool po = is_prefix_of(s, i, kParamOpen);
+        if ((po && jcon::more_keys(props, any_key, seen)) || (ico && required_ok(*params, seen))) return PARTIAL;
+        return FAIL;
+      }
+      if (!jcon::more_keys(props, any_key, seen)) return FAIL;  // (a parameter can no longer be added: props used up)
+      if ((r = literal(s, i, kParamOpen)) != DONE) return r;
+      const size_t k0 = i;
+      while (i < s.size() && s[i] != '"') ++i;
+      const std::string key = s.substr(k0, i - k0);
+      auto key_ok = [&](bool pre) {
+        if (std::find(seen.begin(), seen.end(), key) != seen.end() && !pre) return false;
+        if (any_key) return !key.empty() || pre;
+        for (const auto& [name2, v] : props.entries()) {
+          (void)v;
+          if (std::find(seen.begin(), seen.end(), name2) != seen.end()) continue;
+          if (pre ? name2.compare(0, key.size(), key) == 0 : name2 == key) return true;
+        }
+        return false;
+      };
+      if (i >= s.size()) return key_ok(true) ? PARTIAL : FAIL;
+      if (s[i] != '"' || !key_ok(false)) return FAIL;
+      seen.push_back(key);
+      if ((r = literal(s, i, kParamMid)) != DONE) return r;  // the key's quote then: `" string="`
+      if (i >= s.size()) return PARTIAL;  // (the true|false flag is the next thing the model writes)
+      static const Json any = Json::object();
+      const Json& vs = props[key].is_null() ? (addl.is_object() ? addl : any) : props[key];
+      const bool str_type = vs["type"].is_string() && vs["type"].str() == "string";
+      const bool known = vs["type"].is_string();
+      // string="  ->  "true" for a string parameter, "false" for every other known type (the template's rule); an
+      // unknown type allows either. The flag decides how the value is read: raw text vs JSON of the schema.
+      const bool w_true = starts(s, i, "true"), w_false = starts(s, i, "false");
+      if (!w_true && !w_false) {
+        if (is_prefix_of(s, i, "true") || is_prefix_of(s, i, "false")) return PARTIAL;
+        return FAIL;
+      }
+      bool is_str;
+      if (w_true) { if (known && !str_type) return FAIL; is_str = true; i += 4; }
+      else { if (known && str_type) return FAIL; is_str = false; i += 5; }
+      if ((r = literal(s, i, kParamGT)) != DONE) return r;  // ">"
+      // The value. A raw text value is any bytes but the start of a DSML marker: a marker head inside it must grow
+      // into the whole parameter close (the value's end) or into a new parameter's open (which cuts the value, no
+      // call), else it is a marker the model wrote wrong, refused here. Swallowing a broken close instead left the
+      // value holding the text of the following parameters (measured 2026-12-13: "Tokyo</｜DSML｜>...celsius" as city).
+      if (is_str) {
+        size_t e = std::string::npos, h = std::string::npos;
+        for (const char* head : {kCloseHead, kOpenHead}) {
+          const size_t p = s.find(head, i);
+          if (p != std::string::npos && (h == std::string::npos || p < h)) h = p;
+        }
+        if (h == std::string::npos) {
+          // the text may end inside a marker that is still growing (its bytes arrive split over tokens): that tail
+          // is the marker's start, not the value's end (measured 2026-12-13: without this a listed string could
+          // never start closing, every first byte of the close broke it and no token was left allowed)
+          for (const char* head : {kCloseHead, kOpenHead}) {
+            const std::string hd(head);
+            for (size_t k = std::min(s.size() - i, hd.size() - 1); k > 0; --k)
+              if (hd.compare(0, k, s, s.size() - k, k) == 0) { h = s.size() - k; break; }
+            if (h != std::string::npos) break;
+          }
+        }
+        // a string from a list (enum): the raw value must stay inside one of the listed values and match one when
+        // it closes, which is what keeps a stray quote from joining a listed word (measured: units "celsius">celsius")
+        const Json& en = vs["enum"];
+        if (en.is_array()) {
+          const std::string v = s.substr(i, h == std::string::npos ? std::string::npos : h - i);
+          bool exact = false, grows = false;
+          for (const Json& o : en.items()) {
+            const std::string opt = o.is_string() ? o.str() : std::string();
+            if (!opt.empty() && opt.size() >= v.size() && opt.compare(0, v.size(), v) == 0) {
+              if (opt.size() == v.size()) exact = true;
+              else grows = true;
+            }
+          }
+          if (h == std::string::npos ? !(exact || grows) : !exact) return FAIL;
+        }
+        if (h != std::string::npos) {
+          if (starts(s, h, kParamClose)) e = h;
+          else if (starts(s, h, kParamOpen)) return FAIL;  // (a new parameter cuts the value)
+          else if (is_prefix_of(s, h, kParamClose) || is_prefix_of(s, h, kParamOpen)) return PARTIAL;
+          else return FAIL;  // (the head grew into neither marker: a broken one)
+        }
+        if (e == std::string::npos) return PARTIAL;  // (the value grows freely until a marker)
+        i = e + std::string(kParamClose).size();
+        continue;
+      }
+      // a JSON value: it ends at the parameter's close and must fit the schema
+      const size_t e = s.find(kParamClose, i);
+      const size_t bad = s.find(kParamOpen, i);
+      if (bad != std::string::npos && (e == std::string::npos || bad < e)) return FAIL;  // (a new parameter cuts this one)
+      if (e == std::string::npos) {  // the value still being written
+        // the end of the text may already be the start of </｜DSML｜ parameter>: those bytes are cut before the
+        // JSON check, they are the tag's first characters, not the value's last ones
+        std::string v = s.substr(i);
+        const std::string pc(kParamClose);
+        for (size_t k = std::min(v.size(), pc.size() - 1); k > 0; --k)
+          if (pc.compare(0, k, v, v.size() - k, k) == 0) { v.resize(v.size() - k); break; }
+        if (!v.empty() && checker(vs).check(v) == FAIL) return FAIL;
+        i = s.size();
+        return PARTIAL;
+      }
+      std::string v = s.substr(i, e - i);
+      // a JSON value: it must fit the schema; the "\n" settles a scalar: a bare number / true / null is only PARTIAL
+      // on its own (it could still grow), complete once the parameter's close ended it
+      if (known && checker(vs).check(v + "\n") != DONE) return FAIL;
+      i = e + std::string(kParamClose).size();
+    }
+  }
+
+  // every parameter the schema requires among the keys written so far
+  static bool required_ok(const Json& params, const std::vector<std::string>& seen) {
+    for (const Json& q : params["required"].items())
+      if (std::find(seen.begin(), seen.end(), q.str()) == seen.end()) return false;
+    return true;
+  }
+  bool name_prefix(const std::string& part) const {
+    for (const auto& [n, p] : tools_) { (void)p; if (n.compare(0, part.size(), part) == 0) return true; }
+    return false;
+  }
+  static bool starts(const std::string& s, size_t i, const char* t) {
+    return s.compare(i, std::string(t).size(), t) == 0;
+  }
+  // s, from i, is a non-empty proper prefix of t (the marker still being written)
+  static bool is_prefix_of(const std::string& s, size_t i, const char* t) {
+    const std::string tt(t);
+    const size_t n = s.size() - i;
+    if (n == 0 || n >= tt.size()) return false;
+    return tt.compare(0, n, s, i, n) == 0;
+  }
+  static void skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && (s[i] == '\n' || s[i] == ' ')) ++i;  // (the template's example indents the invoke lines)
+  }
+  mutable std::unordered_map<const Json*, std::unique_ptr<jcon::Checker>> checkers_;
+  jcon::Checker& checker(const Json& vs) const {
+    auto it = checkers_.find(&vs);
+    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false)).first;
+    return *it->second;
+  }
+};
+
 // One sampling step inside an open call: whether a token's text keeps the call valid (the predicate of
 // Sampler::sample_allowed). Where few tokens fit (a parameter's name, an enum value, a closing tag) the sampler goes
 // far down the vocabulary, up to all of it, and each candidate was the call copied and parsed. The checks are

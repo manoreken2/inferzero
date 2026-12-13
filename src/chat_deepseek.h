@@ -433,8 +433,11 @@ inline std::string render(const Json& messages, const Json& tools, const Json& k
 }
 
 // "<｜DSML｜ calls>" blocks -> OpenAI tool calls: invoke name + parameters (string="true" values as text, the rest
-// read as JSON, kept as text when they do not parse)
-inline std::vector<chat::ToolCall> parse_tool_calls(const std::string& text) {
+// read as JSON, kept as text when they do not parse). rescue_cut: for the final answer, an invoke the model left
+// unclosed (the generation stopped or ran out of tokens mid-call) is kept with the parameters it had written, and a
+// malformed one is skipped instead of dropping every call after it. Without it (streaming) a call appears whole, only
+// at its closing invoke tag, so a partial one never reaches the client as a call.
+inline std::vector<chat::ToolCall> parse_tool_calls(const std::string& text, bool rescue_cut = false) {
   std::vector<chat::ToolCall> calls;
   const std::string invoke_close = "</" + kDsmlBar + " invoke>";
   const std::string param_close = "</" + kDsmlBar + " parameter>";
@@ -443,18 +446,30 @@ inline std::vector<chat::ToolCall> parse_tool_calls(const std::string& text) {
     const size_t ns = pos + kInvokeOpen.size();
     const size_t ne = text.find("\">", ns);
     const size_t ie = text.find(invoke_close, ns);
-    if (ne == std::string::npos || ie == std::string::npos || ne > ie) break;
+    // the parameters of this invoke live up to its close; with no close (rescue) they end at the next invoke or the
+    // text's end, so a call cut before its </｜DSML｜ invoke> keeps what it wrote
+    const size_t next_open = text.find(kInvokeOpen, ns);
+    size_t end;
+    if (ie != std::string::npos) end = ie;
+    else if (rescue_cut && next_open != std::string::npos) end = next_open;
+    else if (rescue_cut) end = text.size();
+    else break;
+    if (ne == std::string::npos || ne > end) {  // the name never closed: no call to be had here
+      if (!rescue_cut) break;
+      pos = ns;
+      continue;
+    }
     chat::ToolCall tc;
     tc.name = text.substr(ns, ne - ns);
     size_t p = ne + 2;
-    while (p < ie) {
+    while (p < end) {
       const size_t ps = text.find(kParamOpen, p);
-      if (ps == std::string::npos || ps >= ie) break;
+      if (ps == std::string::npos || ps >= end) break;
       const size_t ks = ps + kParamOpen.size();
       const size_t ke = text.find("\" string=\"", ks);
       const size_t ps2 = text.find("\">", ke == std::string::npos ? ke : ke + 10);
       const size_t pe = text.find(param_close, ps);
-      if (ke == std::string::npos || ps2 == std::string::npos || pe == std::string::npos || pe > ie) break;
+      if (ke == std::string::npos || ps2 == std::string::npos || pe == std::string::npos || pe > end) break;
       const std::string key = text.substr(ks, ke - ks);
       const bool is_str = text.compare(ke + 10, 4, "true") == 0;
       const std::string val = text.substr(ps2 + 2, pe - ps2 - 2);
@@ -465,8 +480,9 @@ inline std::vector<chat::ToolCall> parse_tool_calls(const std::string& text) {
       }
       p = pe + param_close.size();
     }
-    pos = ie + invoke_close.size();
-    calls.push_back(std::move(tc));
+    if (!tc.name.empty() || tc.arguments.size()) calls.push_back(std::move(tc));
+    pos = ie != std::string::npos ? ie + invoke_close.size() : end;
+    if (ie == std::string::npos && end == text.size()) break;  // (the cut call ran to the end, nothing after it)
   }
   return calls;
 }
@@ -535,7 +551,7 @@ class OutputParser : public chat::OutputParserBase {
     return chat::trim(c);
   }
   std::vector<chat::ToolCall> tool_calls(const std::string& text) const override {
-    return parse_tool_calls(after_think(text));
+    return parse_tool_calls(after_think(text), true);  // (rescue: a call cut before its close keeps its parameters)
   }
   std::vector<chat::PartialToolCall> partial_tool_calls(const std::string& text, bool) const override {
     std::vector<chat::PartialToolCall> v;
