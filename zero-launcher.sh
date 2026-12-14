@@ -16,6 +16,8 @@
 # --budget auto|off|N (the decoded weights kept to make prompts faster: auto, the default, as many as fit; off: none,
 # less memory and slower prompts; N GiB), --gpu-order a,b (the card to use, e.g. 1, or a split's, GPU 0 first;
 # default: measured),
+# --main-gpu N (the main card, GPU 0 of a split, by the number --gpu-order uses) and --gpus a,b,c (the split's cards by
+# number, in any order, the first the main one; --main-gpu goes first and leaves the list; --gpus N is the count),
 # --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
 # --no-browser, --no-webui (API only, no web UI: /v1/*, /health, /props; for use from other machines behind a reverse
@@ -1400,13 +1402,51 @@ model_dirs() {  # ADD REMOVE
   [ -n "${ARC_MODEL_DIRS:-}" ] && say "  and ARC_MODEL_DIRS: $ARC_MODEL_DIRS"
   return 0
 }
-usage() { sed -n '2,27p' "$SELF" | sed 's/^# \{0,1\}//'; }
+# --main-gpu N and --gpus a,b,c (#131, item 3): the cards chosen by hand, written as serverz's --gpus count and its
+# ARC_GPU_ORDER (first = main, GPU 0 of the split, then the rest in the order given), as --gpu-order a,b says by hand.
+# --main-gpu goes first and is taken out of the list when it is in it; a list is two cards or more (one: --main-gpu).
+# --gpus N (a count) and --gpu-order alone work as before; a choice of cards and --gpu-order together are refused.
+gpu_total() {  # the Intel GPUs lspci shows (iGPUs too: the driver numbers them all); 0: not known, nothing checked
+  [ -z "${ZE_AFFINITY_MASK:-}" ] || { printf 0; return 0; }  # (a mask numbers the cards again)
+  lspci 2>/dev/null | grep -Ei 'vga|display|3d' | grep -ci intel || true
+}
+gpu_pick() {  # MAIN_GPU, GPU_LIST, GPUS -> GPUS (the list's count) and GPU_ORDER; 2 with a message when refused
+  [ -n "$MAIN_GPU" ] || [ -n "$GPU_LIST" ] || return 0
+  if [ -n "$GPU_ORDER" ]; then
+    err "zero-launcher: --main-gpu / --gpus a,b and --gpu-order both set the order: use one of them"; return 2
+  fi
+  local n c m="" cards=() order=() seen=" "
+  if [ -n "$MAIN_GPU" ]; then
+    if ! [[ "$MAIN_GPU" =~ ^[0-9]{1,2}$ ]]; then
+      err "zero-launcher: --main-gpu: a card's number, as --gpu-order's (e.g. 1)"; return 2
+    fi
+    m=$((10#$MAIN_GPU)); order+=("$m")
+  fi
+  if [ -n "$GPU_LIST" ]; then
+    IFS=, read -r -a cards <<< "$GPU_LIST"
+    for c in "${cards[@]}"; do
+      c=$((10#$c))
+      case "$seen" in *" $c "*) err "zero-launcher: --gpus: card $c is named twice"; return 2;; esac
+      seen+="$c "
+      [ "$c" = "$m" ] || order+=("$c")
+    done
+  fi
+  n=$(gpu_total)
+  for c in "${order[@]}"; do
+    if [ "${n:-0}" -gt 0 ] && [ "$c" -ge "$n" ]; then
+      err "zero-launcher: card $c is not there: the Intel GPUs found number $n (cards 0 to $((n - 1)))"; return 2
+    fi
+  done
+  [ -z "$GPU_LIST" ] || GPUS=${#order[@]}
+  local IFS=,; GPU_ORDER="${order[*]}"
+}
+usage() { sed -n '2,29p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
   local mode="" arg_model="" arg_dl="" md_add="" md_rm=""
   PORT=8090; HOST=""; GPUS=0; NO_BROWSER=0; API_ONLY=0; YES=0; MTP=0; INSTALL_SERVICE=0; SERVICE_NAME=inferzero
   THINK=8192; SESS_GB=8; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows: the launcher spec A2 / A3, 2026-11-22)
-  REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; GPU_ORDER=""
+  REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""
   local opt_args=() a no_saved=0
   opt_load
   cat_load; SW_PC=$(sw_pc_kinds)
@@ -1432,6 +1472,7 @@ main() {
       --ctx|-c) CTX=${2:-}; shift;;
       --budget) BUDGET=${2:-}; shift; [ "$BUDGET" = auto ] && BUDGET="";;
       --gpu-order) GPU_ORDER=${2:-}; shift;;
+      --main-gpu) MAIN_GPU=${2:-x}; shift;;  # (a missing value is "x": refused by gpu_pick)
       --log-dir) LOG_DIR=${2:-}; shift; case "$LOG_DIR" in ''|/*) ;; *) LOG_DIR="$PWD/$LOG_DIR";; esac;;  # (absolute: serverz runs in the package folder)
       --model-dirs) mode=model_dirs;;
       --add-model-dir) md_add=${2:-}; shift; mode=model_dirs;;
@@ -1455,6 +1496,9 @@ main() {
     case "${x%%=*}" in --port|--host) err "zero-launcher: ${x%%=*} after --: give it to the launcher itself (before --)"; return 2;; esac
   done
   [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { err "zero-launcher: --port: 1..65535"; return 2; }
+  case "$GPUS" in *,*) GPU_LIST=$GPUS; GPUS=0;; esac  # (--gpus a,b: the cards, gpu_pick)
+  [ -z "$GPU_LIST" ] || [[ "$GPU_LIST" =~ ^[0-9]{1,2}(,[0-9]{1,2})+$ ]] ||
+    { err "zero-launcher: --gpus: a number, or two cards or more by number (e.g. 1,0,2)"; return 2; }
   [[ "$GPUS" =~ ^[0-9]+$ ]] || { err "zero-launcher: --gpus: a number"; return 2; }
   [[ "$THINK" =~ ^-?[0-9]+$ ]] || { err "zero-launcher: --think-budget: a number of tokens (-1: no limit)"; return 2; }
   [[ "$SESS_GB" =~ ^[0-9]+([.][0-9]+)?$ ]] || { err "zero-launcher: --session-cache-gb: GB (0: off)"; return 2; }
@@ -1463,6 +1507,7 @@ main() {
   [ -z "$BUDGET" ] || [ "$BUDGET" = off ] || [[ "$BUDGET" =~ ^[0-9]+([.][0-9]+)?$ ]] || { err "zero-launcher: --budget: auto, off or a number of GiB"; return 2; }
   [ "$BUDGET" = 0 ] && BUDGET=off
   [ -z "$GPU_ORDER" ] || [[ "$GPU_ORDER" =~ ^[0-9]+(,[0-9]+)*$ ]] || { err "zero-launcher: --gpu-order: the cards by number, GPU 0 first (e.g. 1,0)"; return 2; }
+  gpu_pick || return $?
   [ "$REPLACE_SERVICE" = 1 ] && [ "$INSTALL_SERVICE" != 1 ] && { err "zero-launcher: --replace-service needs --install-service"; return 2; }
   case "$DSPARK" in
     auto|off) ;;

@@ -125,7 +125,8 @@ saves a round trip; most items take a minute on a small change.
     size-agnostic loops;
   - no barriers in divergent control flow;
   - local memory sized for an explicit work-group size;
-  - no register spills on the compiler users have (ocloc 26.40, `tools/kernel_isa.sh`) for DG2 and BMG;
+  - register spills counted (ocloc 26.40, `tools/kernel_isa.sh`, for DG2 and BMG) and named in the description; a form
+    that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
   - **no more kernel launches than the budget:** `tests/test_launch_budget.ps1` passes on your card's rows
     (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
     row fails (OVER): a launch was added, and a generated token's launches cost time on the B-series even when its
@@ -331,8 +332,9 @@ Inkling 2 Mini is the most recent model added, and the example to follow (`zero/
 - **No new `ARC_*` switch** unless a measurement needs one. Fewer is the goal.
 - **No silent gaps.** Whatever doesn't work yet on the branch is refused at load with a clear message, never left to
   give wrong output.
-- **No register spills** in the model's kernels on the compiler users have (ocloc 26.40: `tools/kernel_isa.sh`), on
-  tgllp, mtl, arl-h, lnl, dg2-g10, dg2-g11, bmg-g21 and bmg-g31.
+- **Register spills are counted, not forbidden:** the model's kernels with ocloc 26.40 (`tools/kernel_isa.sh`), on
+  tgllp, mtl, arl-h, lnl, dg2-g10, dg2-g11, bmg-g21 and bmg-g31. A form that spills stays where it measures faster than
+  the ones that don't ([docs/spills.md](docs/spills.md), "The rule").
 - **No Python,** conversion scripts included, and no new library dependencies.
 
 ### 3.5 Order of work and testing

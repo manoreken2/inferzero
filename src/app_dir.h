@@ -17,39 +17,52 @@
 #include <string>
 #include <vector>
 
-inline std::string app_dir() {
-  static const std::string dir = [] {
-    namespace fs = std::filesystem;
+inline std::filesystem::path app_dir() {
+  namespace fs = std::filesystem;
+  static const fs::path dir = [] {
     std::error_code ec0;
-    if (const char* d = getenv("ARC_DATA_DIR"); d && *d) {  // (absolute: a relative one moved with the current folder)
-      const fs::path a = fs::absolute(d, ec0);
-      return ec0 ? std::string(d) : a.string();
-    }
-    const char* up = plat::home_env();  // (%USERPROFILE%; $HOME on Linux; the account's own where unset, absolute)
 #ifdef _WIN32
+    if (const wchar_t* d = _wgetenv(L"ARC_DATA_DIR"); d && *d) {
+      const fs::path p(d), a = fs::absolute(p, ec0);
+      return ec0 ? p : a;
+    }
+    const fs::path home = plat::home_path();
+    const wchar_t* la = _wgetenv(L"LOCALAPPDATA");
     const char* home_var = "USERPROFILE";
 #else
+    if (const char* d = getenv("ARC_DATA_DIR"); d && *d) {
+      const fs::path p(d), a = fs::absolute(p, ec0);
+      return ec0 ? p : a;
+    }
+    const char* up = plat::home_env();
+    const fs::path home = up ? fs::path(up) : fs::absolute(".", ec0);
+    const char* la = getenv("LOCALAPPDATA");
     const char* home_var = "HOME";
 #endif
-    if (plat::home_fallback()) LOG_WRN("inferzero: %s is not set: the data folder in the account's home, %s\n", home_var, up);
-    else if (!up)
+    if (plat::home_fallback()) LOG_WRN("inferzero: %s is not set: the data folder in the account's home\n", home_var);
+    else if (home.empty())
       LOG_WRN("inferzero: no home folder found (HOME / USERPROFILE unset): the data folder in the current one, made absolute\n");
-    const char* la = getenv("LOCALAPPDATA");
-    const fs::path home = up ? fs::path(up) : fs::absolute(".", ec0);
     const fs::path now = home / ".inferzero";
     std::error_code ec;
-    if (fs::exists(now, ec)) return now.string();
+    if (fs::exists(now, ec)) return now;
     // (the older places, newest first, with the text a state file may hold for them)
-    std::vector<std::pair<fs::path, std::string>> olds = {{home / ".arcinferzero", (home / ".arcinferzero").string()},
-                                                          {home / "arcinferzero", (home / "arcinferzero").string()}};
+    std::vector<std::pair<fs::path, std::string>> olds = {
+        {home / ".arcinferzero", plat::path_utf8(home / ".arcinferzero")},
+        {home / "arcinferzero", plat::path_utf8(home / "arcinferzero")}};
     if (la) {
+#ifdef _WIN32
+      const fs::path local(la);
+      olds.push_back({local / "arcinferzero", ""});
+      olds.push_back({local / "arcinfer", ""});
+#else
       olds.push_back({fs::path(la) / "arcinferzero", std::string(la) + "/arcinferzero"});
       olds.push_back({fs::path(la) / "arcinfer", std::string(la) + "/arcinfer"});
+#endif
     }
     for (const auto& [old, mixed] : olds) {
       if (!fs::is_directory(old, ec)) continue;
       fs::rename(old, now, ec);
-      if (ec) return old.string();
+      if (ec) return old;
       // (the full paths some state files hold: a model package's path in last-model.txt, launcher.json, server.json,
       //  the context cache's keys in zero\ctx-auto.txt; matched in any case, as Windows paths are)
       for (const char* f : {"last-model.txt", "launcher.json", "server.json", "ctx-auto.txt", "zero/ctx-auto.txt"}) {
@@ -68,7 +81,7 @@ inline std::string app_dir() {
           for (char& c : x) c = (char)std::tolower((unsigned char)c);
           return x;
         };
-        const std::string o = old.string(), n = now.string();
+        const std::string o = plat::path_utf8(old), n = plat::path_utf8(now);
         const bool lower_file = std::string(f).find("ctx-auto") != std::string::npos;
         const std::pair<std::string, std::string> subs[] = {{dbl(o), dbl(n)}, {o, n}, {mixed, n}};
         std::string s = ss.str();
@@ -88,9 +101,9 @@ inline std::string app_dir() {
         }
         if (changed) std::ofstream(p, std::ios::binary) << s;
       }
-      return now.string();
+      return now;
     }
-    return now.string();
+    return now;
   }();
   return dir;
 }

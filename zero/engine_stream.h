@@ -603,6 +603,41 @@
   uint64_t gen_waits_ = 0;
   int seg_n_ = 0;  // tokens of the layer-major segment being processed (0: none)
   std::vector<int> stream_ids_;  // (stream_layer's expert ids)
+  // (ARC_XHOST, zero/xcache.h: each one-token layer's expert list copied to the host without a wait, xh_tiles_, its
+  //  layer in xh_il_; read at the next token's start, when the GPU has finished the token: the used experts kept
+  //  cached, the ones read from the tier moved into slots in the background)
+  static constexpr int kXhVisits = 256;
+  int* xh_host_ = nullptr;
+  cl_mem xh_tiles_ = nullptr;
+  int xh_stride_ = 0;
+  std::vector<int> xh_il_;
+  void xhost_record(int il, int NU) {
+    if ((int)xh_il_.size() >= kXhVisits) return;
+    if (!xh_tiles_) {
+      xh_stride_ = 1 + 3 * NU;
+      xh_host_ = (int*)zrt::host_alloc((size_t)kXhVisits * xh_stride_ * 4);
+      host_ptrs_.push_back(xh_host_);  // (both freed by release_all)
+      xh_tiles_ = zrt::wrap(xh_host_, (size_t)kXhVisits * xh_stride_ * 4);
+      mems_.push_back(xh_tiles_);
+    }
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, mtiles_, xh_tiles_, 0, xh_il_.size() * xh_stride_ * 4, xh_stride_ * 4, 0,
+                                 nullptr, nullptr));
+    xh_il_.push_back(il);
+  }
+  void xhost_token_start() {
+    if (!xh_il_.empty()) {
+      zrt::sync();  // (the token before finished: its lists are in xh_host_; nearly always idle here already)
+      std::vector<int> ids;
+      for (size_t v = 0; v < xh_il_.size(); ++v) {
+        const int* tl = xh_host_ + v * xh_stride_;
+        ids.clear();
+        for (int t = 0; t < tl[0] && 1 + 3 * t < xh_stride_; ++t) ids.push_back(tl[1 + 3 * t]);
+        xc_->xhost_note(xh_il_[v], ids.data(), ids.size());
+      }
+      xh_il_.clear();
+    }
+    xc_->fill_commit();  // (the moves that finished: their experts read from slots from here)
+  }
   int xall_prev_il_ = 1 << 30;   // (ARC_XALL: the last MoE layer of one token; a lower one starts the next token)
   using hclk = std::chrono::steady_clock;
   static double hms(hclk::time_point a) { return std::chrono::duration<double, std::milli>(hclk::now() - a).count(); }

@@ -2,8 +2,9 @@
 // as possible", "for all possible switches", "selectable", "with an untimed warm-up kernel and a progress bar").
 // Every gemm_xw8 form the engine can run with both operands packed (the Alchemist / 140T preset), at each token count
 // asked:
-//   stage 0  build each; a form that spills (registers kept in memory) or does not build is dropped;
-//   stage 1  each survivor, every shape: one untimed launch, then 3 timed (the median), quick, so the slow ones cost
+//   stage 0  build each; one that does not build is dropped. One that spills (registers kept in memory) is timed as
+//            the others, its spill beside the time: the fastest wins (docs/spills.md, since 2026-12-13);
+//   stage 1  each of them, every shape: one untimed launch, then 3 timed (the median), quick, so the slow ones cost
 //            little;
 //   stage 2  the best --top of each token count again with --iters runs, bit for bit against the plain kernel;
 //   stage 3  the best 3 with the row-group order (ARC_GEMM_RG 1 / 2 / 4 / 8) and, without local memory, the prefetch
@@ -294,16 +295,15 @@ static int run_all(ClRt& cl, const std::string& src, bool emu, double peak, cons
       if (c.spill) {
         ++n_spill;
         spilled.push_back(c.name + " " + std::to_string(c.spill) + " B");
-      } else {
-        ok.push_back(c);
       }
+      ok.push_back(c);
     } catch (const std::exception&) {
       ++n_fail;
       failed.push_back(c.name);
     }
     all_bar("built (stage 0)", i + 1, cs.size(), tb);
   }
-  printf("stage 0: %zu build without a spill (%zu spill, %zu do not build)\n", ok.size(), n_spill, n_fail);
+  printf("stage 0: %zu build (%zu of them spill, timed as the others; %zu do not build)\n", ok.size(), n_spill, n_fail);
   auto list = [](const char* what, const std::vector<std::string>& v) {
     if (v.empty()) return;
     printf("  %s: %s", what, v[0].c_str());
@@ -320,7 +320,7 @@ static int run_all(ClRt& cl, const std::string& src, bool emu, double peak, cons
   list("do not build", failed);
   if (sel.stages.find_first_of("123") == std::string::npos) return 0;
 
-  // ---- stage 1: each survivor at each token count, the quick look
+  // ---- stage 1: each form at each token count, the quick look
   for (Cand& c : ok) c.score.assign(Ms.size(), 0), c.diff.assign(Ms.size(), 0);
   tb = clock::now();
   for (size_t i = 0; i < ok.size(); ++i) {
@@ -365,10 +365,11 @@ static int run_all(ClRt& cl, const std::string& src, bool emu, double peak, cons
     }
     printf("\n%d tokens: the best %zu of stage 1%s (TOPS over the %zu shapes together)\n", M, r.size(),
            s2 ? (", " + std::to_string(iters) + " runs each").c_str() : " (3 runs each)", shapes.size());
-    printf("  %-26s %8s %9s %8s %6s  %s\n", "form", "binary", "ms", "TOPS", "% pk", "bits vs plain");
+    printf("  %-26s %8s %8s %9s %8s %6s  %s\n", "form", "binary", "spill", "ms", "TOPS", "% pk", "bits vs plain");
     for (const Cand* c : r) {
       const double t = ops1 * M / c->score[mi] / 1e9;
-      printf("  %-26s %5zu KB %9.3f %8.1f %5.0f%%  %s\n", c->name.c_str(), c->bin / 1024, c->score[mi], t,
+      printf("  %-26s %5zu KB %6zu B %9.3f %8.1f %5.0f%%  %s\n", c->name.c_str(), c->bin / 1024, c->spill,
+             c->score[mi], t,
              peak > 0 ? 100 * t / peak : 0.0,
              !s2 ? "(stage 2 not run)" : c->diff[mi] ? (std::to_string(c->diff[mi]) + " values differ").c_str() : "identical");
     }
@@ -406,9 +407,10 @@ static int run_all(ClRt& cl, const std::string& src, bool emu, double peak, cons
               if (ms < best_ms && !diff_of(v.k, &v, mi, M, best_rg)) best_ms = ms, best = v;
             }
       }
-      printf("  -> %-23s ARC_GEMM_RG=%d%s: %.3f ms (%.1f TOPS)%s\n", c->name.c_str(), best_rg,
+      const std::string sp = c->spill ? ", spills " + std::to_string(c->spill) + " bytes a thread" : "";
+      printf("  -> %-23s ARC_GEMM_RG=%d%s: %.3f ms (%.1f TOPS%s)%s\n", c->name.c_str(), best_rg,
              best.pf >= 0 ? (" PF " + std::to_string(best.pf) + " PFD " + std::to_string(best.pfd)).c_str() : "", best_ms,
-             ops1 * M / best_ms / 1e9, s3 ? "" : " (stage 3 not run: the default order)");
+             ops1 * M / best_ms / 1e9, sp.c_str(), s3 ? "" : " (stage 3 not run: the default order)");
       if (ef) fprintf(ef, "%d %d %.3f %s ARC_GEMM_RG=%d\n", M, shown, best_ms, best.env().c_str(), best_rg);
     }
   }

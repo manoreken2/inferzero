@@ -19,25 +19,28 @@
 #include <string>
 #include <vector>
 
-inline std::string kcache_dir(const std::string& base, const std::string& driver) {
+inline std::filesystem::path kcache_dir(const std::filesystem::path& base, const std::string& driver) {
   std::string tag;
   for (char c : driver) tag.push_back((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-' ? c : '_');
   if (tag.empty()) tag = "unknown";
   if (tag.size() > 64) tag.resize(64);
-  return base + PLAT_SEP "drv-" + tag;
+  return base / ("drv-" + tag);
 }
 
-inline std::string kcache_tmp(const std::string& path) {
+inline std::filesystem::path kcache_tmp(const std::filesystem::path& path) {
   static std::atomic<unsigned> seq{0};
-  return path + ".tmp." + std::to_string(plat::process_id()) + "." + std::to_string(seq++);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp.";
+  tmp += std::to_string(plat::process_id()) + "." + std::to_string(seq++);
+  return tmp;
 }
 
-inline void kcache_touch(const std::string& path) {
+inline void kcache_touch(const std::filesystem::path& path) {
   std::error_code ec;
   std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
 }
 
-inline void kcache_sweep(const std::string& base, const std::string& cur) {
+inline void kcache_sweep(const std::filesystem::path& base, const std::filesystem::path& cur) {
   static std::atomic<bool> done{false};
   if (done.exchange(true)) return;
   namespace fs = std::filesystem;

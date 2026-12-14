@@ -23,7 +23,7 @@ done
 if [ -n "$release" ] && ! [[ "$release" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "--release: yyyy.MM.dd.NN with two digits for NN, e.g. 2026.11.14.13 (got $release)" >&2; exit 2
 fi
-progs=(runz serverz mgpu_probe ref_forward gpu_bench xw_peak gemm_check membw_probe clinfo gemv_grid tile_probe)
+progs=(runz serverz mgpu_probe ref_forward gpu_bench xw_peak gemm_check membw_probe clinfo gemv_grid)
 # (xw_peak: gpu_sweep.sh's phase X, 2026-11-21; gemm_check: the contributor kit's check of the GEMM layer,
 #  2026-12-01; membw_probe / clinfo: gemv_probe.sh's read rate and header, #121, 2026-12-07; gemv_grid: the GEMV's
 #  grid without decode, #121)

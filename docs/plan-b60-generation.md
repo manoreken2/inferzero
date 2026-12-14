@@ -232,10 +232,12 @@ the model repeat a token; not taken again on real text.
 - `moe_gateup` and `moe_down`: 512 a tile, launched for 32 tiles since 2026-12-12 (40 before: more than there can be,
   as a tile holds at least one slot): 16,384. How many tiles there are is known on the GPU only; the rest start and
   return.
-- **What the empty ones cost, `bench/tile_probe` (no model needed):** on the laptop nothing that shows. 8 real tiles
-  launched for 8 / 32 / 40: gate / up 187.1 / 189.1 / 187.4 us, down 182.8 / 182.9 / 183.3. 32 empty tiles alone take
+- **What the empty ones cost (`bench/tile_probe`, removed 2026-12-13: it lost a B70):** on the laptop nothing shows.
+  8 real tiles launched for 8 / 32 / 40: gate / up 187.1 / 189.1 / 187.4 us, down 182.8 / 182.9 / 183.3. 32 empty tiles
+  alone take
   7.2 us (one: 2.1), but behind real work that disappears. An indirect launch of the exact count is 1-2 us slower than
-  the fixed one. A B70, whose real tiles finish sooner, is to be measured; if it is the same there, no indirect launch.
+  the fixed one. A B70 (WitcherWanderer, #122): 8 real tiles launched for 8 / 32 / 40: 29.56 / 29.50 / 29.62 us. The
+  empty ones cost nothing there either: no indirect launch, whose first one lost that card.
 - `hc_down1`: 2,176, as one row's form (`ARC_HC_DOWN_WAVE` changes one row only). `hc_up1`: 2,048.
 - The shared gate and up: 512 each.
 
@@ -249,7 +251,7 @@ the model repeat a token; not taken again on real text.
 **After the owner's profile, which sets the order:**
 
 - a. The expert launches for the tiles there can be: done (2026-12-12). For the tiles there are (an indirect launch,
-  whose count needs a barrier first): only if `tile_probe` shows a cost on a B70.
+  whose count needs a barrier first): not needed, the empty ones cost nothing on a B70.
 - b. The router, the shared gate and up in one launch for 2-8 rows.
 - c. The combines in the next mixer for 2-8 rows: `hc_up1` with the fixed shape spilled at 3-8 rows, so check the
   spills at 2, 3, 4 and 8 rows first, as for b and d.
@@ -286,12 +288,13 @@ the model repeat a token; not taken again on real text.
     would requantize all 160 of them, so expect worse, about fast mode's accuracy (0.0185 / 0.0189 on the 12-08
     sets), and fast mode already has the Q8_0 mixers and its other savings.
 
-- **ARC_HC_UPQ=0 as the B-series default (3a): dropped.** Andr010's A B B A showed it as a wash on the wall clock:
-  plain steps 18.19 / 18.31 ms fused against 18.49 / 17.92 separate.
+- **ARC_HC_UPQ=0 as the B-series default (3a): dropped, then taken (2026-12-13: +7 % on a B60 and a B70).**
+  Andr010's A B B A showed it as a wash: plain steps 18.19 / 18.31 ms fused against 18.49 / 17.92 apart.
 - **The fused hc_up1 (-DHC_UPQ) at 54 % of bandwidth against the separate form's 68 %: not a gap.** The ~7.7 us a
   launch it adds are fences and barriers, not bytes (docs/lessons-intel-arc-igpu.md, Measurement). The profile
   serializes the kernels, so it shows that cost, but it hides the launch the separate form adds; plain steps show
   both.
-- **An idea, not built: -DHC_UPQ_SGA.** Each sub-group would count itself in (256 a superblock) after its own release
+- **An idea, not built (and the fused form it changes is removed): -DHC_UPQ_SGA.** Each sub-group would count
+  itself in (256 a superblock) after its own release
   fence, instead of the work-group barriers. The last sub-group to arrive would quantize the superblock's rows. Bit
   for bit; it would need a B60 A B B A to show a gain.

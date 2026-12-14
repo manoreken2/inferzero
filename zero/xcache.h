@@ -317,17 +317,46 @@ struct XCache {
   // takes slots away (a launch that ran out of memory), so the engine checks it at each layer, not only at the token's
   // start. The layers that skip ensure() leave the LRU order as it was; with every expert cached it is never used.
   bool all_in_ok = false;
+  static bool xhost() {
+    static const bool v = getenv("ARC_XHOST") && atoi(getenv("ARC_XHOST")) != 0;
+    return v;
+  }
+  // (ARC_XHOST: layer l's experts ids[0..n) used by the token before, its routing read without a wait: the cached
+  //  ones to the LRU front, the others copied into slots in the background (fill: from the tier, every expert there))
+  void xhost_note(int l, const int* ids, size_t n) {
+    if (pool_of.empty() || l < 0 || l >= NL || pool_of[l] < 0) return;
+    Pool& P = pools[pool_of[l]];
+    std::vector<int> miss;
+    for (size_t i = 0; i < n; ++i) {
+      const int e = ids[i];
+      if (e < lo_ || e >= hi_) continue;
+      const int s = where[(size_t)l * NE + e];
+      if (s >= 0) unlink(P, s), push_front(P, s);
+      else miss.push_back(e);
+    }
+    if (!miss.empty()) fill(l, miss.data(), miss.size());
+  }
   bool all_in() {
     all_in_ok = false;
     // (a prefetch still writing slots: the usual path. Once joined, no barrier is owed for its copies, a cancelled
     //  prompt's included: its thread ends only after list_wait(), and a failed one's experts left `where`)
     if (pf_.joinable() || NL <= 0) return false;
+    // (ARC_XHOST=1: an expert not in a slot but in the RAM tier (pinned host memory) counts too: its xaddr points at
+    //  the tier's record and the kernels read it over PCIe, the same bytes. Set again at each token's first MoE
+    //  layer, so a record ensure() gave back between tokens is never read)
+    const bool host = xhost();
+    for (int l = 0; l < NL; ++l) {
+      if (pool_of[l] < 0) continue;
+      for (int e = lo_; e < hi_; ++e)
+        if (where[(size_t)l * NE + e] < 0 && !(host && st.ram_src(l, e))) return false;
+    }
     for (int l = 0; l < NL; ++l) {
       if (pool_of[l] < 0) continue;
       const Pool& P = pools[pool_of[l]];
-      for (int e = lo_; e < hi_; ++e)
-        if (where[(size_t)l * NE + e] < 0) return false;
-      for (int e = lo_; e < hi_; ++e) xaddr[(size_t)l * NE + e] = (uint64_t)P.addr[where[(size_t)l * NE + e]];
+      for (int e = lo_; e < hi_; ++e) {
+        const int s = where[(size_t)l * NE + e];
+        xaddr[(size_t)l * NE + e] = s >= 0 ? (uint64_t)P.addr[s] : (uint64_t)st.ram_src(l, e);
+      }
     }
     all_in_ok = true;
     return true;
@@ -738,6 +767,20 @@ struct XCache {
       }
       zrt::sync();
     }
+    // (ARC_XHOST=1: the experts no slot took, read into the RAM tier too, so all_in() finds every expert in a slot or
+    //  the tier and a token needs no routing reads)
+    if (xhost() && st.ram_capacity() > 0) {
+      std::vector<ExpertStore::Req> miss;
+      for (int l = 0; l < NL; ++l)
+        if (pool_of[l] >= 0)
+          for (int e = lo_; e < hi_; ++e)
+            if (where[(size_t)l * NE + e] < 0 && !st.ram_src(l, e)) miss.push_back({l, e, nullptr});
+      for (size_t b0 = 0; b0 < miss.size(); b0 += S) {
+        std::vector<ExpertStore::Req> part(miss.begin() + b0, miss.begin() + std::min(miss.size(), b0 + S));
+        for (size_t j = 0; j < part.size(); ++j) part[j].dst = stage[0] + j * stage_rec;
+        st.read(part, 0, false, true);
+      }
+    }
     loadp::step(what, fill, fill);
     warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
@@ -810,6 +853,9 @@ struct XCache {
         if (s < 0) break;
         unlink(P, s);
         if (P.key[s] >= 0) old = P.key[s], where[P.key[s]] = -1, fresh_[P.key[s]] = 0;
+        // (ARC_XHOST: kernels queued from here read the old expert from its tier record, not the slot being written)
+        if (old >= 0 && xhost())
+          if (const void* r = st.ram_src(old / NE, old % NE)) xaddr[old] = (uint64_t)r;
       }
       P.key[s] = -1;
       fill_pend_[key] = 1;

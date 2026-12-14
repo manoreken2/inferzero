@@ -1,6 +1,6 @@
 # Register spills per model and card: every kernel form that spills on this card's driver today, with its bytes a
 # thread (docs/spills.md, "The rule"). From runz MODEL --spill-scan (ARC_XSPLIT=0, the defaults), through
-# tests/test_spill_budget.ps1, which fails on a new spilling form or one that spills more; a form that spills less or no
+# tests/test_spill_budget.ps1, which lists a new spilling form or one that spills more (add or change its row); one that spills less or no
 # more is lowered or removed in the same commit. tests\test_spill_budget.ps1 -Write prints the rows of a run.
 # A kernel "-" row: the model was scanned on that card (a model that spills nothing has that row alone).
 # The card: the GPU's OpenCL name and PCI device id as runz prints them, written "NAME 0xID" (as tests/launch_budget.txt).

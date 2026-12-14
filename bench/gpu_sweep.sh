@@ -67,7 +67,7 @@
 #         added one at a time from the largest gain down, each kept only when the run gets faster still; then the
 #         defaults against the combination at tg128 and each context's prompt;
 #   X  8-lane XMX GPUs (A-series, the Arc 140T): bin/xw_peak --all, every form of the prompt GEMM (~600 tiles, work-
-#      groups, local memory stages, prefetches; each built, spills dropped, timed after an untimed launch, the best
+#      groups, local memory stages, prefetches; each timed after an untimed launch, its spill beside the time, the best
 #      checked bit for bit), then its best 3 per chunk size as the engine's switches in the model at each context,
 #      each one's logits against the defaults;
 #   T  the XMX tile per GEMM kind (the prompt's --prof per gemm_* kernel for each tile setting, two rounds in alternating
@@ -1330,14 +1330,14 @@ grf_part() {  # model base label
           best = w == "128" ? l : (w == "256" ? h : d)
           if (i <= 30) printf "%-22s %10.1f %10.1f %10.1f %5s %9s  %s\n", k, d, l, h, (w == "" ? "-" : w),
             (w != "" && d > 0 ? sprintf("%+.1f %%", (best / d - 1) * 100) : ""), names[k]
-          # (a kernel that spilled in the all=128 runs is never a 128 winner: it keeps its default. gpu_sweep.ps1 says why)
+          # (a 128 winner that spilled in the all=128 runs stays the winner, named below: gpu_sweep.ps1 says why)
           if (w != "") { c = split(names[k], kn, " ")
             for (j = 1; j <= c; j++) if (kn[j] != "") {
-              if (w == "128" && sp[kn[j]] > 0) { if (!(kn[j] in ex)) X[++nx] = kn[j]; ex[kn[j]] = sp[kn[j]]; continue }
+              if (w == "128" && sp[kn[j]] > 0) { if (!(kn[j] in ex)) X[++nx] = kn[j]; ex[kn[j]] = sp[kn[j]] }
               print kn[j] "\t" ph "\t" w >> picks } } }
         if (n > 30) printf "(%d more kernels)\n", n - 30
         if (nx) { s = ""; for (i = 1; i <= nx; i++) s = s (i > 1 ? ", " : "") X[i] " (" ex[X[i]] " bytes)"
-          print "not 128 winners, they spill at 128 (kept at their defaults): " s }
+          print "128 winners that spill at 128 (for information, bytes a thread): " s }
       }' "$TMP/grfn.tsv" "$TMP/grfs.tsv" "$TMP/grf_d1.tsv" "$TMP/grf_d2.tsv" "$TMP/grf_l1.tsv" "$TMP/grf_l2.tsv" "$TMP/grf_h1.tsv" "$TMP/grf_h2.tsv"
   done
   return 0

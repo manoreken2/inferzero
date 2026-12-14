@@ -225,6 +225,7 @@
     for (int h = 0; h < (hp.ple_ng - 1) * hp.ple_per; ++h)
       if (hp.ple_voc[h] <= 0 || hp.ple_off[h] < 0 || (uint64_t)hp.ple_off[h] + (uint64_t)hp.ple_voc[h] > rows)
         throw std::runtime_error("PLE hash columns past the table");
+    plat::mapped_rows_at_random(ple_table_->data, ple_table_->nbytes);
   }
 
   void load_head() {

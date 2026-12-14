@@ -85,6 +85,7 @@ $rules = @(
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
+  @('^XHOST', 'the expert cache and its file', 'no'),
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN|XTIER_|XPREDICT)', 'the expert cache and its file', 'no'),
   @('^(TP_|GPU_ORDER)', 'multi-GPU', 'no'),
   @('^(DIST_KEEP)', 'packaging and setup', 'no'),
@@ -152,7 +153,7 @@ $overrides = @{
   WH_FT = $cat; WH_RB = $cat; '140T_MIN' = $cat; GEMM_XW_GRF = $cat; X16_GRF = $cat; GEMM_XW_K128 = $cat
   GEMM_XW_SLM = $cat; GEMV_ROWS = $cat; GV_K4 = $cat; GV_SMALL = $cat; GV_SMALL_ANY = $cat; GV4 = $cat
   HOST_GEMV_MB = $cat; G4_RG_GU = $cat; G4_RTILE = $cat; MOE_ASCT = $cat; MOE_RG_MAX = $cat; MOE_RG_NY = $cat
-  MOE_G = $cat; FA_FS = $cat; FA_GR = $cat; FA_HL = $cat; FA_QB = $cat; HC_UPQ = $cat; HCF_ROWS = $cat
+  MOE_G = $cat; FA_FS = $cat; FA_GR = $cat; FA_HL = $cat; FA_QB = $cat; HCF_ROWS = $cat
   GPREP_GRF = "catalog GRF setting, the switch retired"
   # (retired with their old kernels or as aliases)
   ARDEFS = $ret; ARSG = $ret; VCG = $ret; VGDEFS = $ret; VWGY = $ret; CT = $ret; WH_GEMV = $ret; FA_GH = $ret
@@ -209,14 +210,16 @@ $overrides["QSA_FX16_WG"] = "stays with ARC_QSA_FX16: its work-group (token grou
 $overrides["HC_W8"] = "the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere"
 $overrides["MOE_Q2_GEMM"] = "on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (KL as moe_rg's; an A770 +12.6 % precise pp4096, +18.7 % with HC_W8, #125): Qwen4 precise mode's long chunks' gate / up through decode + GEMM, two passes on one decode; K-quant gate / up and every down stay on moe_rg; =0 off, =1 on other kinds"
 $overrides["MOE_RG_XMX"] = "the default on the B-series since 2026-12-08 where moe_rg runs anyway (bit for bit; a B60 +4.5 % precise pp4096), =0 off; in place of decode + GEMM only with =1 (a B70 slower so, 2026-11-17)"
-$overrides["HC_UPQSG"] = "the default since 2026-12-07 with HC_UPN / HC_RINV (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off"
-$overrides["HC_UPN"] = "the default since 2026-12-07 with HC_UPQSG / HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off"
-$overrides["HC_RINV"] = "the default since 2026-12-07 with HC_UPQSG / HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off"
+$overrides["HC_UPN"] = ("the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, " +
+  "a B580 and a B390 faster); =0 off")
+$overrides["HC_RINV"] = ("the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a " +
+  "B390 faster); =0 off")
 # (feat/b60-hc: the mixers' shape as constants and the attention combine inside the FFN mixer, opt-in until a B60 measures)
 $overrides["HC_FLAT"] = "opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins"
 $overrides["HC_CFUSE"] = "the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off"
 $overrides["HC_LFUSE"] = "the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind"
-$overrides["HC_DOWN_WAVE"] = "opt-in (bit for bit, single tokens): the B70 to measure (#122), then by thread count"
+$overrides["HC_DOWN_WAVE"] = ("the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, " +
+  "single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try")
 $overrides["SPILL_REBUILD"] = "the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's"
 # (phase2/gv-words: plain IQ3_S's GEMV decode reading words, 16-lane GPUs only, opt-in until a B70 / B60 measures it)
 $overrides["GV_WORDS"] = "opt-in (16-lane GPUs only, bit for bit): the B70 / B60 / B390 to measure (bench\gemv_probe.ps1's words row)"
@@ -245,6 +248,8 @@ foreach ($k in @("INK_CTRL_TILE")) { $overrides[$k] = $item7 }  # (fix/ink-ctrl-
 # (design-step-waits step 1: ARC_XCPU's rows by the copy kernel, opt-in until a B60 / B70's hashes; the Researcher)
 $overrides["XCPU_KCOPY"] = "decide after the owners' check: the default once a B60 / B70 hashes it equal to =0"
 # (issue #133: the RAM tier as the GPU cache's complement, the default since 2026-12-04; =0 the old tier)
+$overrides["XHOST"] = "opt-in everywhere (bit for bit): an A770 +13 % tg at 72 % cached, a B60 flat; " +
+  "more owners to measure, then a default where it wins"
 $overrides["XTIER_COMP"] = "the default since 2026-12-04 (three owners: the SSD's reads 815 -> 215, 62.3 -> 20.7, 196.5 -> 132.3 GB); =0 the old tier"
 $overrides["XTIER_SCAN"] = "the default since 2026-12-09 with XTIER_COMP (#123: a full tier evicts nothing on prompt chunks; bench/xtrace_sim -41 % SSD reads at 85 % cache + tier); =0 evicts on prompts too: a B580 owner's run to confirm"
 # (phase2/xmiss: the streamed MoE read-ahead in one-token steps, opt-in, qwen35moe only; =stats the diagnostic)

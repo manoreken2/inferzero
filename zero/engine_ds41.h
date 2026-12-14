@@ -301,6 +301,7 @@
       clFinish(cl_.queue);
     }
     ple_table_ = &f_.get("per_layer_token_embd.weight");
+    plat::mapped_rows_at_random(ple_table_->data, ple_table_->nbytes);
     if ((int)ple_table_->dims[0] != d.PD) throw std::runtime_error("unexpected Engram table shape");
     for (size_t e = 0; e < d.ple_layers.size(); ++e)
       for (int c = 0; c < d.ncol; ++c)
@@ -421,8 +422,8 @@
     // Engram: per token, its compressed id and those of the ngram - 1 before it (missing or out of range: the pad id)
     const int ng = d.ngram, nc = d.ncol, PD = d.PD;
     const size_t prb = ple_table_->nbytes / ple_table_->dims[1];
+    std::vector<const uint8_t*> a((size_t)T * nc);  // (the rows, asked for in one list before they are read)
     for (size_t e = 0; e < d.ple_layers.size(); ++e) {
-#pragma omp parallel for if (T > 16)
       for (int t = 0; t < T; ++t) {
         uint64_t tk[8];
         // (as llama.cpp's engram_hash, the DeepSeek reference: once a shift is blocked, by the sequence start or a dead
@@ -442,10 +443,15 @@
           for (int h = 0; h < d.hpn; ++h) {
             const int col = (o - 1) * d.hpn + h;
             const uint64_t row = r % (uint64_t)d.primes[e * nc + col] + (uint64_t)d.offs[e * nc + col];
-            dequant_row(ple_table_->type, ple_table_->data + row * prb, PD, &ds_eng_host_[((size_t)t * nc + col) * PD]);
+            a[(size_t)t * nc + col] = ple_table_->data + row * prb;
           }
         }
       }
+      plat::prefetch_rows(a, prb);
+#pragma omp parallel for if (T > 16)
+      for (int t = 0; t < T; ++t)
+        for (int c = 0; c < nc; ++c)
+          dequant_row(ple_table_->type, a[(size_t)t * nc + c], PD, &ds_eng_host_[((size_t)t * nc + c) * PD]);
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ds_eng_[e], CL_TRUE, 0, (size_t)T * nc * PD * 4, ds_eng_host_.data(), 0,
                                     nullptr, nullptr));
     }

@@ -175,7 +175,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Larger MoE prompt chunks (`ARC_MOE_BIG_CHUNK=1`)
 
-- **What it does:** A standard MoE model's prompt in chunks of 16,384 tokens where that keeps the same context and every expert the GPU held (by default 8,192 by the same rule; off: 4,096).
+- **What it does:** A standard MoE model's prompt (also Qwen4's in fast mode) in chunks of 16,384 tokens where that keeps the same context and every expert the GPU held (by default 8,192 by the same rule; off: 4,096).
 - **Default:** auto (8,192 where it costs nothing).
 - **Best for:** moe, igpu-xe2.
 - **Cost:** none where it applies: a chunk that would cost context or experts is not taken.

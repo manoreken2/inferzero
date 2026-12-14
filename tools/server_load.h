@@ -173,7 +173,13 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  of matching sizes found for one would fail its load; 2026-11-27)
   const bool dfl_none = arch == "gemma4" || arch == "deepseek41" || arch == "inkling2" || arch == "inkling2_loop";
   if (eo.mtp && eo.dflash.empty() && so.dflash_auto && !dfl_none) {  // (before --ctx auto: the drafter takes GPU memory)
-    eo.dflash = find_dflash(model);
+    bool ask = false;
+    eo.dflash = find_dflash(model, &ask);
+    if (ask && eo.mtp_block) {  // (the default: the MTP block, until a discrete card has timed this drafter)
+      zlog::eprintf("DFlash2 drafter found, not used by default with this model yet: %s (--draft dflash, "
+                    "or the model's -df entry, drafts with it)\n", eo.dflash.c_str());
+      eo.dflash.clear();
+    }
     dfl_auto = !eo.dflash.empty();
     if (!eo.dflash.empty()) zlog::eprintf("DFlash2 drafter found: %s (--no-dflash: MTP block only)\n", eo.dflash.c_str());
   }
@@ -678,7 +684,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (so.prefix_cache && saveable) {  // %USERPROFILE%\.inferzero\prefix\<model>-<size>[<layout>]
     std::error_code ec;
     const std::filesystem::path mp(model);
-    srv.open_prefix_cache(app_dir() + ARC_DATA "prefix/" + mp.stem().string() + "-" +
+    srv.open_prefix_cache(plat::path_narrow(app_dir()) + ARC_DATA "prefix/" + mp.stem().string() + "-" +
                           std::to_string(std::filesystem::file_size(mp, ec)) + layout, so.prefix_gb);
   }
   if (so.sess_gb > 0 && saveable) {
@@ -686,7 +692,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     std::error_code ec;
     const std::filesystem::path mp(model);
     std::string dir = so.sess_dir;
-    if (dir.empty()) dir = app_dir() + ARC_DATA "sessions";
+    if (dir.empty()) dir = plat::path_narrow(app_dir()) + ARC_DATA "sessions";
     srv.open_sessions(dir + "/" + mp.stem().string() + "-" + std::to_string(std::filesystem::file_size(mp, ec)) + layout,
                       so.sess_gb);
   }

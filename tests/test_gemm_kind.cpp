@@ -51,6 +51,15 @@ int main() {
   def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
   def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
   def("B-series, threads not known: not", !d(K::Xe2HPG, 0).moe_hc_rl_gu_any);
+  def("precise expert forms start at 1,280 threads",
+      d(K::Xe2HPG, 1024).moe_hc_gr_gu_2p == 0 && d(K::Xe2HPG, 1024).moe_hc_rl_dn == 0 &&
+          d(K::Xe2HPG, 1280).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 1280).moe_hc_rl_dn == 4 &&
+          d(K::Xe2HPG, 2048).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 2048).moe_hc_rl_dn == 4);
+  def("fast gate / up expert form stays 4 at every thread count",
+      d(K::Xe2HPG, 0).moe_hc_rl_gu_1p == 4 && d(K::Xe2HPG, 1024).moe_hc_rl_gu_1p == 4 &&
+          d(K::Xe2HPG, 1280).moe_hc_rl_gu_1p == 4 && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
+  def("Xe2HPG unknown thread count keeps precise expert forms",
+      d(K::Xe2HPG, 0).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 0).moe_hc_rl_dn == 4);
   def("2 rows on Alchemist only", d(K::XeHPG, 4096).gemv_v_rows == 2 && d(K::Xe2HPG, 1280).gemv_v_rows == 0 &&
                                       d(K::XeLPG, 896).gemv_v_rows == 0);
   def("the one-token GEMV at 256 on the 140T only",
@@ -58,6 +67,17 @@ int main() {
   def("the rotary table on Alchemist and the B-series, not on the iGPUs",
       d(K::XeHPG, 4096).rope_tab && d(K::Xe2HPG, 1280).rope_tab && d(K::Xe2HPG, 2048).rope_tab &&
           !d(K::XeLPG, 896).rope_tab && !d(K::XeLPGPlus, 1024).rope_tab && !d(K::Xe3LPG, 0).rope_tab);
+  def("hc_down1 without its last work-group on the B-series above 1,280 threads only",
+      d(K::Xe2HPG, 2048).hc_down_wave && !d(K::Xe2HPG, 1280).hc_down_wave && !d(K::Xe2HPG, 1024).hc_down_wave &&
+          !d(K::Xe2HPG, 0).hc_down_wave && !d(K::XeHPG, 4096).hc_down_wave && !d(K::XeLPG, 896).hc_down_wave);
+  def("Inkling's GEMV window ahead and 3 keys at a time on Alchemist, the other kinds' as before",
+      d(K::XeHPG, 4096).ink_gemv_pf == 1 && d(K::XeHPG, 4096).ink_dec_kb == 3 &&
+          d(K::Xe2HPG, 2048).ink_gemv_pf == d(K::Xe2HPG, 2048).gemv_pf && d(K::Xe2HPG, 2048).ink_dec_kb == 4 &&
+          d(K::XeLPG, 896).ink_gemv_pf == d(K::XeLPG, 896).gemv_pf && d(K::XeLPG, 896).ink_dec_kb == 4);
+  def("the GEMV's window ahead on Alchemist's dense models, not its MoE models or the iGPUs",
+      d(K::XeHPG, 4096).gemv_pf == 1 && gemm::defaults_for(K::XeHPG, true, 4096, true).gemv_pf == 0 &&
+          d(K::Xe2HPG, 2048).gemv_pf == 1 && gemm::defaults_for(K::Xe2HPG, true, 2048, true).gemv_pf == 2 &&
+          d(K::XeLPG, 896).gemv_pf == 0 && d(K::XeLPGPlus, 1024).gemv_pf == 0);
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

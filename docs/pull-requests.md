@@ -38,8 +38,8 @@ The template GitHub shows when you open one asks for all of this:
 - **Speed:** before and after, measured the same way on your hardware. The command, the GPU, the driver, the release
   or commit, and several alternated runs (A B B A), not one each.
 - **The start lines** of your measured runs, so each number is known to come from the path you meant.
-- **Spills:** for a kernel change, the compiler's spill check on the families it builds for (`tools/kernel_isa.sh`
-  with ocloc 26.40).
+- **Spills:** for a kernel change, the compiler's spill count on the families it builds for (`tools/kernel_isa.sh`
+  with ocloc 26.40). A count above 0 is information, not a fault: say it, with the speed against a form that doesn't.
 - **What you didn't test,** said plainly.
 
 ## 4. Review
@@ -65,7 +65,7 @@ The template GitHub shows when you open one asks for all of this:
 
 - a new GEMM or GEMV kernel, or a copy of an existing kernel with small changes (add a `-D` option to the existing one);
 - a change to another model's or GPU kind's results that isn't the point of the pull request;
-- register spills on the compiler users have;
+- a kernel form that spills registers and has no measurement showing it is the faster one;
 - Python in anything users run or the build needs, or a new library dependency;
 - routing changes that favour cached experts or skip experts in a mixture-of-experts model;
 - a default turned on without measurements from the cards it applies to.

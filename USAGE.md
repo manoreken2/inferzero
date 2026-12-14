@@ -269,7 +269,9 @@ A model with a DFlash2 drafter is also listed (Pi's `/model`, `zero-pi --pick`) 
 little more GPU memory for the expert cache), e.g. `35b`, `35b-nodf`, `35b-df`; picking one in Pi switches the
 server like another model does. On the command line: `--draft auto|mtp|dflash` (server and `runz`). Which one to
 use: `-df` for code, `-nodf` for Indonesian and other prose (the drafter was trained mostly on English text and
-code), the default (both) when the text is mixed. Speeds of each variant:
+code), the default (both) when the text is mixed. Qwen4-35B-A3B has `-df` only: its drafter
+(`incoai/Qwen4-35B-A3B-DFlash2`) is not used by default yet, because no discrete card has timed it. Speeds of each
+variant:
 [docs/before-after.md, "Where it stands"](docs/before-after.md#where-it-stands).
 
 **DSpark drafter (Inkling 2, `--dspark FILE`).** Inkling 2 drafts with its own DSpark drafter, a separate file:

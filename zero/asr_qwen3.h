@@ -11,6 +11,7 @@
 // parts cut at pauses (Options::part_seconds, off by default).
 #pragma once
 #include "audio_qwen3a.h"
+#include "../src/logits_scan.h"
 #include "../src/tokenizer.h"
 #include <algorithm>
 #include <chrono>
@@ -372,7 +373,7 @@ inline Result transcribe_ranges(Engine& eng, AudioQwen3A& enc, const Tokenizer& 
           u.done = true;
           continue;
         }
-        const int t = (int)(std::max_element(u.l.begin(), u.l.end()) - u.l.begin());
+        const int t = (int)logit_scan::first_max(u.l.data(), u.l.size());
         if (t == im_end || t == eot) {
           u.done = u.ended = true;
           continue;

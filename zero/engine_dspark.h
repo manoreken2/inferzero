@@ -611,13 +611,7 @@
             if (v > bs) bs = v, best = c;
           }
         } else {
-          for (int c = 0; c < nv; ++c) {  // (the K largest base logits, as below)
-            const float v = l[c];
-            if (n == K && v <= l[dsp_idx_[K - 1]]) continue;
-            int j = n < K ? n++ : K - 1;
-            while (j > 0 && l[dsp_idx_[j - 1]] < v) { dsp_idx_[j] = dsp_idx_[j - 1]; --j; }
-            dsp_idx_[j] = c;
-          }
+          n = logit_scan::top_k(l, nv, K, dsp_idx_.data());  // (the K largest base logits, as below)
           for (int j = 0; j < n; ++j) {
             const double v = logit(dsp_idx_[j]);
             if (v > bs) bs = v, best = dsp_idx_[j];
@@ -638,18 +632,11 @@
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsp_logits_, CL_TRUE, 0, (size_t)nv * 4, dsp_lg_.data() + (size_t)i * nl, 0,
                                      nullptr, nullptr));
         const float* l = &dsp_lg_[(size_t)i * nl];
-        best = (int)(std::max_element(l, l + nv) - l);
+        best = (int)logit_scan::first_max(l, nv);
       } else {
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsp_u_, CL_TRUE, 0, (size_t)E * 4, dsp_u_host_.data(), 0, nullptr, nullptr));
         const float* l = &dsp_lg_[(size_t)i * nl];
-        int n = 0;  // (the K largest base logits, as DFlash2's selector finds them)
-        for (int c = 0; c < nv; ++c) {
-          const float v = l[c];
-          if (n == K && v <= l[dsp_idx_[K - 1]]) continue;
-          int j = n < K ? n++ : K - 1;
-          while (j > 0 && l[dsp_idx_[j - 1]] < v) { dsp_idx_[j] = dsp_idx_[j - 1]; --j; }
-          dsp_idx_[j] = c;
-        }
+        const int n = logit_scan::top_k(l, nv, K, dsp_idx_.data());  // (the K largest base logits)
         double bs = -1e300;
         for (int j = 0; j < n; ++j) {
           const int c = dsp_idx_[j];

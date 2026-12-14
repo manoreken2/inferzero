@@ -1082,11 +1082,6 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 }
 // mixed[i] = mean over the streams c of xn_c[i] * sigmoid(W_up[c E + i] . silu(lo / HC)), lo = the sum of the partial
 // sums (LR values, the rest of the KP-wide input zero). grid (256 * ceil(E / 16)), local (256): a sub-group per i.
-// -DHC_UPQ (2026-11-18): the mixed rows quantized here as well, as quant_rows (swiglu_quant with fused = 1) would,
-// one launch fewer per mixer (97 a Flash Next token). The 16 work-groups of a 256-value superblock each count in on
-// cnt[superblock] once their values are written; the last to arrive quantizes the superblock (rows < HC_RT from
-// `mixed`, rows up to M as zeros, quant_store16 on the same floats: bit-identical) and sets the count back to 0. No
-// work-group waits for another. E a multiple of 256 (the host checks).
 #ifdef HC_CMB
 #define HC_RES_T __global float*  // (hc_up1 writes the combined streams back)
 #else
@@ -1096,10 +1091,6 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global const float* rinv,
                      __global const float* part, int N, __global float* lo, int LR, int KP, int E, int HC,
                      __global const uchar* wu, __global float* mixed
-#ifdef HC_UPQ
-                     , int M, __global char* aq, __global float* asc, __global ushort* absum, int act32,
-                     __global volatile int* cnt
-#endif
 #ifdef HC_CMB
                      , __global const float* cw
 #endif
@@ -1131,9 +1122,7 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
     }
   barrier(CLK_LOCAL_MEM_FENCE);
   const int i = get_group_id(0) * 16 + get_sub_group_id(), nsb = KP / 256;
-#ifndef HC_UPQ
   if (i >= E) return;
-#endif
   float m[HC_RT];
 #pragma unroll
   for (int r = 0; r < HC_RT; ++r) m[r] = 0.0f;
@@ -1232,45 +1221,4 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
   if (get_sub_group_local_id() == 0)
 #pragma unroll
     for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
-#ifdef HC_UPQ
-  __local int last;
-  barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's values written)
-  const int sb = get_group_id(0) / 16;                  // (16 values a work-group, 256 a superblock)
-  // (device-scope release before the count and acquire after it: mem_fence and the barrier order memory within one
-  //  work-group only, and the superblock's other work-groups may run on other Xe-cores; self audit 2026-11-19)
-  if (get_local_id(0) == 0) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-    last = atomic_inc(&cnt[sb]) == 15;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-#ifdef HC_UPQ_SG
-  // (-DHC_UPQ_SG, 2026-12-07: the superblock's M rows spread over the work-group's sub-groups, a row each, instead
-  //  of one sub-group doing all M in turn; each row quantized as before: bit for bit)
-  if (last) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
-    const int lane = get_sub_group_local_id();
-    for (int r = get_sub_group_id(); r < M; r += get_num_sub_groups()) {
-      float v[16];
-      __global volatile const float* src = (__global volatile const float*)mixed + (size_t)r * E + sb * 256 + 16 * lane;
-#pragma unroll
-      for (int q = 0; q < 16; ++q) v[q] = r < HC_RT ? src[q] : 0.0f;
-      quant_store16(v, sb, r, M, E, aq, asc, absum, act32);
-    }
-    if (get_local_id(0) == 0) cnt[sb] = 0;
-  }
-#else
-  if (last && get_sub_group_id() == 0) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
-    const int lane = get_sub_group_local_id();
-    for (int r = 0; r < M; ++r) {
-      float v[16];
-      __global volatile const float* src = (__global volatile const float*)mixed + (size_t)r * E + sb * 256 + 16 * lane;
-#pragma unroll
-      for (int q = 0; q < 16; ++q) v[q] = r < HC_RT ? src[q] : 0.0f;
-      quant_store16(v, sb, r, M, E, aq, asc, absum, act32);
-    }
-    if (lane == 0) cnt[sb] = 0;
-  }
-#endif
-#endif
 }

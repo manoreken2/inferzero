@@ -1,5 +1,6 @@
-# The spill budget (docs/spills.md, "The rule"): per model and card in tests/spill_budget.txt, the kernel forms that
-# spill on this GPU's driver today, each with its bytes a thread. A new spilling form, or one that spills more, fails.
+# The spill list (docs/spills.md, "The rule"): per model and card in tests/spill_budget.txt, the kernel forms that
+# spill on this GPU's driver today, each with its bytes a thread. A spill is information (the fastest form wins): a new
+# one is reported, it does not fail.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_spill_budget.ps1 [-Models a.gguf,b.gguf]
 #       [-Budget <file>] [-TimeoutS 1800] [-AllowNone] [-Write]
 # Per model, one run through bench\gpu_guard.ps1: runz MODEL --spill-scan (the load, passes of 1-8, 9, 16, 512 rows and
@@ -7,10 +8,10 @@
 # which prints every kernel form it created with the driver's spill bytes (zeKernelGetProperties' spillMemSize).
 # A row is a model file, a card (the GPU's OpenCL name and PCI id as runz prints them, "NAME 0xID", as
 # tests/launch_budget.txt), a kernel, its build options and its spill bytes. Each spilling form is compared:
-#   NEW     a form that spills and has no row: the test fails (exit 1). Fit it, or add its row with the reason
-#   OVER    more bytes than its row: the test fails
-#   UNDER   fewer bytes than its row: a gain. Lower the row in the same commit (the test passes and says so)
-#   GONE    a row whose form spilled nothing or was not created this run: remove the row in the same commit (passes)
+#   NEW     a form that spills and has no row: add its row with the reason (a time, or not measured yet)
+#   OVER    more bytes than its row: change the row in the same commit
+#   UNDER   fewer bytes than its row: lower the row in the same commit
+#   GONE    a row whose form spilled nothing or was not created this run: remove the row in the same commit
 #   ok      equal
 # A row whose kernel is "-" says the model was scanned on that card (its other rows are every form that spills): a
 # model that spills nothing has that row alone, so it is checked, not skipped.
@@ -133,10 +134,13 @@ try {
 }
 if ($Write) { exit 0 }
 if ($under -or $gone) { Write-Host "spill_budget: $under form(s) below their rows, $gone row(s) gone: lower or remove them in tests\spill_budget.txt in this commit" }
+if ($bad) {
+  Write-Host "spill_budget: $bad form(s) new or over their rows (information): write them in tests\spill_budget.txt"
+}
 Write-Host "spill_budget: $checked model(s) checked, $bad new or over, $under under, $gone gone, $errors errors"
 if ($checked -eq 0 -and $errors -eq 0) {
   if ($AllowNone) { Write-Host "spill_budget: no model checked (-AllowNone)" }
   else { Write-Host "NOTHING CHECKED: no model had a row for this card; -AllowNone for a card without rows"; exit 1 }
 }
-if ($bad -or $errors) { exit 1 }
+if ($errors) { exit 1 }
 exit 0

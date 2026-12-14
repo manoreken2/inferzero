@@ -33,7 +33,8 @@ inline const char* kind_name(Kind k) { return k == Hang ? "hang" : k == Lost ? "
 // when that kernel is released, so it never points at a freed name)
 inline std::atomic<const char*> last_kernel{nullptr};
 
-inline std::string marker_path() { return app_dir() + PLAT_SEP "gpu_hang.txt"; }
+inline std::filesystem::path marker_path() { return app_dir() / "gpu_hang.txt"; }
+inline std::string marker_path_text() { return plat::path_utf8(marker_path()); }
 
 // this program's file name (for the marker and the messages; no GPU)
 inline std::string program() {
@@ -117,8 +118,11 @@ inline const std::chrono::steady_clock::time_point started = std::chrono::steady
 
 // the marker written atomically (a temporary file, then a rename); false when it could not be written
 inline bool write_marker(Kind k, const char* kernel, const char* extra = nullptr) {
-  const std::string p = marker_path(), tmp = p + "." + std::to_string(plat::process_id()) + ".tmp";  // (one per process)
-  FILE* f = fopen(tmp.c_str(), "wb");
+  const std::filesystem::path p = marker_path();
+  std::filesystem::path tmp = p;
+  tmp += ".";
+  tmp += std::to_string(plat::process_id()) + ".tmp";
+  FILE* f = plat::fopen_path(tmp, "wb");
   if (!f) return false;
   fprintf(f, "time=%s\nprogram=%s\nkernel=%s\nkind=%s\ngpu=%s\nboot=%s\n", utc_now().c_str(), program().c_str(),
           kernel && *kernel ? kernel : "(none)", kind_name(k), gpu_name, boot_id().c_str());
@@ -135,8 +139,8 @@ inline bool write_marker(Kind k, const char* kernel, const char* extra = nullptr
   fprintf(f, "elapsed_s=%.1f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
   if (extra) fprintf(f, "%s\n", extra);
   const bool ok = fclose(f) == 0;
-  if (!ok || !plat::replace_file(tmp.c_str(), p.c_str())) {
-    plat::remove_file(tmp.c_str());
+  if (!ok || !plat::replace_file(tmp, p)) {
+    plat::remove_file(tmp);
     return false;
   }
   return true;
@@ -160,7 +164,7 @@ inline bool clear_marker() {
   std::ifstream f(marker_path());
   if (!f) return false;
   f.close();
-  plat::remove_file(marker_path().c_str());
+  plat::remove_file(marker_path());
   return true;
 }
 
@@ -201,7 +205,7 @@ inline std::map<std::string, std::string> pending_probe;
 inline void probe_done(bool ok, const char* why = "did not run correctly") {
   std::map<std::string, std::string>& kv = pending_probe;
   if (probe_clears(probe_allowed(kv, kLinux), ok)) {
-    plat::remove_file(marker_path().c_str());
+    plat::remove_file(marker_path());
     LOG_WRN("inferzero: the GPU (%s) was reset by the driver after %s in %s at %s; a test fill and copy on it ran correctly, "
             "so the marker was cleared\n", kv["pci"].c_str(), kv["kind"] == "lost" ? "a lost device" : "a hang",
             kv["kernel"].c_str(), kv["time"].c_str());
@@ -211,7 +215,7 @@ inline void probe_done(bool ok, const char* why = "did not run correctly") {
   LOG_ERR("inferzero: a GPU %s at %s in %s (%s), and a test on that GPU (%s) %s: restart the computer before "
           "using the GPU again (or delete %s, run runz --clear-hang, or set ARC_IGNORE_HANG=1)\n",
           kv["kind"].c_str(), kv["time"].c_str(), kv["kernel"].c_str(), kv["program"].c_str(), kv["pci"].c_str(), why,
-          marker_path().c_str());
+          marker_path_text().c_str());
   if (!kv["log"].empty()) LOG_ERR("inferzero: the log of that run: %s\n", kv["log"].c_str());
   fflush(stderr);
   _Exit(Hang);
@@ -222,7 +226,7 @@ inline void probe_done(bool ok, const char* why = "did not run correctly") {
 inline void check_marker() {
   std::map<std::string, std::string> kv;
   if (!read_marker(kv)) return;
-  const std::string path = marker_path();
+  const std::string path = marker_path_text();
   if (!kv.count("boot") || !kv.count("kind")) {
     LOG_WRN("inferzero: %s cannot be read as a GPU hang marker: ignored (delete it to drop this warning)\n", path.c_str());
     return;
@@ -296,9 +300,9 @@ inline void kernel_lines() {
   if (k == Hang || k == Lost) {
     if (write_marker(k, kn))
       LOG_ERR("inferzero: no GPU work starts again until the computer restarts (marker %s; runz --clear-hang deletes it)\n",
-              marker_path().c_str());
+              marker_path_text().c_str());
     else
-      LOG_ERR("inferzero: the hang marker %s could not be written\n", marker_path().c_str());
+      LOG_ERR("inferzero: the hang marker %s could not be written\n", marker_path_text().c_str());
     kernel_lines();
   }
   fflush(stdout);
@@ -307,21 +311,24 @@ inline void kernel_lines() {
   _Exit(k);
 }
 // the marker's log= line moved with the log it names (src/server_log.h's rotation at the next start)
-inline void marker_log_moved(const std::string& from, const std::string& to) {
+inline void marker_log_moved(const std::filesystem::path& from, const std::filesystem::path& to) {
   std::map<std::string, std::string> kv;
-  if (!read_marker(kv) || kv["log"] != from) return;
+  if (!read_marker(kv) || kv["log"] != plat::path_utf8(from)) return;
   std::ifstream in(marker_path(), std::ios::binary);
   std::string s, line;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    s += (line.rfind("log=", 0) == 0 ? "log=" + to : line) + "\n";
+    s += (line.rfind("log=", 0) == 0 ? "log=" + plat::path_utf8(to) : line) + "\n";
   }
   in.close();
-  const std::string p = marker_path(), tmp = p + "." + std::to_string(plat::process_id()) + ".tmp";  // (one per process)
-  if (FILE* f = fopen(tmp.c_str(), "wb")) {
+  const std::filesystem::path p = marker_path();
+  std::filesystem::path tmp = p;
+  tmp += ".";
+  tmp += std::to_string(plat::process_id()) + ".tmp";
+  if (FILE* f = plat::fopen_path(tmp, "wb")) {
     const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
-    if (fclose(f) == 0 && ok) plat::replace_file(tmp.c_str(), p.c_str());
-    else plat::remove_file(tmp.c_str());
+    if (fclose(f) == 0 && ok) plat::replace_file(tmp, p);
+    else plat::remove_file(tmp);
   }
 }
 

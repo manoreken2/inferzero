@@ -61,7 +61,7 @@
 #      (-Quick: 512 only), A B B A, with --prof-gen and ARC_LAUNCH_STATS=1 (the MoE kernels' ms, the launches a token);
 #      each candidate's plan line (MoE plan: ...) and its 4K logits;
 #   X  8-lane XMX GPUs (A-series, the Arc 140T): bin\xw_peak --all, every form of the prompt GEMM (~600 tiles, work-
-#      groups, local memory stages, prefetches; each built, spills dropped, timed after an untimed launch, the best
+#      groups, local memory stages, prefetches; each timed after an untimed launch, its spill beside the time, the best
 #      checked bit for bit), then its best 3 per chunk size as the engine's switches in the model at each context,
 #      each one's logits against the defaults;
 #   D  drafting on a coding question (256 tokens): plain, the MTP block with 2-7 drafts, a DFlash2 drafter (-DFlash),
@@ -1110,7 +1110,7 @@ function Grf-Part([string]$m, [string]$base, [string]$label) {
   $phs = if ($Quick) { @("pp4096", "gen") } else { @("pp4096", "pp16384", "gen") }
   $picks = @{}; $script:grfFn = $false
   foreach ($ph in $phs) {
-    $script:grfExcl = @{}
+    $script:grfSpill = @{}
     $d1 = Grf-Run $m (Grf-Set $base "") $ph
     if ($d1.nofit) { Write-Output ""; Write-Output ("--- {0}: skipped, the context does not fit this GPU (runz --must-fit)" -f $ph); continue }
     # (runz failed with the defaults: its error, and nothing more on this model and mode; the whole output in the file)
@@ -1144,23 +1144,23 @@ function Grf-Part([string]$m, [string]$base, [string]$label) {
       if ($w) {
         foreach ($kn in @($names[$k])) {
           if (-not $kn) { continue }
-          # (a kernel that spilled in the all=128 runs is never a 128 winner, whatever its row timed: no spills
-          #  (docs/spills.md), and one name covers several forms, so a row's win can hide a spilling form. 2026-12-09:
-          #  a 140T's list took moe_gateup_q=128, whose forms spilled 1,792 / 2,016 bytes a thread there, #127; a B60's
-          #  and a B580's took gemm=128, its XMX forms spilling 768-4,288). It keeps its default)
+          # (a 128 winner that spilled in the all=128 runs stays the winner, named with its bytes below: the time
+          #  decides (docs/spills.md, "The rule", since 2026-12-13; before, it kept its default). One name covers
+          #  several forms, so the confirming A B B A is what proves the list)
           if ($w -eq "128") {
             $sb = [Math]::Max([int]$l1.spills[$kn], [int]$l2.spills[$kn])
-            if ($sb -gt 0) { $script:grfExcl["$kn"] = [Math]::Max([int]$script:grfExcl["$kn"], $sb); continue }
+            if ($sb -gt 0) { $script:grfSpill["$kn"] = [Math]::Max([int]$script:grfSpill["$kn"], $sb) }
           }
           if (-not $picks.ContainsKey($kn)) { $picks[$kn] = @{} }; $picks[$kn][$ph] = $w
         }
       }
     }
     if ($i -gt 30) { Write-Output ("({0} more kernels)" -f ($i - 30)) }
-    if ($script:grfExcl.Count) {
-      $ex = (@($script:grfExcl.Keys | Sort-Object | ForEach-Object { "$_ ($($script:grfExcl[$_]) bytes)" }) -join ", ")
-      Write-Output ("not 128 winners, they spill at 128 (kept at their defaults): " + $ex)
-      Grf-Log ("{0} | {1}: not 128 winners, they spill at 128: {2}" -f $m, $ph, $ex) @()
+    if ($script:grfSpill.Count) {
+      $ex = (@($script:grfSpill.Keys | Sort-Object |
+        ForEach-Object { "$_ ($($script:grfSpill[$_]) bytes)" }) -join ", ")
+      Write-Output ("128 winners that spill at 128 (for information, bytes a thread): " + $ex)
+      Grf-Log ("{0} | {1}: 128 winners that spill at 128: {2}" -f $m, $ph, $ex) @()
     }
   }
   $script:grfPicks = $picks  # (not returned: a function's printed lines would go into the caller's variable too)

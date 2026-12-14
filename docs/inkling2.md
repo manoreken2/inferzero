@@ -445,6 +445,7 @@ they are, with nothing of its own but the record recipe:
 - **Fill order:** a prompt's experts go into the GPU cache's transient end, and into the RAM tier only where the tier
   can't hold every expert anyway (`ARC_XRAM_FILL`, the default since 2026-11-21). Generation's misses go to the front
   of the LRU, and to the tier.
+- **`ARC_XHOST=1` (opt-in, discrete cards):** when the GPU's cache can't hold every expert but RAM can, the RAM tier holds the whole expert file, pinned (Inkling 2 Mini GSQ-RCO IQ3_S: 9.6 GiB; `ARC_XRAM_GB` at least that, `ARC_XTIER_COMP=0 ARC_XRAM_FILL=1`). A one-token step then reads an expert that is not on the card straight from the tier over PCIe instead of waiting at each MoE layer for its routing, and the experts a token used move into cache slots between tokens. On an A770 at `--ctx 131072` (72 % cached) generation 34.1 -> 38.7 tok/s; the same logits bit for bit ([xe2-tuning.md](xe2-tuning.md)).
 - **The other tiers of tiered-placement.md** (one model over several GPUs, a layer split, the CPU computing dense rows
   `ARC_HOST_CPU`) stay refused for Inkling in this step, as in I1.5. A layer split would move whole cache slots with
   their physical layer's experts: a later step.

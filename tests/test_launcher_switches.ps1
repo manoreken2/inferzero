@@ -60,6 +60,32 @@ foreach ($c in @(
   if ($got -ne $c[2]) { $bad.Add("best-setups for $($c[0]): '$got', expected '$($c[2])'") }
 }
 $n += 9
+# zero-server's lists (-GpuOrder, -TensorSplit) typed at a PowerShell prompt (a list) and through zero-server.cmd
+# (text): its own param block and the lines that join them, run in a child of this PowerShell
+$zs = Join-Path $root "scripts\zero-server.ps1"
+$ast = [Management.Automation.Language.Parser]::ParseFile($zs, [ref]$null, [ref]$null)
+$join = @($ast.EndBlock.Statements |
+  Where-Object { $_.Extent.Text -match '^\$(GpuOrder|TensorSplit) = .* -join' })
+if ($join.Count -ne 2) { $bad.Add("zero-server.ps1: $($join.Count) lines that join -GpuOrder / -TensorSplit, not 2") }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "inferzero-lists-$PID.ps1"
+$text = @($ast.ParamBlock.Extent.Text) + @($join | ForEach-Object { $_.Extent.Text })
+$text += '"order=$GpuOrder split=$TensorSplit"'
+[IO.File]::WriteAllText($tmp, ($text -join "`n"), (New-Object Text.UTF8Encoding $true))
+$ps = (Get-Process -Id $PID).Path
+try {
+  foreach ($c in @(@("-GpuOrder 1,0", "order=1,0 split="), @("-GpuOrder 1", "order=1 split="),
+      @("-GpuOrder 0", "order=0 split="), @("", "order= split="), @("-TensorSplit 3,1", "order= split=3,1"),
+      @("-GpuOrder 1,2,0 -TensorSplit 0.5,0.25,0.25", "order=1,2,0 split=0.5,0.25,0.25"))) {
+    $a = @($c[0] -split ' ' | Where-Object { $_ })
+    $viaFile = "$(& $ps -NoProfile -ExecutionPolicy Bypass -File $tmp start @a)"
+    $viaPrompt = "$(& $ps -NoProfile -ExecutionPolicy Bypass -Command "& '$($tmp -replace "'", "''")' start $($c[0])")"
+    foreach ($g in $viaFile, $viaPrompt) {
+      if ($g -ne $c[1]) { $bad.Add("zero-server $($c[0]): '$g', expected '$($c[1])'") }
+    }
+    $n++
+  }
+} finally { [IO.File]::Delete($tmp) }
+
 if ($bad.Count) {
   $bad | ForEach-Object { Write-Output "test_launcher_switches: $_" }
   exit 1

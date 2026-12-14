@@ -45,12 +45,15 @@ struct Got {
   bool grf128, mt_grf256, gemm_grf256;
   int tm, cg, split_sb, rgroup, wgy_max;
   int moe_gu, moe_dn, moe_cg;  // the experts' per-tile rows (gate / up, one token's down) and moe_gemm's CG
+  int moe_hc_gr_gu_2p, moe_hc_rl_dn, moe_hc_rl_gu_1p;
   bool moe_grf256;             // moe_gemm's tiles in 256 registers
   bool operator==(const Got& o) const {
     return pf == o.pf && t1_threads == o.t1_threads && mt_threads == o.mt_threads && grf128 == o.grf128 &&
            mt_grf256 == o.mt_grf256 && gemm_grf256 == o.gemm_grf256 && tm == o.tm && cg == o.cg &&
            split_sb == o.split_sb && rgroup == o.rgroup && wgy_max == o.wgy_max && moe_gu == o.moe_gu &&
-           moe_dn == o.moe_dn && moe_cg == o.moe_cg && moe_grf256 == o.moe_grf256;
+           moe_dn == o.moe_dn && moe_cg == o.moe_cg && moe_hc_gr_gu_2p == o.moe_hc_gr_gu_2p &&
+           moe_hc_rl_dn == o.moe_hc_rl_dn && moe_hc_rl_gu_1p == o.moe_hc_rl_gu_1p &&
+           moe_grf256 == o.moe_grf256;
   }
 };
 // (the experts' switches' own parts: clamped as plan_experts reads them)
@@ -85,10 +88,13 @@ static Got before(const Hw& h, bool xmx, bool moe, int threads, int N, const Env
   const bool xe2 = true;
   Got g{};
   const bool rules = xmx && !h.sg8 && !h.igpu;
-  g.pf = pf_kind(e, rules && !moe, rules);
+  // (Alchemist's dense models read a window ahead since 2026-12-13)
+  const bool alch = !moe && gemm::kind_of(h.id, h.igpu, h.xehpc, h.sg8) == gemm::Kind::XeHPG;
+  g.pf = pf_kind(e, (rules || alch) && !moe, rules || alch);
   const bool wave = e.gemv_wave < 0 ? rules : e.gemv_wave == 1;
   const int gt = wave ? threads : 0;
   const bool xehpc_on = !h.igpu && !h.sg8 && h.xehpc;
+  const bool bseries = gemm::kind_of(h.id, h.igpu, h.xehpc, h.sg8) == gemm::Kind::Xe2HPG;
   const bool t1280 = !h.igpu && xmx && !h.sg8 && !xehpc_on && threads > 0 && threads <= 1280;
   g.t1_threads = e.gvrows || xehpc_on || (e.gemv_wave < 0 && t1280) ? 0 : gt;
   g.mt_threads = e.wave_mt_off ? 0 : gt;
@@ -104,6 +110,9 @@ static Got before(const Hw& h, bool xmx, bool moe, int threads, int N, const Env
   g.moe_gu = moe_gu_env(e) ? moe_gu_env(e) : xehpc_on ? 4 : 1;
   g.moe_dn = moe_dn_env(e) ? moe_dn_env(e) : xehpc_on ? 8 : 4;
   g.moe_cg = moe_cg_env(e) ? moe_cg_env(e) : xehpc_on ? 4 : 1;
+  g.moe_hc_gr_gu_2p = bseries && threads > 0 && threads < 1280 ? 0 : bseries ? 4 : 0;
+  g.moe_hc_rl_dn = g.moe_hc_gr_gu_2p;
+  g.moe_hc_rl_gu_1p = bseries ? 4 : 0;
   const bool moe128 = !e.moe_grf.empty() ? e.moe_grf == "128" : (!h.igpu && xmx && !h.sg8 && !xehpc_on);
   g.moe_grf256 = !(xe2 && moe128);
   return g;
@@ -134,6 +143,9 @@ static Got after(const Hw& h, bool xmx, bool moe, int threads, int N, const Env&
   g.moe_gu = moe_gu_env(e) ? moe_gu_env(e) : d.moe_gr_gu;
   g.moe_dn = moe_dn_env(e) ? moe_dn_env(e) : d.moe_gr_dn;
   g.moe_cg = moe_cg_env(e) ? moe_cg_env(e) : d.moe_cg;
+  g.moe_hc_gr_gu_2p = d.moe_hc_gr_gu_2p;
+  g.moe_hc_rl_dn = d.moe_hc_rl_dn;
+  g.moe_hc_rl_gu_1p = d.moe_hc_rl_gu_1p;
   const bool moe128 = !e.moe_grf.empty() ? e.moe_grf == "128" : d.moe_grf128;
   g.moe_grf256 = !(xe2 && moe128);
   return g;
@@ -192,7 +204,7 @@ int main() {
     int bad = 0, n = 0;
     for (int xmx = 0; xmx < 2; ++xmx)  // (0: no DPAS offered, as ARC_NO_XMX=1 makes it)
       for (int moe = 0; moe < 2; ++moe)
-        for (int threads : {1024, 1280, 2048})
+        for (int threads : {0, 1024, 1280, 2048})
           for (int N : {4096, 2064})  // (2064: 129 column groups, which 2 and 4 do not divide)
             for (const Env& e : envs) {
               const Got a = before(h, xmx, moe, threads, N, e), b = after(h, xmx, moe, threads, N, e);

@@ -45,14 +45,15 @@ param(
   [string]$Vision = "",
   [switch]$NoStream,
   [int]$Slots = 0,
-  [int]$Gpus = 0,
+  [object]$Gpus = 0,  # (a count N, or the cards a,b,c by number, the first the main one: -Gpus 1,0; #131 item 3)
+  [int]$MainGpu = -1,  # (the main card, GPU 0 of a split, by the number -GpuOrder uses; it goes first in the order)
   [string]$Npu = "",
   [switch]$Precise,
   [switch]$NoPrecise,
   [switch]$Fast,
   [switch]$SplitLayer,
-  [string]$TensorSplit = "",
-  [string]$GpuOrder = "",  # (ARC_GPU_ORDER for the server: which card is GPU 0, 1, ...; empty: measured from the links, #120)
+  [object]$TensorSplit = "",  # (a list: 3,1 or "3,1"; joined to text after the preset)
+  [object]$GpuOrder = "",  # (a list too. ARC_GPU_ORDER: which card is GPU 0, 1, ...; empty: measured, #120)
   [double]$ExpertRamGb = -1,
   [double]$ExpertCacheGb = 0,
   [double]$ExpertCachePct = 0,
@@ -188,7 +189,7 @@ $presetKeys = @("Model", "Ctx", "Chunk", "SessionCacheGb", "Port", "NoMtp", "Vis
   "NoPrecise", "Fast", "SplitLayer", "TensorSplit", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb",
   "ExpertCachePct", "MtpModel", "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui", "LogFile", "LogVerbosity", "Whisper", "WhisperDevice", "Asr", "WhisperMaxMinutes", "AsrSlots", "MtpDrafts", "DFlash", "DriverReserveGb",
   "ThinkBudget", "ImageMinTokens", "ImageMaxTokens", "BudgetGb", "AttnF32", "PreserveThinking", "NoPrefixCache",
-  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Drafter", "DSpark", "GpuOrder")
+  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Drafter", "DSpark", "GpuOrder", "MainGpu")
 function Preset-Path([string]$n) {
   $n = "$n".Trim()
   if ($n -notmatch '^[\w][\w .-]{0,63}$') { throw "-Preset: a name of letters, digits, spaces, dots and dashes (got '$n')" }
@@ -208,6 +209,11 @@ if ($Preset -and $Action -in "start", "restart") {
     $PSBoundParameters[$k] = $v      # (counts as given: a running server with other options is restarted)
   }
 }
+# (1,0 typed at a PowerShell prompt arrives as a list, through zero-server.cmd as the text "1,0": both the text here. A
+#  [string] parameter made "1 0" of the list, which was refused. "$_": 0.5 in every language, where PowerShell 7's
+#  -join alone writes 0,5 in some)
+$GpuOrder = @($GpuOrder | ForEach-Object { "$_" }) -join ','
+$TensorSplit = @($TensorSplit | ForEach-Object { "$_" }) -join ','
 $optChanged = $false
 foreach ($s in @($Opt | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })) {
   $id, $val = $s.Trim() -split '=', 2
@@ -558,6 +564,10 @@ Options for start / restart:
                                  context is sized for that share (docs/multi-gpu.md). Gemma 4 runs on one GPU. A
                                  split has no MTP / DFlash2 drafting, images or saved conversations yet. Kept on a
                                  restart and a model switch, like -Slots
+                                 -Gpus 1,0,2 names the cards by number instead, in any order, the first the main
+                                 one (the same numbers as -GpuOrder: the driver's list)
+  -MainGpu <N>                   the main card (GPU 0 of the split) by that number: it goes first in the order and
+                                 leaves the -Gpus list; alone, the one GPU's card. Not with -GpuOrder
   -SplitLayer                    with -Gpus: each GPU a range of the layers (serverz --split layer), for a model one
                                  card cannot hold (Qwen dense and the 35B-A3B; not Flash Next, Gemma or DeepSeek)
   -TensorSplit <a,b,..>          with -SplitLayer: each GPU's share of the layers (GPU 0's first; default equal)
@@ -1311,9 +1321,50 @@ if ($drafterPick -and $drafterPick -ne "dspark" -and $m -ne $none -and $m.mtp) {
 # a restart (another model, other options) keeps the running server's slots unless -Slots is given: zero-pi on
 # another model dropped them (and the second Pi / client then waited for the only slot)
 if (-not $PSBoundParameters.ContainsKey("Slots") -and $st -and (Get-StateFlags $st) -match "--slots (\d+)") { $Slots = [int]$Matches[1] }
-# (-Gpus: kept the same way; -Gpus 1 goes back to one GPU)
+# -Gpus a,b,c / -MainGpu N (#131 item 3): the cards by hand, written as the count (--gpus) and ARC_GPU_ORDER, the same
+# rule as zero-launcher.sh: the main card first, the others as given, -MainGpu leaves the list; a list is 2 cards
+# or more
+$gpuList = ""
+if ($Gpus -is [array] -or "$Gpus" -match ',') {
+  $gpuList = ("$($Gpus -join ',')" -replace '\s', '')
+  if ($gpuList -notmatch '^\d{1,2}(,\d{1,2})+$') {
+    throw "-Gpus: a number, or two cards or more by number (e.g. 1,0,2; got $gpuList)"
+  }
+  $Gpus = 0
+}
+if ("$Gpus" -notmatch '^\d+$') { throw "-Gpus: a number, or the cards by number (e.g. 1,0,2; got $Gpus)" }
+$Gpus = [int]$Gpus
 if (-not $PSBoundParameters.ContainsKey("Gpus") -and $st -and (Get-StateFlags $st) -match "--gpus (\d+)") { $Gpus = [int]$Matches[1] }
+# (-Gpus: kept the same way; -Gpus 1 goes back to one GPU)
 if ($Gpus -lt 0 -or $Gpus -gt 64) { throw "-Gpus: expected 1 to 64 (got $Gpus)" }
+if ($MainGpu -lt -1 -or $MainGpu -gt 99) { throw "-MainGpu: a card's number, as -GpuOrder's (e.g. 1; got $MainGpu)" }
+if ($gpuList -or $MainGpu -ge 0) {
+  if ($GpuOrder) { throw "-MainGpu / -Gpus a,b and -GpuOrder both set the order: use one of them" }
+  $cardOrder = @()
+  if ($MainGpu -ge 0) { $cardOrder += $MainGpu }
+  $cardSeen = @{}
+  foreach ($cs in @($gpuList -split ',' | Where-Object { $_ })) {
+    $cd = [int]$cs
+    if ($cardSeen.ContainsKey($cd)) { throw "-Gpus: card $cd is named twice" }
+    $cardSeen[$cd] = $true
+    if ($cd -ne $MainGpu) { $cardOrder += $cd }
+  }
+  # (the Intel GPUs Windows lists, iGPUs too: the driver numbers them all; not known: nothing checked)
+  $cardCount = 0
+  try {
+    $cardCount = @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
+      Where-Object { $_.Name -match "Intel" }).Count
+  } catch {}
+  if ($cardCount -gt 0 -and -not $env:ZE_AFFINITY_MASK) {
+    foreach ($ck in $cardOrder) {
+      if ($ck -ge $cardCount) {
+        throw "card $ck is not there: the Intel GPUs found number $cardCount (cards 0 to $($cardCount - 1))"
+      }
+    }
+  }
+  if ($gpuList) { $Gpus = $cardOrder.Count }
+  $GpuOrder = $cardOrder -join ','
+}
 # -Npu on: the NPU next to the GPU for prompts (serverz --npu on). A start on another model (zero-pi, Pi's /model
 # inside the server) and a restart keep a running server's setting (-Npu off turns it off); a start after stop is off
 # unless -Npu on is given (a restart dropped it: the 27B lost the NPU when -Whisper was added)
@@ -1439,7 +1490,10 @@ if ($TensorSplit) { $extra += @("--tensor-split", $TensorSplit) }
 $extraKey = "$($extra -join ' ')|think $ThinkBudget$(if ($optFx.envs.Count) { '|env ' + (($optFx.envs.Keys | ForEach-Object { "$_=$($optFx.envs[$_])" }) -join ' ') })"
 # (compared with the running server's only when given: zero-pi's plain start keeps a server started with other options)
 $extraGiven = @("MtpDrafts", "DFlash", "DSpark", "DriverReserveGb", "ThinkBudget", "ImageMinTokens", "ImageMaxTokens", "BudgetGb", "AttnF32", "PreserveThinking", "NoPrefixCache",
-  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Slots", "Gpus", "NoStream", "Npu", "Precise", "NoPrecise", "Fast", "SplitLayer", "TensorSplit", "GpuOrder", "Whisper", "WhisperDevice", "Asr", "AsrSlots", "WhisperMaxMinutes", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb", "ExpertCachePct", "MtpModel", "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui",
+  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Slots", "Gpus", "NoStream", "Npu", "Precise", "NoPrecise",
+  "Fast", "SplitLayer", "TensorSplit", "GpuOrder", "MainGpu", "Whisper", "WhisperDevice", "Asr", "AsrSlots",
+  "WhisperMaxMinutes", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb", "ExpertCachePct", "MtpModel",
+  "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui",
   "LogFile", "LogVerbosity" | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count -gt 0
 # the running server is kept unless an option given now differs from what it runs with (empty / 0 = not given)
 $same = $running -eq $m.alias -and (-not $Ctx -or ($st -and "$($st.ctx)" -eq $ctxArg)) -and

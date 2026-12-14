@@ -237,11 +237,15 @@
     if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std && !tp_moe()) {
       // (a token's first MoE layer: the layer index going down, or for Inkling a new forward, since its loop runs
       //  layers 6-17 three times a token; I1.7 step 2)
-      if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) xc_->all_in();
+      if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) {
+        if (XCache::xhost()) xhost_token_start();
+        xc_->all_in();
+      }
       xall_prev_il_ = L.il;
       ink_seq_xall_ = ink_seq_;
       skip_x = xc_->all_in_ok;
       if (skip_x) xc_->skip_layer(L.il, T * NU);  // (each row's experts: which rows share one is not read)
+      if (skip_x && T == 1 && XCache::xhost()) xhost_record(L.il, NU);
     }
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     bool hits_early = false;  // (the split's hits queued right after the routing read, below)

@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "../src/logits_scan.h"
 
 struct SamplingParams {
   float temperature = 1.0f, top_p = 0.95f, min_p = 0.0f, presence_penalty = 0.0f;
@@ -47,14 +48,14 @@ class Sampler {
   int sample(const std::vector<float>& raw, const std::vector<int>& recent) {
     if (raw.empty()) throw std::runtime_error("sampler: no logits");  // (the candidates below would be empty)
     const std::vector<float>& logits = adjusted(raw, recent);
-    if (p_.temperature <= 0.0f) return (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    if (p_.temperature <= 0.0f) return (int)logit_scan::first_max(logits.data(), logits.size());
     const int V = (int)logits.size();
     int k = p_.top_k > 0 ? std::min<int>(p_.top_k, V) : 256;
     std::vector<std::pair<float, int>> c;
     // Only the top k logits (penalties included) are drawn from. Candidates: tokens within 40 temperatures of the
     // best logit. When at least k of them are found, they contain the exact top k: the result is the same as sorting
     // the whole vocabulary, without building a pair for each of its ~262K entries per token.
-    const float best = *std::max_element(logits.begin(), logits.end()), thr = best - 40.0f * p_.temperature;
+    const float best = logits[logit_scan::first_max(logits.data(), logits.size())], thr = best - 40.0f * p_.temperature;
     for (int i = 0; i < V; ++i)
       if (logits[i] >= thr) c.push_back({logits[i], i});
     if (p_.top_k < 0) k = (int)c.size();  // (no top-k: all the candidates, never fewer than one: the best is there)

@@ -21,7 +21,8 @@
 
 ## Spills
 
-<!-- Kernel changes: tools/kernel_isa.sh with ocloc 26.40 on the families it builds for. -->
+<!-- Kernel changes: tools/kernel_isa.sh with ocloc 26.40 on the families it builds for. A form that spills is fine
+     where it is the faster one: give both times. -->
 
 ## Not tested
 

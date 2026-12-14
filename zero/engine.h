@@ -18,6 +18,7 @@
 #include "xram_plan.h"  // (the RAM tier's room and its runtime guard, pure functions: engine_stream.h, tests/test_xram_plan.cpp)
 #include "../src/json.h"
 #include "../src/load_progress.h"
+#include "../src/logits_scan.h"  // (a logits row's first maximum, its sum of exponentials, its k largest: the drafters)
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -364,7 +366,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     std::lock_guard<std::mutex> g(mu);
     static std::map<std::string, std::pair<double, double>> known;
     if (auto it = known.find(cl_.device_id); it != known.end()) return it->second;
-    const std::string path = app_dir() + PLAT_SEP "int8_peak.txt";
+    const std::filesystem::path path = app_dir() / "int8_peak.txt";
     std::vector<std::string> others;  // (the file's whole lines of other keys, kept as they are on a rewrite)
     {
       std::ifstream f(path);
@@ -491,7 +493,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
       std::string all;
       for (const std::string& l : others) all += l + "\n";
       all += cl_.device_id + nums;
-      const std::string tmp = kcache_tmp(path);
+      const std::filesystem::path tmp = kcache_tmp(path);
       std::error_code ec;
       bool ok = false;
       {
@@ -657,6 +659,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
   // Frees everything on the GPU (the server switches models in one process).
   ~Engine() {
+    if (ple_ahead_.valid()) ple_ahead_.wait();  // (it reads the model's mapping)
     plan_summary();  // (ARC_GEMM_PLAN=1: the model's routes and fused forms, zero/gemm_plan.h)
     release_all();
   }
@@ -686,6 +689,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (void* p : host_ptrs_) zrt::mem_free(zrt::C(), p);
     host_ptrs_.clear();
     xt_lists_h_ = xt_tab_h_ = nullptr;
+    xh_host_ = nullptr, xh_tiles_ = nullptr, xh_il_.clear();  // (ARC_XHOST's lists, engine_stream.h)
     xcpu_in_ = nullptr;
     xcpu_y_ = nullptr;
     for (NwStage* s : {&nw_x_, &nw_ple_tok_, &nw_ple_emb_, &nw_ple_st_}) *s = NwStage{};  // (their staging: host_ptrs_)
@@ -1157,9 +1161,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, 0, (size_t)T * W * 4, pp_out_->data() + (size_t)t0 * W, 0, nullptr,
                                  nullptr));
   }
+  // (set before a forward() by a caller that feeds a prompt in pieces, for that call: the prompt's tokens right after
+  //  the call's n in the same array, whose n-gram rows it may read in ahead; a hint, nothing else reads them)
+  int prompt_more = 0;
   const std::vector<float>& forward(const int* tokens, int n) {
     deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
     TP_MIRROR(forward(tokens, n), TpMirror::kLogits, 0);
+    const int more = std::exchange(prompt_more, 0);  // (after the mirror: a layer split's earlier stages copy it there)
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     if (has_mtp) flush_mtp_pending();
@@ -1173,7 +1181,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       for (int s0 = 0; s0 < n; s0 += lm_seg_) {
         prog_base_ = s0;
         pp_base_ = s0;  // (a layer split's stage: this segment's first row of pp_in_ / pp_out_)
-        const auto& l = forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0));
+        const auto& l =
+            forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0), std::max(0, n - s0 - lm_seg_) + more);
         if (s0 + lm_seg_ >= n) {
           prog_base_ = prog_total_ = pp_base_ = 0;
           return l;
@@ -1214,6 +1223,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
         if (has_ple()) ple_embed_tokens(tokens + c0, T);
       }
+      if (T >= 128) ple_read_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));
       media_pos(tokens + c0, T);
       const bool marks = progress && T >= mark_min && pp_first() && pp_last();
       for (auto& L : layers_) {
@@ -1249,7 +1259,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // Prompt processing with just-in-time weights: every chunk goes through a layer before the next layer starts,
   // so each matrix is decoded once per prompt instead of once per chunk. The residual stream of all chunks lives
   // in x_all_ (x_ points at the current chunk's view).
-  const std::vector<float>& forward_layer_major(const int* tokens, int n) {
+  // more: the prompt's tokens after these n
+  const std::vector<float>& forward_layer_major(const int* tokens, int n, int more = 0) {
     // (the server may load without the segment's buffer, lm_stream_alloc: such a call writes nothing)
     if (x_views_.empty() || n > lm_seg_)
       throw std::runtime_error("forward_layer_major: " + std::to_string(n) + " tokens, the segment's buffer holds " +
@@ -1297,6 +1308,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         if (has_ple()) ple_embed_tokens(tokens + (size_t)c * max_chunk, chunk_T(c));
       }
     }
+    ple_read_ahead(tokens + n, std::min(lm_seg_, more));
     // (set_media's rotary positions: the segment's rows written once, each chunk reads its part; every write syncs)
     struct NoRpos { int& u; cl_mem& p; cl_mem s; ~NoRpos() { u = 0; p = s; } } no_rpos{use_rpos_, rpos_, rpos_};
     const bool mpos = media_rpos_ && tokens >= media_base_ && tokens + n <= media_base_ + media_n_;
@@ -1519,7 +1531,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // on one GPU: the marker as before
   // (force: runz --spill-scan, every pass whatever the marker says, and no marker written)
   bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string(), bool force = false) {
-    const std::string& dir = cl_.cache_dir;
+    const std::filesystem::path& dir = cl_.cache_dir;
     // (which parts run is in the key: "p" the server's, "q" past a QSA model's trained key count. Until 2026-12-12 it
     //  was not, and a runz --mtp run's marker made the server skip the parts only it warms; #122)
     const bool qsa = hp.n_qsa > 0 && !hp.qsa_off && hp.qsa_topk + 32 < ctx;
@@ -1533,9 +1545,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                               (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string());
       char hex[17];
       snprintf(hex, sizeof hex, "%016llx", (unsigned long long)ClRt::fnv1a(key));
-      return dir + PLAT_SEP "warm-" + hex;
+      return dir / (std::string("warm-") + hex);
     };
-    const std::string marker = dir.empty() || force ? std::string() : marker_of(prompt);
+    const std::filesystem::path marker = dir.empty() || force ? std::filesystem::path() : marker_of(prompt);
     // (the server's warm-up holds all of runz's)
     const bool warmed = !marker.empty() && (std::filesystem::exists(marker) ||
                                             (!prompt && std::filesystem::exists(marker_of(true))));
@@ -1673,7 +1685,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!marker.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
-      if (FILE* f = fopen(marker.c_str(), "w")) fclose(f);
+      if (FILE* f = plat::fopen_path(marker, "wb")) fclose(f);
     }
     return true;
   }
@@ -2323,6 +2335,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       hc_pend_ld_ = -1;
       hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
              L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
+      if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc: the same rows, aq_ unchanged)
       if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
       else layer_attn(L, T, Mp);
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
@@ -2354,7 +2367,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
       if (dbg_rows) dbg_row(T - 1);
-      if (dfl_) dfl_capture(L, T, Mp);
+      if (dfl_) dfl_capture(L.il, T, Mp);
       return;
     }
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
@@ -2364,7 +2377,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.moe) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
-    if (dfl_) dfl_capture(L, T, Mp);
+    if (dfl_) dfl_capture(L.il, T, Mp);
   }
   // (debug: the residual stream's row r after each half of every layer, to compare two decode paths)
  public:

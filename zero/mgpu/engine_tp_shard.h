@@ -16,8 +16,9 @@
 // one, FFN columns 256 at a time, vocabulary rows 16 at a time; the first GPUs take one unit more): the 27B over 3
 // GPUs holds 6 / 6 / 4 k-heads, 2 / 1 / 1 kv-heads.
 // The output projections (ssm_out, attn_output, ffn_down) write partial sums that tp_out adds over the shards
-// (TpComm::reduce) before they reach x_. MTP, DFlash2 and the NPU are off in a split model; slots and batched
-// decoding work as on one GPU (each shard holds its part of every slot's state).
+// (TpComm::reduce) before they reach x_. MTP runs on GPU 0 for supported Qwen4 hyper-connection splits; DFlash2 and
+// the NPU remain off on a split. Slots and batched decoding work as on one GPU (each shard holds its part of every
+// slot's state).
 //
 // Mixture of experts (qwen35moe: Qwen3.6 35B, Ornith): the routed experts are divided instead of FFN columns, shard r
 // holding experts [e0, e1) (global ids everywhere: the router, the expert file, the cache tables). Every shard routes
@@ -213,8 +214,10 @@
       if (!opt.dry && mtp_trace_on()) zlog::eprintf("MTP_PLACEMENT rank=%d bytes=0 (not loaded here: the MTP layer is on rank 0)\n", opt.tp_rank);
       return false;
     }
-    if (hp.hc) {
-      if (!opt.dry) LOG_WRN("--mtp with --gpus %d: the MTP head of this model (hyper-connection streams) is not used on a split: MTP is off (copy drafting still works)\n", opt.tp_size);
+    if (hp.hc && !hp.qwen4) {
+      if (!opt.dry)
+        LOG_WRN("--mtp with --gpus %d: the MTP head of this model (hyper-connection streams) is not used on a split: "
+                "MTP is off (copy drafting still works)\n", opt.tp_size);
       opt.mtp = false;
       return false;
     }
@@ -223,7 +226,7 @@
       if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos) w += (double)stored_bytes(t);
     if (mtp_pin_) w += (double)pin_bytes(hp.n_layer);
     const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes();
-    const double scratch = (double)max_chunk * ((double)hp.n_embd * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    const double scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
     const double sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0 ? (double)opt.tp_size : 1.0;
     const double left = (double)device_mem() / sim - driver_slack() - (double)gpu_bytes;
     const bool fit = w + kv + scratch <= left;

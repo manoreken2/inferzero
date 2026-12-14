@@ -300,6 +300,7 @@ inline void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f)
     zrt::cur = zrt::devs[PpEngine::gpu_of(r, S)];
     Engine& s = *p.stages_[r];
     s.rope_shift = last.rope_shift;  // (the fields the server sets on its engine before a call)
+    s.prompt_more = last.prompt_more;
     s.profile = last.profile;
     s.cancel = nullptr;
     s.pp_in_ = r ? p.rows_[r - 1].data() : nullptr;

@@ -951,7 +951,7 @@ static void file_tools(const HttpRequest& rq, HttpResponse& rs, bool terminal, i
       //  byte. Linux runs a script file, without that limit; the same 8000 keep one command a size a model can review)
       if (cmd.size() > 8000) return fail(400, "command too long (8000 characters at most): split it, e.g. write a script with Set-Content in parts, then run it");
       const std::string chat = a["chat_id"].str();
-      const std::string cwd = files::valid_id(chat) ? st.chat_dir_make(chat) : app_dir();
+      const std::string cwd = files::valid_id(chat) ? st.chat_dir_make(chat) : plat::path_utf8(app_dir());
       // (a project's chat: its terminal starts in the project's folder; the session's state stays in the chat's)
       std::string start = cwd;
       {

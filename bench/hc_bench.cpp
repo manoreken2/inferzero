@@ -1,11 +1,11 @@
-// The one-token HC mixers' micro-benchmark (Qwen4 / Flash Next): hc_down1 then hc_up1 (-DHC_UPQ, as a generation step
+// The one-token HC mixers' micro-benchmark (Qwen4 / Flash Next): hc_down1 then hc_up1 (as a generation step
 // runs them) over HC_LAYERS distinct weight copies back to back, so each mixer's weights stream from memory as in a
 // token. Reports each kernel's time a call and the weights' GB/s. A second ops_flashnext.cl (HC_FILE) is checked bit
-// for bit against the default (part, rinv, lo, mixed and the quantized rows) and timed the same way.
+// for bit against the default (rinv, lo and mixed) and timed the same way.
 // usage: hc_bench [extra build options...]   (from the repository's root: it reads zero/kernels/)
 // env: HC_E (2048), HC_N (streams, 4), HC_LR (low rank, 256), HC_NI (inject rows, 4), HC_W (0 Q8_0, 1 BF16 (default),
 //      2 F32), HC_LAYERS (80: two mixers a layer of Qwen4's 40), HC_ITERS (20), HC_KS (K slices of hc_down1, 8),
-//      HC_FILE (another ops_flashnext.cl), HC_FILE_KS (its K slices, HC_KS), HC_M (the quantized rows, 1)
+//      HC_FILE (another ops_flashnext.cl), HC_FILE_KS (its K slices, HC_KS)
 #include "../src/clrt.h"
 #include <algorithm>
 #include <cmath>
@@ -25,14 +25,14 @@ int main(int argc, char** argv) {
   std::string extra;
   for (int i = 1; i < argc; ++i) extra += std::string(" ") + argv[i];
   const int E = env("HC_E", 2048), HC = env("HC_N", 4), LR = env("HC_LR", 256), NI = env("HC_NI", 4);
-  const int WF = env("HC_W", 1), NL = env("HC_LAYERS", 80), iters = env("HC_ITERS", 20), M = env("HC_M", 1);
+  const int WF = env("HC_W", 1), NL = env("HC_LAYERS", 80), iters = env("HC_ITERS", 20);
   const int N = LR + NI, KP = (LR + 255) / 256 * 256, W = HC * E;
   ClRt cl;
   if (!cl.init()) return 1;
   const char* wdef[3] = {"", " -DHC_BF16", " -DHC_F32"};
   const char* wname[3] = {"Q8_0", "BF16", "F32"};
   auto opts = [&](int ks) {
-    return std::string("-cl-std=CL3.0 -cl-mad-enable") + wdef[WF] + " -DHC_UPQ -DHC_KS=" + std::to_string(ks) + extra;
+    return std::string("-cl-std=CL3.0 -cl-mad-enable") + wdef[WF] + " -DHC_KS=" + std::to_string(ks) + extra;
   };
   struct Ks { cl_kernel down, up; int ks; };
   auto make = [&](const char* file, int ks) {
@@ -91,19 +91,14 @@ int main(int argc, char** argv) {
   cl_mem dnw = cl.buffer(CL_MEM_READ_ONLY, (size_t)W * 4, nw.data());
   cl_mem part = cl.buffer(CL_MEM_READ_WRITE, (size_t)32 * N * 4), rinv = cl.buffer(CL_MEM_READ_WRITE, 64 * 4);
   cl_mem lo = cl.buffer(CL_MEM_READ_WRITE, (size_t)N * 4), mixed = cl.buffer(CL_MEM_READ_WRITE, (size_t)E * 4);
-  cl_mem aq = cl.buffer(CL_MEM_READ_WRITE, (size_t)M * E), asc = cl.buffer(CL_MEM_READ_WRITE, (size_t)M * E * 4);
-  cl_mem absum = cl.buffer(CL_MEM_READ_WRITE, (size_t)M * E * 2);
-  std::vector<int> z((size_t)E / 256, 0);
-  cl_mem cnt = cl.buffer(CL_MEM_READ_WRITE, z.size() * 4, z.data());
 
   auto run = [&](const Ks& k, int l, cl_event* e1, cl_event* e2) {
-    int r0 = 0, e = E, hc = HC, n = N, lr = LR, kp = KP, mm = M, a32 = 0;
+    int r0 = 0, e = E, hc = HC, n = N, lr = LR, kp = KP;
     float eps = 1e-6f;
     set_args(k.down, 0, dres, r0, dnw, e, hc, eps, dW[l], n, part, rinv);
     size_t g1[2] = {(size_t)256 * ((N + 15) / 16), (size_t)k.ks}, l1[2] = {256, 1};
     CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k.down, 2, nullptr, g1, l1, 0, nullptr, e1));
     set_args(k.up, 0, dres, r0, dnw, rinv, part, n, lo, lr, kp, e, hc, uW[l], mixed);
-    set_args(k.up, 13, mm, aq, asc, absum, a32, cnt);
     size_t g2 = (size_t)256 * ((E + 15) / 16), l2 = 256;
     CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k.up, 1, nullptr, &g2, &l2, 0, nullptr, e2));
   };
@@ -117,12 +112,11 @@ int main(int argc, char** argv) {
     for (int s = 0; s < 2; ++s) {
       run(s ? k1 : k0, 0, nullptr, nullptr);
       CL_CHECK(clFinish(cl.queue));
-      o[s] = {grab(rinv, (size_t)HC * 4), grab(lo, (size_t)N * 4), grab(mixed, (size_t)E * 4), grab(aq, (size_t)M * E),
-              grab(asc, (size_t)M * E / 32 * 4), grab(absum, (size_t)M * E / 32 * 2)};
+      o[s] = {grab(rinv, (size_t)HC * 4), grab(lo, (size_t)N * 4), grab(mixed, (size_t)E * 4)};
     }
-    const char* nm[6] = {"rinv", "lo", "mixed", "aq", "asc", "absum"};
+    const char* nm[3] = {"rinv", "lo", "mixed"};
     std::string diff;
-    for (int j = 0; j < 6; ++j)
+    for (int j = 0; j < 3; ++j)
       if (o[0][j] != o[1][j]) diff += std::string(" ") + nm[j];
     float md = 0;  // (the largest difference in the mixed row, relative to its largest value)
     float mx = 0;
@@ -190,7 +184,7 @@ int main(int argc, char** argv) {
     }
     for (int form : {0, 2}) {
       const std::string o = std::string("-cl-std=CL3.0 -cl-mad-enable") + (form == 2 ? " -DHC_F32" : "") +
-                            " -DHC_UPQ -DHC_KS=" + std::to_string(k0.ks) + extra;
+                            " -DHC_KS=" + std::to_string(k0.ks) + extra;
       cl_program p = cl.build(ops_src(nullptr), o);
       const Ks kk{cl.kernel(p, "hc_down1"), cl.kernel(p, "hc_up1"), k0.ks};
       const size_t bdn = form ? wdf.size() * 4 : qd.size(), bup = form ? wuf.size() * 4 : qu.size();

@@ -147,6 +147,12 @@ struct AttnPlan {
   // 2026-12-11). Its sub-groups share no local memory and wait on no barrier, so any value is bit for bit; a work-group
   // runs on one Xe core, and one token's attention at ~512 keys was 2-4 work-groups of 16 on a card of 20 cores
   int fa_fz = 16;
+  // (the same for a prompt chunk, more than 8 rows: 16 on every kind, or a hand-set fz=N, 2026-12-13)
+  int fa_fz_pp = 16;
+  int fa_fz_from = 0;  // (a prompt chunk that ends past this many keys takes fa_fz instead, KindAttn; 0: none does)
+  int fa_fz_of(int rows, int keys) const {
+    return rows <= 8 || (fa_fz_from > 0 && keys > fa_fz_from) ? fa_fz : fa_fz_pp;
+  }
   // attn_fa's decode split (FA_QSA_SPLIT): its parts combined inside attn_fa by the last split of each row and head
   // group to finish (a device-scope counter, reset by that split), in place of the qsa_fa_combine launch (1b)
   bool fa_fcomb = false;
@@ -367,10 +373,12 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   }
   // (its value rows as block reads: the kind's default, or vb=0 / 1)
   p.fa_vb = vb.set ? vb.v != 0 : k.fa_vb;
-  // (its sub-groups a work-group: the kind's default, or fz=1 / 2 / 4 / 8 / 16)
+  // (its sub-groups a work-group: the kind's default for 1-8 rows and deep prompt chunks, else 16, or fz=1 / 2 / 4 /
+  //  8 / 16 for all)
   p.fa_fz = k.fa_fz;
+  p.fa_fz_from = k.fa_fz_from;
   if (fz.set) {
-    if (fz.v == 1 || fz.v == 2 || fz.v == 4 || fz.v == 8 || fz.v == 16) p.fa_fz = fz.v;
+    if (fz.v == 1 || fz.v == 2 || fz.v == 4 || fz.v == 8 || fz.v == 16) p.fa_fz = p.fa_fz_pp = fz.v;
     else note("fz=" + std::to_string(fz.v) + " left out: 1, 2, 4, 8 or 16");
   }
   // (its decode split combined by its last split: the kind's default, or fcomb=0 / 1)

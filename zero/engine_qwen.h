@@ -663,8 +663,10 @@
       int ldq = nh * hp.head_dim * 2 + 2 * nkv * hp.head_dim, K = nh * hp.head_dim, M = Mp, a32 = a_out;
       set_args(k, 12 + (split ? 2 : 0) + (qlist ? 2 : 0) + (fcomb ? 1 : 0), big_, ldq, K, M, aq_, asc_, absum_, a32);
     }
-    // (the plan's fz, feat/attn-dec3 1a: sub-groups a work-group along rows x splits; the spare ones return at once)
-    const int fz = attn_plan().fa_fz;
+    // (the plan's fz, feat/attn-dec3 1a: sub-groups a work-group along rows x splits; the spare ones return at once.
+    //  The kind's default is for passes of 1-8 rows and, on Xe-LPG, prompt chunks that end past 4,096 keys; the other
+    //  chunks take fa_fz_pp, 16 unless fz is set by hand: docs/before-after.md 2026-12-13)
+    const int fz = attn_plan().fa_fz_of(T, pos0 + T);
     size_t gws[3] = {16, (size_t)(nh / fa_gq()), (size_t)((T * ns + fz - 1) / fz * fz)}, lws[3] = {16, 1, (size_t)fz};
     launch_flops(attn_f_bytes(nkv, hp.head_dim, pos0 + T, T, nh), attn_ops(nh, hp.head_dim, pos0, T, sparse ? hp.qsa_topk : 0));
     run("attention", k, 3, gws, lws);

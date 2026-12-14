@@ -427,16 +427,23 @@ int main() {
                                                          std::to_string(q0) + " / " + std::to_string(qa) + " / " +
                                                          std::to_string(qb) + " / " + std::to_string(qc));
     // (attn_fa's sub-groups a work-group, 2026-12-11: the kind's default (1 on Xe-LPG and Alchemist since
-    //  2026-12-11, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note)
+    //  2026-12-11, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note. A prompt
+    //  chunk's, fa_fz_pp: 16 on every kind, or the hand-set value)
     const int fz0 = gemm::plan_attention(in, env_of(Sw{})).fa_fz;
     const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG;
-    bool fz_ok = fz0 == gemm::kind_entry(in.kind).attn.fa_fz && fz0 == (fz1 ? 1 : 16);
+    bool fz_ok = fz0 == gemm::kind_entry(in.kind).attn.fa_fz && fz0 == (fz1 ? 1 : 16) &&
+                 gemm::plan_attention(in, env_of(Sw{})).fa_fz_pp == 16;
+    // (a prompt chunk by the keys at its end: past 4,096 Xe-LPG's as one token's, 16 on every other kind)
+    const auto pz = gemm::plan_attention(in, env_of(Sw{}));
+    fz_ok = fz_ok && pz.fa_fz_of(1, 100) == fz0 && pz.fa_fz_of(8, 9000) == fz0 && pz.fa_fz_of(4096, 4096) == 16 &&
+            pz.fa_fz_of(9, 4097) == (in.kind == gemm::Kind::XeLPG ? 1 : 16);
     for (int v : {1, 2, 4, 8, 16}) {
       Sw s;
       const std::string pl = "fz=" + std::to_string(v);
       s.plan = pl.c_str();
       std::string notes;
-      fz_ok = fz_ok && gemm::plan_attention(in, env_of(s), &notes).fa_fz == v && notes.empty();
+      const auto p = gemm::plan_attention(in, env_of(s), &notes);
+      fz_ok = fz_ok && p.fa_fz == v && p.fa_fz_pp == v && p.fa_fz_of(4096, 4096) == v && notes.empty();
     }
     for (int v : {0, 3, 32}) {
       Sw s;

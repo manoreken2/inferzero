@@ -53,10 +53,14 @@ request reads like the rest of the engine. When a file does something differentl
   - a kernel whose local memory is laid out per sub-group gets an explicit size.
 - **Barriers in the same control flow for every work-item:** never inside a branch some work-items skip. A hung
   kernel on an iGPU freezes the screen (lessons, section 12).
-- **No register spills on any GPU family, as each family's driver counts them.** The engine's warning ("kernel X
-  spills N bytes per thread") is the driver's own count, and it is the gate: the laptop's driver for Xe-LPG, the kit's
-  spill scan from contributors for the others. ocloc's offline count is only a first filter: its compiler and options
-  differ from what users run, and users' drivers report spills on every family ([spills.md](spills.md)).
+- **A work-group that reads what other work-groups wrote in the same launch** (the last one to finish merges the parts):
+  every sub-group issues a device-scope release fence before the barrier and the count, not work-item 0 alone, or the
+  merge is a launch of its own. With work-item 0 alone Inkling's drafted text changed from run to run on an A770 (#125).
+- **The fastest form wins, on every GPU family, whether it spills registers or not** (the user, 2026-12-13). A spill is
+  a property of a form, like its register count: it often costs speed, so it is a lead when a kernel is slow, but it is
+  not an error. With the same results, the measured time decides (A B B A on that kind's cards). Where nobody has
+  measured, prefer the form without a spill. The driver's own count is the one to quote; ocloc's is a first hint
+  ([spills.md](spills.md)).
 - **Exactness:**
   - a fused kernel claimed bit-identical to its unfused chain must be, checked by `tools/gemm_check`;
   - `-cl-mad-enable` turns a multiply and an add from two kernels into one fma, so a fused add reads its stored operand

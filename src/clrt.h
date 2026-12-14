@@ -11,7 +11,8 @@
 #include <sstream>
 
 struct ClRt {
-  std::string device_id, cache_dir;
+  std::string device_id;
+  std::filesystem::path cache_dir;
   static uint64_t fnv1a(const std::string& s) {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
@@ -50,8 +51,8 @@ struct ClRt {
     clGetDeviceInfo(device, CL_DRIVER_VERSION, sizeof(drv) - 1, drv, nullptr);
     device_id = std::string(name) + "|" + drv;
     if (!getenv("ARC_NO_KCACHE")) {  // (a folder per driver, swept once per process: kcache.h)
-      cache_dir = kcache_dir(app_dir() + PLAT_SEP "kernels", drv);
-      kcache_sweep(app_dir() + PLAT_SEP "kernels", cache_dir);
+      cache_dir = kcache_dir(app_dir() / "kernels", drv);
+      kcache_sweep(app_dir() / "kernels", cache_dir);
     }
     return true;
   }
@@ -59,12 +60,12 @@ struct ClRt {
   // Builds a program, or loads its binary from the kernel cache (%USERPROFILE%\.inferzero\kernels, keyed by the
   // source, the options, the device and the driver version): the driver compiles each variant only once.
   cl_program build(const std::string& src, const std::string& opts) {
-    std::string path;
+    std::filesystem::path path;
     if (!cache_dir.empty()) {
       const uint64_t h = fnv1a(src + "\x01" + opts + "\x01" + device_id);
       char hex[17];
       snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
-      path = cache_dir + PLAT_SEP + hex + ".bin";
+      path = cache_dir / (std::string(hex) + ".bin");
       std::ifstream f(path, std::ios::binary);
       if (f) {
         std::vector<unsigned char> bin((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -88,7 +89,7 @@ struct ClRt {
         if (clGetProgramInfo(prog, CL_PROGRAM_BINARIES, sizeof(bp), &bp, nullptr) == CL_SUCCESS) {
           std::error_code ec;
           std::filesystem::create_directories(cache_dir, ec);
-          const std::string tmp = kcache_tmp(path);  // (this process's own name)
+          const std::filesystem::path tmp = kcache_tmp(path);
           std::ofstream o(tmp, std::ios::binary);
           o.write((const char*)bin.data(), (std::streamsize)bn);
           o.close();

@@ -351,6 +351,12 @@ predicating the loads gave 905 -> 843 ms, bit-identical. Check bit identity afte
   the cost: without them the ISA is identical. `--prof-gen` serializes the kernels, so it shows the fences but hides the
   separate form's extra launch. Plain steps show both, and on Andr010's B60 they were a wash (18.19 / 18.31 ms
   fused, 18.49 / 17.92 separate). **Rule: compare a fusion by plain steps, A B B A, not by its row in the profile.**
+  (2026-12-13: four owners' runs settled it, the separate form +7 % on a B60 and a B70, +3.6 % on B50s; the fused one is
+  removed.)
+- **An indirect launch lost a Pro B70** (2026-12-13, `bench/tile_probe`, #122): a kernel wrote the group count, a
+  barrier, then `zeCommandListAppendLaunchKernelIndirect`. It ran on the laptop; on the B70 the first one never
+  finished. The cause is not known (a count read before the write reached memory would fit). **Rule: no indirect
+  launches in the engine or in a tool for owners.** Launching for the most there can be costs nothing there.
 
 **Process**
 

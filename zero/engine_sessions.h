@@ -869,7 +869,6 @@
   // outputs, the block output / mixed input), the PLE block's n-gram embeddings (per chunk view in layer-major
   // prefill) and the token ids before the current position (host copy of the ones kept in the PLE layer's state)
   cl_mem hc_rinv_ = nullptr;  // (single-token mixers: the streams' 1 / rms)
-  cl_mem hc_cnt_ = nullptr;   // (hc_up1 -DHC_UPQ: the work-groups counted in per superblock, back to 0 after each)
   cl_mem hc_cw_ = nullptr;    // (ARC_HC_CFUSE: the streams' combine weights, hc_down1 -DHC_CMB to hc_up1)
   cl_mem out_hc_norm_ = nullptr, hc_xn_ = nullptr, hc_gate_ = nullptr, hc_lo_ = nullptr, hco_ = nullptr,
          ple_emb_ = nullptr, ple_hist_ = nullptr;
@@ -954,7 +953,10 @@
   size_t mtp_xbytes_ = 0;
   // floats of a hidden row the MTP block reads (hlast_ / hfin_ / hver_ / hpend_ / mtp_h_) and of its residual rows
   // (mtp_x_): Flash Next's hc streams side by side (the residual before the head mixer), else n_embd after the norm
-  size_t mtp_hw() const { return hp.hc && mtp_block_ ? (size_t)hp.hce() : (size_t)hp.n_embd; }
+  size_t mtp_hw() const {
+    const bool block = mtp_block_ || (tp_on() && opt.mtp && opt.mtp_block);  // (a split: GPU 0 alone holds the block)
+    return hp.hc && block ? (size_t)hp.hce() : (size_t)hp.n_embd;
+  }
   // MoE: router logits, routing, slots (token, expert pairs grouped by expert), expert activations and outputs
   std::string moe_src_;
   cl_mem gmlp_ = nullptr, gmoe_ = nullptr;  // (Gemma 4 experts, see layer_gemma_ffn)

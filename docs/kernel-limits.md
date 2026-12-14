@@ -37,8 +37,8 @@ supply that for free; at 256, the kernel's own reads ahead must.
 3. **W:** make parallel work: split K, more rows a work-group, several experts or matrices a launch, fused launches.
 4. **I:** fewer instructions per byte: weights repacked at load (no decode in the loop), decode once to int8 then a
    GEMM on XMX, integer sums per superblock (KL-checked), XMX where a kind has it and doesn't use it yet.
-5. **Every form:** no spills with the owners' driver, bit for bit or under the KL limit, and an A B B A against the
-   measured 128-register form. Defaults are set per kind from those runs. Xe-LP has no 256-register mode: the same
+5. **Every form:** bit for bit or under the KL limit, and an A B B A against the measured 128-register form. The
+   fastest wins, whether it spills or not ([spills.md](spills.md), "The rule"). Defaults are set per kind from those runs. Xe-LP has no 256-register mode: the same
    method within 128.
 
 ## What the tables show (2026-12-08)

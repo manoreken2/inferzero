@@ -36,6 +36,7 @@
 #include "../src/draft_guard.h"  // (--mtp: a slot drafts only while that is faster)
 #include "../src/full_speed.h"
 #include "../src/prompt_plan.h"  // (a long prompt's calls and checkpoints)
+#include "../src/find_dir.h"  // (where kernels/ and webui/ are looked for)
 #include "api_compat.h"
 #include "json_constraint.h"
 #include "tool_constraint.h"
@@ -1652,8 +1653,9 @@ static int server_main(int argc, char** argv) {
             "  Alchemist cards (A770, A750, A580) take the Arc 140T preset: XMX and H8 on weights decoded just in time\n"
             "  (ARC_140T=0: off), a tile per prompt GEMM shape on one GPU (ARC_GEMM_XW_SHAPE=0: one tile) and the\n"
             "  32-token tiles' reads one step ahead (ARC_GEMM_XW_DB=0: off)\n"
-            "  --kernels DIR         kernel folder (default zero/kernels, looked for in the current folder, next to the\n"
-            "                        program and in its parent folder);  --webui DIR  web UI folder (default webui, the same)\n"
+            "  --kernels DIR         kernel folder (default zero/kernels, looked for in the program's parent folder,\n"
+            "                        next to the program, then the current folder)\n"
+            "  --webui DIR           web UI folder (default webui, looked for the same way)\n"
             "  --log-verbosity N, -lv N  the log: 0 errors, 1 + warnings, 2 + info (default), 3 + debug (every\n"
             "                        request's access line, llama.cpp's timing lines); also ARC_LOG_LEVEL\n"
             "  --log-timestamps on|off  the date and time in front of each line (default on);  --log-colors auto|on|off\n"
@@ -1710,15 +1712,14 @@ static int server_main(int argc, char** argv) {
             "  layer, generation before the next token.\n");
     return 0;
   }
-  // locate kernels/ and webui/ next to the executable's parent (bin/..) unless given
-  std::filesystem::path exe_dir = std::filesystem::path(argv[0]).parent_path();
-  auto find_dir = [&](const std::string& name) {
-    for (auto p : {std::filesystem::current_path() / name, exe_dir / name, exe_dir.parent_path() / name})
-      if (std::filesystem::exists(p)) return p.string();
-    return name;
-  };
-  if (so.eo.kernel_dir == "kernels" || so.eo.kernel_dir == "zero/kernels") so.eo.kernel_dir = find_dir(so.eo.kernel_dir);
-  if (so.webui.empty()) so.webui = find_dir("webui");
+  // locate kernels/ and webui/ unless given: the program's own (bin/.., then bin), the current folder last
+  // (src/find_dir.h). The program's place is the running file's (argv[0] is a bare name when found through PATH)
+  std::filesystem::path exe_dir = term::exe_dir();
+  if (exe_dir == ".") exe_dir = std::filesystem::path(argv[0]).parent_path();  // (not readable: as given)
+  std::error_code cwd_ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(cwd_ec);
+  so.eo.kernel_dir = finddir::kernel_dir(so.eo.kernel_dir, exe_dir, cwd);
+  if (so.webui.empty()) so.webui = finddir::find_dir(exe_dir, cwd, "webui");
   slog::open_default(log_dir_opt);  // (the log file by default: logs/server.log, src/server_log.h)
   srvstart::print(exe_dir, false);  // (the log's first lines: build, system, switches; tools/server_startup.h)
   srvstart::print_options(exe_dir, std::vector<std::string>(argv + 1, argv + argc));  // (the catalog's options, in words)
@@ -1955,7 +1956,7 @@ static int server_main(int argc, char** argv) {
     //  model a client taking the first entry then loads)
     std::string last;
     if (!cur) {  // (written by zero-server: a UTF-8 BOM, CRLF; the catalog's Hugging Face paths mix / and \)
-      std::ifstream f(app_dir() + "/last-model.txt");
+      std::ifstream f(app_dir() / "last-model.txt");
       std::getline(f, last);
       if (last.rfind("\xEF\xBB\xBF", 0) == 0) last.erase(0, 3);
       while (!last.empty() && (last.back() == '\r' || last.back() == ' ')) last.pop_back();
@@ -3097,7 +3098,7 @@ static int server_main(int argc, char** argv) {
             zlog::eprintf("switched to %s in %.1f s\n", m->alias.c_str(), ms_since(t0) / 1000);
             // (zero-pi starts with this model next time; not for the transcript service's Gemma 4 E4B requests, which
             //  carry "x-arc-speech: 1" (tools/server_speech.h attach_e4b): the user did not choose that model)
-            if (rq.header("x-arc-speech").empty()) std::ofstream(app_dir() + "/last-model.txt") << m->path << "\n";
+            if (rq.header("x-arc-speech").empty()) std::ofstream(app_dir() / "last-model.txt") << m->path << "\n";
           } catch (const std::exception& e) {
             zlog::eprintf("could not load %s: %s; %s\n", m->path.c_str(), e.what(),
                     prev_path.empty() ? "no model was loaded before it" : ("loading " + prev_alias + " again").c_str());

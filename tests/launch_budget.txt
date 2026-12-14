@@ -22,7 +22,12 @@ Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	426	161	538	-	2 3 1 
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	426	161	538	-	2 3 1 8 7	9081344	4945033728	1810
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	837	321	1522	-	2 3 1 8 7	22700544	17458740864	4010
 Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	592	241	1232	-	2 3 1 4 6 8 7	4492544	1989357824	2200
-Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1387	385	2341	-	1 2 3 4 6 8 7	3977216	1763462944	5830
+# 2026-12-13: Inkling 1,387 -> 1,435 a token: the decode attention's merge in a launch of its own, one a layer visit.
+# Raised on purpose: the merge by the last work-group gave wrong --dspark text on an A770 (#125), and the new one is
+# faster on this laptop, +2.5 % after 512 tokens, +4.7 % after 4K (fix/ink-merge).
+# 2026-12-13: 1,435 -> 1,555: the depth mix in two launches instead of one for up to 8 rows, 120 mixes a token (#171).
+# Raised on purpose: generation +4.4 % on this laptop from it alone (12.47 -> 13.02 tok/s), bit for bit.
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1555	385	2341	-	1 2 3 4 6 8 7	3977216	1763462944	5830
 # Qwen4-35B-A3B: measured 2026-12-04 on step 0's path (c39c52ac, the reference port; Flash Next's floor rule: 10 a layer,
 # 2 for the per-layer embeddings, 1 for the head). Its activation bytes since 2026-12-05 count its f32 / BF16 products
 # too (the f32 strategy: the PLE key / value, the f32 router, gemm_ab, the HC mixers' hc_gemm_f32).
@@ -37,4 +42,8 @@ Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1387	385	2341	-	1
 # default on Xe-LPG (the HC mixers as int8 GEMMs in two passes with their quantizers: 6 launches more a layer, and no
 # f32 activations for them; with ARC_HC_W8=0 the chunk is 1,888 / 7,887,806,976 as before). The prompt +10 % precise,
 # +7.6 % fast at pp4096 on this laptop despite the launches (fix/q4-laptop).
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	774	403	2128	-	2 3 1 4 6 8 7	9093632	6005613056	3520
+# 2026-12-12: 774 -> 856 a token, the 512 chunk 2,128 -> 2,129: on Xe-LPG the HC mixers' block input is quantized by a
+# launch of its own again (two launches a layer more; the only form since 2026-12-13). Raised on purpose: the fused
+# form's last work-group needs fences (#125), and the separate launch is faster on this laptop, +1.7 % plain, +2.6 %
+# with --mtp (fix/last-group-release).
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	856	403	2129	-	2 3 1 4 6 8 7	9093632	6005613056	3520

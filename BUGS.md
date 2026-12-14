@@ -1,5 +1,92 @@
 # Potential bugs found
 
+## Open, 2026-12-14: the Qwen3.8 27B (GSQ-RCO IQ3_S) is over the KL limit on one text
+
+**What:** against an f32 reference on `tests/gemm_golden_prompt.txt` (999 positions), the mean KL is 0.0175 in the
+prompt path and 0.0347 in the decode path; the limit is 0.015. The top token without near-ties agrees at 98.9 % in
+both. A few single positions hold most of it, and their neighbours are clean (KL <= 0.002). It is not new:
+2026.12.13.02 gives the same bits. Found while checking splits (#184, catduckgnaf).
+
+| Against f32: mean KL / max / positions above 1 nat | prompt path | decode path |
+|---|---|---|
+| one GPU (125H, 2026.12.14.01) | 0.0175 / 9.28 / 1 | 0.0347 / 10.92 / 4 |
+| `ARC_TP_SIM=1 --gpus 2` | 0.0371 / 11.53 / - | 0.0249 / 9.15 / - |
+| `ARC_H8=1` | 0.0443 / 9.67 / 8 | - |
+| `ARC_H8=1 ARC_H8_Q2=1` (a second int8 pass) | 0.0151 / 5.21 / 2 | - |
+
+The split is not the cause: it is in the same range as one GPU.
+
+| Position (all read " the") | the text goes on | f32 | prompt path | decode path | with Q2 |
+|---|---|---|---|---|---|
+| 576 "took him to the" | " wheel" | " ledger" 0.51, "," 0.44 | " scale" 0.56 | "book" 0.82 | " ledger" 0.88 |
+| 600 "a little wider than the" | " one" | " mark" 0.49, " one" 0.18 | " last" 0.99 | " last" 0.99 | " last" 0.42 |
+| 823 "of their own, and the" | " teacher" | " checked" 0.34 | " iron" 0.54 | " iron" 0.89 | " iron" 0.92 |
+
+**Corrected 2026-12-14:** this entry said that the engine uses one activation scale per 256 values. It does not: both
+paths use one scale per 32 (`act32_all`, 256 only with `--act256`), and H8 one per row after its rotation. 256 is the
+default of the reference's `REF_Q`, so the `REF_Q` runs below overstate the engine's noise.
+
+**The cause, as far as shown:** rounding noise of the int8 activations (one pass), to which one channel of the residual
+far above the rest adds. How much of the engine's error it explains is not known yet.
+- f32 itself is solid there: K and V rounded to f16 (`REF_KV16=1`) changes no position (KL 0.00000, the first 601).
+- f32 with the activations in int8, blocks of 256 (`REF_Q=all`, coarser than the engine's 32), is as far off as the
+  engine: 0.039 over 601 positions, with breaks at 393, 522, 576 and 584. The positions that break depend on the exact
+  rounding.
+- Channel 3994 of 5,120 is about 70 times the row's rms after the first blocks. The rounding noise at a block's input at
+  position 600, as a share of the signal, mean over layers 1-30, as it is and with that channel kept exact: the
+  attention's input 1.12 -> 0.43 % with scales per 32, 0.82 -> 0.44 % with H8; the FFN's input 0.75 -> 0.60 % and
+  0.89 -> 0.80 %. (Per 256: 3.09 % and 1.66 % as it is.)
+- The noise alone is small: the residual stays within 1.4 % of f32 (relative L2) up to layer 30 in both paths. At these
+  positions the model amplifies it.
+  - 576, layers 31-54: the prompt path reaches 13 %, the decode path 97 %. Up to layer 30 the two are equally good, so
+    the decode path's larger KL here is which side it fell on, not a fault of its own.
+  - 600, layers 41-42: a switch. Channel 3456 goes to 93 (prompt) / 72 (decode) and 3994 falls from ~55 to 4 / 8; in
+    f32 they stay at 1 and 48. At layer 38 all four agree within a few percent. It looks like the model's mark for
+    a token that carries little (a "massive activation"), and this " the" lies at its threshold. The `REF_Q` run
+    moved the other way (3456 at 0.5), so it does not give the engine's " last".
+- **Each block's largest value kept exact, in the reference only, blocks of 256** (a local probe): the mean KL over 601
+  positions falls from 0.0389 to 0.0093, the residual's error at layer 30 from 2.9 / 4.4 % (576 / 600) to 1.1 / 1.6 %.
+  This does not carry over to the engine, whose scales per 32 already bring most of it.
+- **Other models have such a channel, at a fixed place** (`ARC_DUMP_ROWS`, the text's last token only; its size over the
+  row's rms at six depths): the 27B 3994 (18-71x), the Qwen3.5 9B 3994 too (10-61x), the 4B 0 (6-42x), the Qwen3.6 35B
+  1269 (15-37x). Qwen4 has none (its largest is 4-11x, and not always the same one).
+- **The attention's int8 is not the main part:** `REF_Q=all` with q, K and V in int8 and P in 8 bits too (`REF_ATTQ`,
+  `REF_ATTQV`, `REF_ATTP`) gives the same error up to layer 30 (2.9 / 4.5 % against 2.9 / 4.4 %) and a mean KL of 0.0441
+  against 0.0389, over 601 positions. It does not give " last" at 600 either.
+
+**Not explained yet:**
+- Position 823 stays wrong with two passes.
+- Whether both paths passing the threshold at 600 is chance or an error they share.
+
+**Next:**
+1. The same runs with the engine's own roundings (per 32, and H8), with and without the channel exact: is it worth it?
+2. If it is: the channel, one fixed column a model, out of the int8 plane and its weight column added exactly, at the
+   attention's input first. Else two int8 passes for that input only, or blocks of 16.
+3. How a fix is judged. One text cannot rank two ways of rounding: five of them gave 0.0175, 0.0249, 0.0347, 0.0371 and
+   0.0443 here, by which thresholds they crossed. So, before and after the change:
+   - the residual's error against f32 at layer 30, over all positions: steady, shows the noise itself;
+   - the KL limit (0.015) stays the gate for a merge: the mean over several texts, and beside it the number of
+     positions above 1 nat.
+4. New goldens and the owners' timings: it changes every model's bits.
+
+**The commands** (Windows; the laptop's GPU runs through `bench\gpu_guard.ps1`):
+
+```
+runz MODEL --text-file tests\gemm_golden_prompt.txt --dump-ids ids.txt
+$env:REF_ALL = 1; ref_forward MODEL @ids.txt ref.bin              # 40 minutes on a 125H, 1 GB
+$env:ARC_KL_FLIPS = 1; $env:ARC_KL_SHOW = 0                       # each position's KL, each other top token
+runz MODEL --text-file tests\gemm_golden_prompt.txt --ctx 1024 --kl-ref ref.bin                # the prompt path
+runz MODEL --text-file tests\gemm_golden_prompt.txt --ctx 1024 --kl-ref ref.bin --kl-decode    # the decode path
+$env:ARC_TP_SIM = 1; runz ... --kl-ref ref.bin --kl-decode --gpus 2                            # the split, both paths
+$env:REF_Q = "all"; $env:REF_QB = 32; ref_forward MODEL @ids601.txt ref-int8.bin    # f32 with int8 activations, per 32
+```
+
+The residual of one position after each block: `ARC_DUMP_ROWS=FILE` with the ids up to that position (two rows a block,
+after each half). `ref_forward` has the same for other models only (`REF_DUMP`). The Qwen path's dump and the
+largest-value-exact probe (`REF_QOUT=1`) are on the branch `wip/ref-qwen-dump`, not for merging as they are.
+
+## The review of 2026-10-31
+
 **Scope:** static review of the repository, plus an MSVC `/W4` syntax compile and `/analyze:only` pass. I did **not** start the server.
 **Date:** 2026-10-31
 

@@ -101,6 +101,67 @@ __kernel void ink_mix(__global const float* blocks, int nb, long bstride, __glob
 #undef INK_STATE
 }
 
+// ink_mix in two launches, for a few rows (a decode step): ink_mix's one work-group a token did its S + nq x S sums one
+// after another, on one of the GPU's cores. ink_mix_sums: one work-group a sum and token (grid R x T groups), each as
+// ink_mix computed it (the same terms per work-item, the same ink_wg_sum tree): sums[t][r], r < S state r's squares,
+// else query (r - S) / S against state (r - S) % S. ink_mix_out: the norms, scores and softmax from them as ink_mix
+// (every work-group the same few values), then a work-item an element. The same values as ink_mix, bit for bit
+// (2026-12-12: 15 % of an A770's Inkling token was ink_mix)
+__kernel void ink_mix_sums(__global const float* blocks, int nb, long bstride, __global const float* cur,
+                           __global const float* q, int nq, int E, __global float* sums) {
+  __local float red[INK_LS];
+  const int r = get_group_id(0), t = get_group_id(1), l = get_local_id(0), n = get_local_size(0), S = nb + 1;
+  const int R = S + nq * S;
+#define INK_STATE(s) ((s) < nb ? blocks + (s) * bstride + (size_t)t * E : cur + (size_t)t * E)
+  float v = 0.0f;
+  if (r < S) {
+    __global const float* x = INK_STATE(r);
+    for (int i = l; i < E; i += n) v += x[i] * x[i];
+  } else {
+    __global const float* x = INK_STATE((r - S) % S);
+    for (int i = l; i < E; i += n) v += x[i] * q[(size_t)((r - S) / S) * E + i];
+  }
+  v = ink_wg_sum(v, red);
+  if (l == 0) sums[(size_t)t * R + r] = v;
+#undef INK_STATE
+}
+__kernel void ink_mix_out(__global const float* blocks, int nb, long bstride, __global const float* cur, int nq,
+                          __global float* out, int E, __global float* out1, __global float* out2, int sep,
+                          __global const float* sums) {
+  __local float rs[INK_MAXS];
+  __local float sc[4 * INK_MAXS];
+  const int t = get_group_id(1), l = get_local_id(0), S = nb + 1, R = S + nq * S;
+#define INK_STATE(s) ((s) < nb ? blocks + (s) * bstride + (size_t)t * E : cur + (size_t)t * E)
+  __global const float* sm = sums + (size_t)t * R;
+  if (l < S) rs[l] = rsqrt(sm[l] / (float)E + 1e-6f);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float inv = rsqrt((float)E);
+  if (l < nq * S) sc[(l / S) * INK_MAXS + l % S] = sm[S + l] * rs[l % S] * inv;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (l < nq) {  // (the softmax per query, as ink_mix)
+    float mx = -INFINITY, z = 0.0f;
+    for (int s = 0; s < S; ++s) mx = fmax(mx, sc[l * INK_MAXS + s]);
+    for (int s = 0; s < S; ++s) z += sc[l * INK_MAXS + s] = exp(sc[l * INK_MAXS + s] - mx);
+    for (int s = 0; s < S; ++s) sc[l * INK_MAXS + s] /= z;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int i = get_global_id(0);
+  if (i < E)
+    for (int j = 0; j < nq; ++j) {
+      float acc = 0.0f;
+      for (int s = 0; s < S; ++s) acc += sc[j * INK_MAXS + s] * rs[s] * INK_STATE(s)[i];
+      if (sep == 0) {
+        out[((size_t)t * nq + j) * E + i] = acc;
+      } else {
+        const size_t o = (size_t)t * E + i;
+        if (sep == 2 || j == 0) out[o] = acc;
+        if (sep == 2 || j == 1) out1[o] = acc;
+        if (sep == 2 || j == 2) out2[o] = acc;
+      }
+    }
+#undef INK_STATE
+}
+
 // the controller's input, one work-group per token: g[t] = [rms(x[t]), rms(m[t])] (eps 1e-6, no weight), 2E values;
 // x and m rows at xstride / mstride floats, m from element moff (one message of a [T][4][E] mix output: moff c E)
 __kernel void ink_rms2(__global const float* x, int xstride, __global const float* m, int moff, int mstride, __global float* g,
@@ -174,8 +235,20 @@ __kernel void ink_ctrl_fused(__global float* x, __global const float* Wf, __glob
   __global const float* wf = Wf + (size_t)e * K;
   __global const float* wg = Wg + (size_t)e * K;
   float f = 0.0f, g = 0.0f;
-  for (int k = 0; k < K; ++k) f += wf[k] * xr[k];
-  for (int k = 0; k < K; ++k) g += wg[k] * xr[k];
+  int k = 0;
+  // (2026-12-12: 16 steps' loads before their multiply-adds, each sum's in the same order: the same values bit for bit.
+  //  A load at a time was ~21 us a launch on an A770, 96 launches a token)
+  for (; k + 16 <= K; k += 16) {
+    float fv[16], gv[16], xv[16];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) fv[u] = wf[k + u], gv[u] = wg[k + u], xv[u] = xr[k + u];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) f += fv[u] * xv[u];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) g += gv[u] * xv[u];
+  }
+  for (int k2 = k; k2 < K; ++k2) f += wf[k2] * xr[k2];
+  for (; k < K; ++k) g += wg[k] * xr[k];
   const float v = x[i];
   x[i] = v - tanh(f) * v + tanh(g) * m[moff + (size_t)t * mstride + e];
 }
@@ -187,27 +260,63 @@ __kernel void ink_ctrl_fused(__global float* x, __global const float* Wf, __glob
 // the same values as ink_ctrl_fused, bit for bit. K <= 64 (the controllers' rank). grid (E rounded up to 16, T rounded up
 // to 16), local (16, 16). Registers: a few floats; local 3 x 16 x 65 floats (12.5 KB). Run on the laptop's 125H,
 // 2026-12-01: bit for bit (engine_inkling.h ARC_INK_CTRL_TILE)
+// (2026-12-12: each work-item ICT_RT rows x ICT_RE outputs, register-blocked: a k step's ll / lf / lg values loaded
+//  once for its RT x RE pairs, each output's two sums over k in the same order with the same operands: bit for bit.
+//  A work-group: 16 ICT_RT rows x 16 ICT_RE outputs; local (16 ICT_RT + 32 ICT_RE) x 65 floats (49.9 KB at 8 x 2).
+//  The A770, a 4,096-token prompt, ink_ctrl_fused's 192 launches: one output a work-item (two local loads a
+//  multiply-add) 351 ms; RT x RE 2 x 2 213, 4 x 2 243, 4 x 4 181, 8 x 1 322, 8 x 2 167 (kept))
+#ifndef ICT_RT
+#define ICT_RT 8
+#endif
+#ifndef ICT_RE
+#define ICT_RE 2
+#endif
 __kernel void ink_ctrl_fused_t(__global float* x, __global const float* Wf, __global const float* Wg,
                                __global const float* lo, __global const float* m, int moff, int mstride, int E, int K,
                                int T) {
-  __local float ll[16][65], lf[16][65], lg[16][65];  // (65: no bank conflicts along k)
+  __local float ll[16 * ICT_RT][65], lf[16 * ICT_RE][65], lg[16 * ICT_RE][65];  // (65: no bank conflicts along k)
   const int le = get_local_id(0), lt = get_local_id(1), lid = lt * 16 + le;
-  const int e0 = get_group_id(0) * 16, t0 = get_group_id(1) * 16;
-  for (int i = lid; i < 16 * K; i += 256) {
+  const int e0 = get_group_id(0) * 16 * ICT_RE, t0 = get_group_id(1) * 16 * ICT_RT;
+  for (int i = lid; i < 16 * ICT_RT * K; i += 256) {
     const int r = i / K, k = i % K;
     ll[r][k] = t0 + r < T ? lo[(size_t)(t0 + r) * K + k] : 0.0f;
+  }
+  for (int i = lid; i < 16 * ICT_RE * K; i += 256) {
+    const int r = i / K, k = i % K;
     lf[r][k] = e0 + r < E ? Wf[(size_t)(e0 + r) * K + k] : 0.0f;
     lg[r][k] = e0 + r < E ? Wg[(size_t)(e0 + r) * K + k] : 0.0f;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  const int t = t0 + lt, e = e0 + le;
-  if (t >= T || e >= E) return;
-  float f = 0.0f, g = 0.0f;
-  for (int k = 0; k < K; ++k) f += lf[le][k] * ll[lt][k];
-  for (int k = 0; k < K; ++k) g += lg[le][k] * ll[lt][k];
-  const size_t i = (size_t)t * E + e;
-  const float v = x[i];
-  x[i] = v - tanh(f) * v + tanh(g) * m[moff + (size_t)t * mstride + e];
+  float f[ICT_RT][ICT_RE], g[ICT_RT][ICT_RE];  // (row lt + 16 a, output le + 16 b)
+#pragma unroll
+  for (int a = 0; a < ICT_RT; ++a)
+#pragma unroll
+    for (int b = 0; b < ICT_RE; ++b) f[a][b] = g[a][b] = 0.0f;
+  for (int k = 0; k < K; ++k) {
+    float lv[ICT_RT], fv[ICT_RE], gv[ICT_RE];
+#pragma unroll
+    for (int a = 0; a < ICT_RT; ++a) lv[a] = ll[lt + 16 * a][k];
+#pragma unroll
+    for (int b = 0; b < ICT_RE; ++b) fv[b] = lf[le + 16 * b][k], gv[b] = lg[le + 16 * b][k];
+#pragma unroll
+    for (int a = 0; a < ICT_RT; ++a)
+#pragma unroll
+      for (int b = 0; b < ICT_RE; ++b) {
+        f[a][b] += fv[b] * lv[a];
+        g[a][b] += gv[b] * lv[a];
+      }
+  }
+#pragma unroll
+  for (int a = 0; a < ICT_RT; ++a)
+#pragma unroll
+    for (int b = 0; b < ICT_RE; ++b) {
+      const int t = t0 + lt + 16 * a, e = e0 + le + 16 * b;
+      if (t < T && e < E) {
+        const size_t i = (size_t)t * E + e;
+        const float v = x[i];
+        x[i] = v - tanh(f[a][b]) * v + tanh(g[a][b]) * m[moff + (size_t)t * mstride + e];
+      }
+    }
 }
 
 // llama's convolve on a chunk of T tokens after the slot's history (any size; one work-item per value):
@@ -463,6 +572,9 @@ __kernel void ink_attn(__global const float* q, __global const float* r, __globa
 // bit for bit. Registers (128 GRF): q, acc, the K and V rows 8 each, r 2, m, z: ~36 live floats a lane, ~72
 // registers on 32-byte ones. NREL <= 32. grid (16 G RW x HKV ceil(T / RW)), local (16 G RW): G RW <= 16.
 // Run and KL-checked on the laptop's 125H, 2026-12-01 (engine_inkling.h, ARC_INK_ATTN_PP); spills 0.
+#ifndef IAP_KB
+#define IAP_KB 2  // (ink_attn_pp: keys whose rows are loaded together; an A770 at 16K: 2 best, 3 / 4 / 8 slower)
+#endif
 #if INK_D == 128
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void ink_attn_pp(__global const float* q, __global const float* r, __global const float* sink,
@@ -480,28 +592,42 @@ __kernel void ink_attn_pp(__global const float* q, __global const float* r, __gl
   const float8 q8 = vload8(lane, q + qo);
   float m = 0.0f, z = 1.0f;  // (the zero sink logit)
   float8 acc = (float8)0.0f;
-  for (int u = lo; u <= pos; ++u) {  // (uniform over the sub-group)
-    const size_t row = ((size_t)kvh * cap + u % cap) * INK_D;
-    const float8 kv = vload_half8(lane, kc + row), vv = vload_half8(lane, vc + row);
-    float pd = q8.s0 * kv.s0;
-    pd += q8.s1 * kv.s1;
-    pd += q8.s2 * kv.s2;
-    pd += q8.s3 * kv.s3;
-    pd += q8.s4 * kv.s4;
-    pd += q8.s5 * kv.s5;
-    pd += q8.s6 * kv.s6;
-    pd += q8.s7 * kv.s7;
-    float part = pd * inv;
-    const int dist = pos - u;
-    if (dist < ext) {  // (ink_attn's table: bias[dist] . r inside ext, 0 past it; uniform)
-      __global const float* br = bias + (size_t)dist * NREL;
-      part += (lane < NREL ? br[lane] * r0 : 0.0f) + (lane + 16 < NREL ? br[lane + 16] * r1 : 0.0f);
+  // (2026-12-12: keys IAP_KB at a time, their K / V rows loaded first, then each key's step in order with the same
+  //  sums: bit for bit, as ink_attn_dec's IAD_KB. A group's tail past pos loads pos's row again and skips its step)
+  for (int ub = lo; ub <= pos; ub += IAP_KB) {  // (uniform over the sub-group)
+    uint4 kr[IAP_KB], vr[IAP_KB];
+#pragma unroll
+    for (int j = 0; j < IAP_KB; ++j) {
+      const size_t row = ((size_t)kvh * cap + min(ub + j, pos) % cap) * INK_D;
+      kr[j] = vload4(lane, (__global const uint*)(kc + row));
+      vr[j] = vload4(lane, (__global const uint*)(vc + row));
     }
-    const float s = sub_group_reduce_add(part) - sk;
-    const float mn = fmax(m, s), corr = exp(m - mn), e = exp(s - mn);
-    z = z * corr + e;
-    acc = acc * corr + e * vv;
-    m = mn;
+#pragma unroll
+    for (int j = 0; j < IAP_KB; ++j) {
+      const int u = ub + j;
+      if (u > pos) break;  // (uniform)
+      const float8 kv = vload_half8(0, (__private const half*)&kr[j]);
+      const float8 vv = vload_half8(0, (__private const half*)&vr[j]);
+      float pd = q8.s0 * kv.s0;
+      pd += q8.s1 * kv.s1;
+      pd += q8.s2 * kv.s2;
+      pd += q8.s3 * kv.s3;
+      pd += q8.s4 * kv.s4;
+      pd += q8.s5 * kv.s5;
+      pd += q8.s6 * kv.s6;
+      pd += q8.s7 * kv.s7;
+      float part = pd * inv;
+      const int dist = pos - u;
+      if (dist < ext) {  // (ink_attn's table: bias[dist] . r inside ext, 0 past it; uniform)
+        __global const float* br = bias + (size_t)dist * NREL;
+        part += (lane < NREL ? br[lane] * r0 : 0.0f) + (lane + 16 < NREL ? br[lane + 16] * r1 : 0.0f);
+      }
+      const float s = sub_group_reduce_add(part) - sk;
+      const float mn = fmax(m, s), corr = exp(m - mn), e = exp(s - mn);
+      z = z * corr + e;
+      acc = acc * corr + e * vv;
+      m = mn;
+    }
   }
   const float8 g8 = vload8(lane, gate + qo);
   vstore8(acc / z * (1.0f / (1.0f + exp(-g8))), lane, out + qo);
@@ -719,11 +845,9 @@ __kernel void ink_attn_qb(__global const float* q, __global const float* r, __gl
 // head: its IAD_G = H / HKV query heads one sub-group each (16 lanes along D, 8 values a lane), every sub-group walking
 // all the chunk's keys in order (the same K / V rows read by the G sub-groups, the second and third from L1), the dot
 // by sub_group_reduce_add, an online softmax; the bias of only the distances the chunk's keys have (inside ext; past
-// it the table's 0), built once by the work-group; each sub-group's chunk partial m / z / acc straight to part. The
-// last work-group of a (row, KV head) to finish (a counter, as ops_flashnext.cl's hc_up1 HC_UPQ: device-scope release
-// before it, acquire after) merges the chunks in order from the zero sink logit (m 0, z 1), divides and applies the
-// sigmoid gate, as ink_attn ends, and sets the counter back to 0. The same scores and softmax; another order of sums:
-// KL-checked, not bit for bit.
+// it the table's 0), built once by the work-group; each sub-group's chunk partial m / z / acc straight to part;
+// ink_attn_merge, the next launch, merges the chunks. The same scores and softmax; another order of sums: KL-checked,
+// not bit for bit.
 // Registers, 128 GRF (the user: "I want it to fit GRF 128"): per lane q 8, acc 8, the K and V words 8 + 8, m and z:
 // ~34 live floats, ~68 registers on Xe-HPG's 32-byte ones (a SIMD16 float is 2), ~34 on Xe2's; nothing private
 // indexed at run time. Local: the bias, IAD_G x 1,025 floats (12.3 KB for 3 heads). Run and KL-checked on the laptop's
@@ -738,17 +862,19 @@ __kernel void ink_attn_qb(__global const float* q, __global const float* r, __gl
 #ifndef IAD_SG
 #define IAD_SG 16
 #endif
+#ifndef IAD_MB
+#define IAD_MB 8  // (the merge's chunks read ahead)
+#endif
 #define IAD_V (INK_D / IAD_SG)  // (values of D a lane: 8 at 16 lanes, 4 at 32)
 // part[((t H + h) nch + c) (INK_D + 2) + ...]: chunk c's m, z, then acc[INK_D] (unnormalized), for its keys lo + c ck ..
-// min(pos, lo + (c + 1) ck - 1); an empty chunk m -inf, z 0. cnt[t HKV + kvh]: the chunks done, 0 between launches.
+// min(pos, lo + (c + 1) ck - 1); an empty chunk m -inf, z 0.
 // grid (IAD_SG IAD_G nch, T HKV), local (IAD_SG IAD_G, 1): sub-group g the KV head's query head g
 __attribute__((intel_reqd_sub_group_size(IAD_SG)))
 __kernel void ink_attn_dec(__global const float* q, __global const float* r, __global const float* sink,
-                           __global const float* gate, __global const half* kc, __global const half* vc,
-                           __global const float* bias, int ext, int NREL, __global float* out, int H, int HKV, int pos0,
-                           int window, int cap, int ck, int nch, __global float* part, __global int* cnt) {
+                           __global const half* kc, __global const half* vc, __global const float* bias, int ext,
+                           int NREL, int H, int HKV, int pos0, int window, int cap, int ck, int nch,
+                           __global float* part) {
   __local float ltab[IAD_G][INK_EXT + 1];  // (the bias at this chunk's distances, from d_lo: at most ext of them)
-  __local int last;
   const int c = get_group_id(0), tk = get_group_id(1), t = tk / HKV, kvh = tk % HKV;
   const int g = get_sub_group_id(), lane = get_sub_group_local_id(), lid = get_local_id(0), nl = get_local_size(0);
   const int h = kvh * IAD_G + g;
@@ -873,31 +999,37 @@ __kernel void ink_attn_dec(__global const float* q, __global const float* r, __g
 #pragma unroll
     for (int i = 0; i < IAD_V; ++i) pp[2 + lane * IAD_V + i] = acc[i];
   }
-  // (the last of the (row, KV head)'s nch work-groups merges them all)
-  barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's parts written)
-  if (lid == 0) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
-    last = atomic_inc(&cnt[tk]) == nch - 1;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (!last) return;  // (uniform: the same local value for the whole work-group)
-  atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
-  for (int idx = lid; idx < IAD_G * INK_D; idx += nl) {
-    const int gg = idx / INK_D, dd = idx % INK_D, hh = kvh * IAD_G + gg;
-    float mm = 0.0f, zz = 1.0f, aa = 0.0f;  // (the zero sink logit)
-    __global volatile const float* pp = (__global volatile const float*)part + ((size_t)t * H + hh) * nch * (INK_D + 2);
-    for (int cc = 0; cc < nch; ++cc, pp += INK_D + 2) {
-      const float zc = pp[1];
-      if (zc == 0.0f) continue;  // (an empty chunk)
-      const float mc = pp[0], mn = fmax(mm, mc), a = exp(mm - mn), b = exp(mc - mn);
+}
+// ink_attn_dec's chunks merged, a launch of its own after it: one work-item an output (t, h, d), each output's chunks
+// in order from the zero sink logit (m 0, z 1), divided, then the sigmoid gate, as ink_attn ends. Until 2026-12-13 the
+// last work-group of a (row, KV head) to finish merged inside ink_attn_dec, by a counter; on an A770 it could miss
+// parts other threads wrote (#125). The chunks' m / z / acc are read IAD_MB chunks ahead: one chunk's loads at a time,
+// ~nch x 8 waits a work-item, were most of the launch on that A770. grid T x H x INK_D, any local size
+__kernel void ink_attn_merge(__global const float* part, __global const float* gate, __global float* out, int nch,
+                             int n) {
+  const int o = get_global_id(0);
+  if (o >= n) return;
+  const int dd = o % INK_D;
+  float mm = 0.0f, zz = 1.0f, aa = 0.0f;  // (the zero sink logit)
+  __global const float* pp = part + (size_t)(o / INK_D) * nch * (INK_D + 2);
+  for (int c0 = 0; c0 < nch; c0 += IAD_MB, pp += IAD_MB * (INK_D + 2)) {
+    float mv[IAD_MB], zv[IAD_MB], av[IAD_MB];
+#pragma unroll
+    for (int j = 0; j < IAD_MB; ++j)
+      if (c0 + j < nch) {
+        __global const float* pj = pp + j * (INK_D + 2);
+        mv[j] = pj[0], zv[j] = pj[1], av[j] = pj[2 + dd];
+      }
+#pragma unroll
+    for (int j = 0; j < IAD_MB; ++j) {
+      if (c0 + j >= nch || zv[j] == 0.0f) continue;  // (past the last chunk; an empty chunk)
+      const float zc = zv[j], mc = mv[j], mn = fmax(mm, mc), a = exp(mm - mn), b = exp(mc - mn);
       zz = zz * a + zc * b;
-      aa = aa * a + pp[2 + dd] * b;
+      aa = aa * a + av[j] * b;
       mm = mn;
     }
-    const size_t o = ((size_t)t * H + hh) * INK_D + dd;
-    out[o] = aa / zz * ink_sigmoid(gate[o]);
   }
-  if (lid == 0) cnt[tk] = 0;  // (for the next launch)
+  out[o] = aa / zz * ink_sigmoid(gate[o]);
 }
 #endif  // INK_D == 128
 
@@ -1093,7 +1225,17 @@ __kernel void ink_mm_f32_sg(__global const float* W, __global const float* x, __
   __global const float* w = W + (size_t)n * K;
   __global const float* xr = x + (size_t)t * K;
   float acc = 0.0f;
-  for (int k = lane; k < K; k += 16) acc += w[k] * xr[k];
+  int k = lane;
+  // (2026-12-12: 16 steps' loads issued before their multiply-adds, which stay in the same order: the same sum bit for
+  //  bit. One load at a time was the time: ~60 us a launch on an A770 for its 24 or 128 outputs; 8 steps: 18 us)
+  for (; k + 15 * 16 < K; k += 16 * 16) {
+    float wv[16], xv[16];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) wv[u] = w[k + u * 16], xv[u] = xr[k + u * 16];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) acc += wv[u] * xv[u];
+  }
+  for (; k < K; k += 16) acc += w[k] * xr[k];
   acc = sub_group_reduce_add(acc);
   if (lane == 0) y[o] = acc;
 }

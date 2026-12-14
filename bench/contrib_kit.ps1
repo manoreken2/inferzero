@@ -506,12 +506,12 @@ function Invoke-Proof([string]$m) {
   }
   $ErrorActionPreference = $eap
 }
-# S: the spill scan (docs/spills.md: the gate is each family's driver count). runz --spill-scan builds every kernel
+# S: the spill scan (docs/spills.md: information, each family's driver count). runz --spill-scan builds every kernel
 # form the model takes on this GPU and prints each with the driver's spill bytes; the switches read once a process
 # are a run each, so one run a switch set: the defaults; each env option of scripts\options.tsv that applies to this
 # PC's kind (scripts\pc-kinds.ps1, as the launcher reads it) at its other value (both when the engine picks it);
 # best-setups.tsv's rows for this PC's kind; with -Full the tuner's forms too (bench\gpu_sweep.ps1's lists, one value
-# a run: for fitting kernels, not a merge gate). The forms that spill, merged over the sets, with the sets that made
+# a run: for fitting kernels). The forms that spill, merged over the sets, with the sets that made
 # them; the forms in all and "not reached" once (the defaults' run)
 function Get-SpillSets([string]$aOut) {
   $sets = [ordered]@{ "defaults" = @{} }

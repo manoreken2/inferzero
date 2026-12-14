@@ -80,6 +80,356 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-14, the host's searches through a logits row vectorized (`src/logits_scan.h`: `first_max`, `exp_sum`,
+  `top_k`; from metalchef1's B60 runs, #121)** (`zero/engine_drafters.h`, `zero/engine_dspark.h`, `zero/runz.cpp`,
+  `tools/sampler.h`, `zero/asr_qwen3.h`, `src/whisper.h`):
+  - Before: `std::max_element`, a loop and `std::exp` over 248,320 floats a row. After: AVX2, the same index (the first
+    of equal values); the sum of exponentials within 2e-6. A CPU without AVX2 gets plain loops.
+  - The search alone, the laptop's CPU idle, ms a row, the median of three runs of `tests/test_logits_scan.cpp`:
+
+    | | MSVC (Windows) | g++ 13, AVX2 (Linux, WSL) | g++ 13, no AVX2 |
+    |---|---|---|---|
+    | The largest value, `std::max_element` -> `first_max` | 0.102 -> 0.057 | 0.562 -> 0.063 | 0.562 -> 0.236 |
+    | The sum, `std::exp` -> `exp_sum` | 0.681 -> 0.143 | 0.472 -> 0.126 | 0.473 -> 0.532 |
+    | The 16 largest, the loop -> `top_k` | 0.149 -> 0.083 | 0.143 -> 0.050 | 0.143 -> 0.134 |
+
+  - A whole run, Windows only: the laptop, Qwen4 35B-A3B UD-IQ4_XS, fast mode, `--mtp --n 200 --ctx 2048`, main without
+    and with the change in turns (A B A B B A), the mean of three, ms:
+
+    | Prompt | Drafting | Drafting and verification |
+    |---|---|---|
+    | Code, 163 drafts | 1,380 -> 1,323 (-4.1 %) | 6,235 -> 6,165 (-1.1 %) |
+    | Story, 245 drafts | 2,001 -> 1,951 (-2.5 %) | 10,128 -> 10,066 (-0.6 %) |
+
+    Every drafting time with the change is below every one without it. Not measured: a whole run on Linux, and the
+    B60's Xeon the finding came from.
+  - The same tokens, the same dumped logits and the same drafts on both prompts: plain, `--mtp`, `--mtp` with
+    `ARC_MTP_VOCAB=32768`. Qwen4, the 35B and Inkling: the logits' hashes as the release's. Two simulated shards with
+    `--mtp`: the same tokens as plain. Launch budget: 6 models, 0 over. No more memory.
+
+- **2026-12-14, experts off the card read by the GPU from the RAM tier, no routing waits (`ARC_XHOST=1`, opt-in;
+  skipzx-lab, #182)** (`zero/xcache.h` all_in, xhost_note, fill; `zero/engine_stream.h` xhost_record,
+  xhost_token_start; `zero/engine_moe.h`):
+  - Before: with some experts not on the card, every MoE layer of a token waits for its routing to be read. After: the
+    GPU reads those experts from their pinned RAM copies over PCIe, and the ones a token used move onto the card between
+    tokens. A tier smaller than the expert file: no change.
+  - The author's A770, Inkling 2 Mini GSQ-RCO IQ3_S, `--ctx 131072` (6.92 of 9.63 GiB of experts on the card), with
+    `ARC_XTIER_COMP=0 ARC_XRAM_FILL=1 ARC_XRAM_GB=11`, `--bench-pp 4096 --n 256`, A B B A: 34.22 / 38.84 / 38.86 /
+    34.56 tok/s, the median step 29.0 -> 25.4 ms (24.4 with every expert on the card, at a 40K context).
+  - The author's B60, the cache forced as small, median step: Inkling 20.4 / 20.3 / 20.4 / 20.4 ms, the Qwen3.6 35B
+    UD-IQ4_XS 11.9 / 11.1 / 11.1 / 11.0: no change. Its routing reads overlap work already queued.
+  - The same logits with the switch on, both cards (4,096 tokens + 64). Tried and slower: without the moves onto the
+    card, 16.3 tok/s.
+  - Memory: the whole expert file pinned in RAM (Inkling 9.6 GiB, the 35B 14.7), plus ~25 KB of lists.
+  - Off (the default): the 35B's and Inkling's logits have the release's hashes on the laptop, launch budget 6 models, 0
+    over. The switch itself was not run here.
+
+- **2026-12-14, Qwen4's MTP head on the tensor split (`--gpus N --mtp`, opt-in; catduckgnaf, #183)**
+  (`zero/engine_drafters.h` mtp_draft_split; `zero/engine_sessions.h` mtp_hw; `zero/mgpu/engine_tp_shard.h`):
+  - Before: refused on a split for every model with hyper-connection streams. After: Qwen4 drafts; GPU 0 runs the MTP
+    layer and the head's mixer, every shard its slice of the head. Flash Next is still refused.
+  - The author's three Pro B50s, Linux, Qwen4 35B-A3B UD-IQ4_XS, `--gpus 3 --n 128`, copy drafting alone (A) against
+    MTP + copy (B), A B B A: code 39.47 / 52.17 / 62.94 / 54.71 tok/s, prose 34.40 / 30.63 / 41.42 / 54.43. The first
+    two runs of each were cold; of the last two, code +15 %, prose -24 %.
+  - The same greedy text with and without `--mtp`: 64 tokens on the three cards; the laptop's simulated split, 2 and 3
+    shards, precise and fast, 200 tokens. One GPU: the logits' hashes as the release's (precise plain and `--mtp`, fast
+    `--mtp`). Launch budget: 6 models, 0 over.
+
+- **2026-12-13, two defaults from the owners' runs** (measured by them; the laptop's defaults are unchanged but for
+  the second):
+  - **Alchemist, `attn_fa`'s prompt chunks past 8,192 keys at `fz` 1** (`KindAttn::fa_fz_from`): jinjnjn's A770,
+    Linux, 8K flat, 16K +3.0 %, 32K +6.7 % (attention -17.6 %); lact-lab's on Windows the same at 8K and 16K, 32K +7.6
+    to +7.9 % (attention -17.9 %), no hang. The same bits.
+  - **Qwen4's fast mode, prompt chunks 4,096 -> 8,192 under `--ctx auto`** where that costs no context and no expert
+    on the GPU (`moe_big_chunk_model`): WitcherWanderer's Pro B70, 16K prompt 3,154 -> 3,344 tok/s (+6.0 %), every
+    expert cached in both, 1.19 GiB more; a second B70 (hb12za45b-collab, #122) 3,200 -> 3,406 (+6.4 %). The same bits
+    at both chunks (UD-IQ4_XS, 17,177 tokens + 32 generated, the laptop). Precise mode: not timed, 4,096.
+  - Tried, not a default: `ARC_BATCH=0` for MoE models on Alchemist under Linux. Two A770s gained (Qwen4 +10-19 %, the
+    3.6 35B +14-16 %), a third fell from ~35 to 2.02 tok/s on Qwen4 UD-Q4_K_XL (casteng, #125; the GPU busy 49 of 494
+    ms a token), and an A750 from 66.6 to 46.0 (-31 %, hakangit). The two that gained run the `xe` driver, the two that
+    lost `i915`. 64 stays for now, `ARC_BATCH=0` is a switch.
+
+- **2026-12-13, the n-gram table's rows (Qwen4, Flash Next; DeepSeek-V4.1's Engram) read in as one list, the next
+  chunk's ahead (#123):** `ple_rows` took each row from the mapped GGUF, a page fault each where the text was new:
+  `--bench-pp` and any repeated text never show it.
+  - Two Arc B580s, Linux, NVMe, 14,899 tokens (Andr010-lang, #123), before: PLE rows 48,980 ms and 247.6 tok/s cold,
+    203 ms and 1,600 tok/s warm. After: not measured yet.
+  - The laptop (125H), Qwen4 UD-IQ4_XS precise, four texts of 27 KB (9,400-11,700 tokens) from our
+    docs, `runz --text-file --n 64`, PLE rows in ms, the first run of a text and the next one (RAM nearly full: some rows had left it again by a later run):
+
+    | Text | Before: cold / again | After: cold / again |
+    |---|---|---|
+    | 1 | 2,467 / 116 | 582 (after both) |
+    | 2 | 2,042 (after both) | 1,454 / 173 |
+    | 3 | - | 714 / 825 |
+    | 4 | 2,277 / 123 | - |
+
+  - Random rows of the table alone (16 a token, 4,096 tokens, no GPU): 25 us a row faulted in with every core, 8 in one
+    list; the list costs 20-35 ms where everything is in memory.
+  - `Engine::ple_read_ahead`: the next chunk's or segment's rows on a thread while the GPU works; the server, which
+    feeds a resident model chunk by chunk, says what follows (`prompt_more`). Linux: MADV_WILLNEED a row, and
+    MADV_RANDOM on the table, so a fault reads its page and not 128 KB.
+  - Bit for bit: 65 rows of logits after texts 1 and 2, the same SHA-256 before and after.
+
+- **2026-12-13, from the owners' runs on 2026.12.13.02: the one-token GEMV's window ahead on Alchemist's dense models;
+  the fused HC quantization, `tile_probe` and a wrong start line removed:**
+  1. `GpuDefaults::gemv_pf` is 1 (`-DGEMV_DB`) for dense models on Alchemist (`zero/gemm/kind_defaults.h`). An A770
+     (lact-lab, Windows, driver 32.0.101.9175, #125), `ARC_GEMV_DB=1` against the default, the same logits:
+
+     | tg128 tok/s | before | after |
+     |---|---|---|
+     | Qwen3.5 9B UD-Q4_K_XL, sweep | 53.81 | 55.45 |
+     | ... checked again | 53.97 | 55.32 |
+     | Qwen3.8 27B GSQ-RCO IQ3_S, sweep (the drift row 23.64) | 23.57 | 23.84 |
+
+     - MoE models keep no reads ahead there: not measured, but for Inkling 2 (its own value, below).
+     - Spills, ocloc 26.40 dg2-g10, `gemv` at 1, 2 and 4 rows, alone and with gate + up in one launch: 0 scratch
+       messages with the window for Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and IQ3_S. The two-pass form spills with it
+       (Q5_K 7 / 24 / 93, Q4_K 0 / 7 / 36, Q8_0 0 / 17 / 47), and so do tiled IQ3_S rows (71 at 4). Both were on in
+       the runs above, so they are part of what was measured faster, and stay on (docs/spills.md, "The rule").
+  2. `hc_up1 -DHC_UPQ`, `ARC_HC_UPQ` and `ARC_HC_UPQSG` are gone; `quant_rows` is always a launch of its own. Qwen4,
+     the fused form against it: a Pro B70 90.81 / 90.80 -> 97.06 / 97.72 tok/s (WitcherWanderer, #122), a Pro B60 +7 %
+     (the entry of 2026.12.13.02 below), three Pro B50s +3.6 % (#124), an A770 equal (#125).
+  3. `bench/tile_probe` is gone. A B70 was lost 360 s into its first indirect launch
+     (`zeCommandListAppendLaunchKernelIndirect`, the group count written by a kernel just before); the same test ran
+     on the laptop. Why is not known. Its other rows had answered the question: 32 launched tiles cost the same as the
+     8 with work (29.50 / 29.56 us), so the engine needs no indirect launch.
+  4. `load_draft_head` returns at once where `ARC_MTP_VOCAB` is not set: it printed "drafts from 0 of the 248320
+     tokens" and made an empty buffer. Drafting used the whole head before and after.
+
+  - Bit for bit on the laptop, before against after: 129 rows of logits (the last prompt token and
+    128 steps after a 5,000-byte text, the same SHA-256) of Qwen4 UD-IQ4_XS precise and fast, each plain and with
+    `--mtp`, the Qwen3.6 35B UD-IQ4_XS with `--mtp`, and the 9B and the 27B with `ARC_GEMV_DB=1` against without.
+  - `hc_up1` from both sources on random inputs (`bench/hc_up1_check`): 8 of 8 runs identical.
+
+- **2026-12-13, DFlash2 on Qwen4: the drafter's `is_causal` read, and the model's own mix of its residual streams as
+  the drafter's input** (`zero/engine_drafters.h`, `dfl_attn`):
+  1. A drafter whose config.json says `is_causal: true` (incoai/Qwen4-35B-A3B-DFlash2) reads its block's rows up to
+     its own; before, every row read the whole block. Files without the flag or with `false` (the 27B's, the 3.6
+     35B's, Flash Next's) are not changed.
+  2. Its features are the next layer's attention input (`hc_mix`'s output: the streams mixed with the model's learned
+     weights), not the streams' mean after the target layer. Default on Qwen4; Flash Next keeps the mean, not measured
+     there. `ARC_DFL_MIX=1` / `0` sets either. The idea: B-Line's docs/drafting.md (Apache-2.0); no code from it.
+
+  Drafts, Qwen4 UD-IQ4_XS, the precise mode, `--n 200`, a 125H laptop, the 12-11 prompts:
+
+  | | accepted, code | tokens a pass | accepted, prose | tokens a pass |
+  |---|---|---|---|---|
+  | before | 62.5 % | 2.22 | 51.8 % | 1.75 |
+  | 1 | 65.7 % | 2.41 | 60.4 % | 1.94 |
+  | 1 + 2 | 74.1 % | 3.77 | 69.4 % | 2.47 |
+
+  Speed, tok/s, two runs each in turns (A B C D D C B A after a warming run); the second run of each had no expert
+  misses and at most 31 ms of reads of the n-gram table, the first runs up to 60 misses and 463 ms:
+
+  | | fast, code | fast, prose | precise, code | precise, prose |
+  |---|---|---|---|---|
+  | plain | 19.27 / 19.54 | 19.40 / 19.59 | 17.96 / 17.98 | 17.89 / 17.94 |
+  | `--mtp` (the default drafter) | 30.83 / 31.04 | 23.04 / 23.63 | 23.64 / 23.74 | 18.64 / 19.25 |
+  | DFlash2 before | 21.66 / 22.74 | 17.56 / 18.54 | 16.27 / 17.03 | 13.32 / 13.99 |
+  | DFlash2, 1 + 2 | 31.68 / 33.83 | 22.37 / 22.97 | 23.25 / 23.45 | 17.59 / 18.43 |
+
+  - The same 200 tokens as plain of their prompt and mode.
+  - Fast mode (`ARC_FN_PRECISE=0`): 3.85 (code) and 2.22 (prose) tokens a pass, before 2.22 and 1.69.
+  - The first version of this row had single runs (precise, code: plain 15.83, before 14.41, after 21.87) taken while
+    the table's rows came from the SSD: up to 1.4 s a run. They are replaced by the runs above.
+  - Not measured on a discrete card; the MTP block stays the default.
+
+- **2026-12-13, Inkling 2: the prompt's controller register-blocked; on Alchemist the GEMV's window ahead and 3 keys at
+  a time** (skipzx-lab, PR #180). The same output bit for bit:
+  1. `ink_ctrl_fused_t` (`zero/kernels/ops_inkling.cl`): each work-item computes 8 rows x 2 outputs (`ICT_RT`,
+     `ICT_RE`), so a step's local values are loaded once for 16 sums. Every GPU, chunks of more than 8 rows. Local
+     memory 12.5 -> 49.9 KB a work-group.
+  2. The one-token GEMVs read a window ahead on Alchemist (`ink_gemv_pf`, `zero/gemm/kind_defaults.h`). Other models
+     there keep no reads ahead. `ARC_GEMV_DB=0`: off.
+  3. `ink_attn_dec` loads 3 keys at a time on Alchemist instead of 4 (`ink_dec_kb`, the same file).
+     `ARC_INK_ATTN_DEC_KB=4`: as before.
+
+  | tok/s | before | after |
+  |---|---|---|
+  | A770, GSQ-RCO IQ3_S, pp4096 (alternated twice) | 1,008.4 / 1,004.3 | 1,054.9 / 1,049.7 |
+  | ... tg128 after 4K | 39.41 / 39.46 | 41.01 / 41.00 |
+  | ... pp512 / tg128 after 512 (one run each) | 867.2 / 40.51 | 900.0 / 42.10 |
+  | Core Ultra 5 125H, UD-IQ4_XS, A B B A: pp512 | 143.5 / 143.4 | 147.7 / 147.6 |
+  | ... pp4096 | 254.2 / 254.9 | 269.2 / 269.5 |
+  | ... pp16384 (with `--prof`) | 196.9 / 197.1 | 205.8 / 205.8 |
+  | ... tg128 after 512 | 13.14 / 13.18 | 13.14 / 13.16 |
+  | ... tg128 after 4K | 11.86 / 11.86 | 11.86 / 11.86 |
+
+  - The controller's time a pass: the 125H 272 -> 170 ms at 512, 2,140 -> 1,279-1,330 at 4K, 8,562 -> 5,121 at 16K
+    (`moe_gateup` the same within 1.5 % in every pair); the A770 351 -> 167 ms at 4K. Other blocks there: 2 x 2 213,
+    4 x 2 243, 4 x 4 181, 8 x 1 322 ms.
+  - The A770's two values, each alternated twice: the window ahead 40.00 / 40.09 -> 41.39 / 41.37 tok/s after 512
+    (`ARC_GEMV_PF=1` 40.36; `ARC_GEMV_DEEP=4` / `8` 39.17 / 38.09, which spill there); 3 keys
+    `ink_attn_dec` 263 -> 231 ms over 128 tokens (2 is slower, 6 spills).
+  - Logits equal bit for bit. The 125H: 300 tokens plain and `--dspark`, and a 45 KB prompt + 32 tokens. The A770
+    (skipzx-lab): the code prompt + 64 tokens, and 4,096 tokens + 8.
+  - Spills, ocloc 26.40, `ink_ctrl_fused_t` and `ink_attn_dec`: 0 scratch messages on dg2-g10, mtl-h, arl-h, lnl-m,
+    bmg-g21, bmg-g31, ptl-h and dg1. The GEMV's window form on dg2-g10 was not compiled here. Launches unchanged (1,555 a
+    token, 2,341 a 512 chunk).
+  - Not measured: the B-series, B390, 140T, 140V.
+
+- **2026-12-13, `attn_fa`'s prompt chunks past 4,096 keys at `fz` 1 again on Xe-LPG** (`KindAttn::fa_fz_from`,
+  `AttnPlan::fa_fz_of`, `zero/gemm/`):
+  - A regression in release 2026.12.13.01 (44529256, every prompt chunk at `fz` 16), which was timed on Qwen4 at 4K
+    only. Found while measuring the README's rows: 32K read 147 tok/s against 186 on 2026.12.12.02.
+  - The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, `--bench-pp N --n 1 --prof`, one pass a run, A B B A
+    (A: main, B: the fix):
+
+    | precise, prompt | tok/s, main | the fix | `attention` s, main | the fix |
+    |---|---|---|---|---|
+    | 4,096 | 264 / 290 | 290 / 291 | 1.95 / 1.97 | 1.94 / 1.95 |
+    | 8,192 | 232 / 242 | 251 / 252 | 9.76 / 9.79 | 8.48 / 8.47 |
+    | 16,384 | (174) / 193 | 208 / 214 | 36.0 / 36.1 | 26.5 / 26.5 |
+    | 32,768 | 157 / 164 | 197 / 197 | 103.8 / 101.6 | 68.3 / 68.3 |
+
+    The 174 overlapped with a build. Before the fix, `fz` 16 / 1 on every chunk: 4K 1.93 / 2.24 s, 8K 9.8 / 8.8, so
+    the first chunk is faster at 16 and the later ones at 1. Chunks that end between 2,048 and 4,096 keys, and the
+    first chunk at other chunk sizes, were not timed.
+  - `--fast`: `attention` equal within 1 % at 4K, 8K, 16K and 32K.
+  - Logits equal to main's bit for bit, a 45 KB prompt + 64 tokens: precise and fast, plain and `--mtp`.
+  - Alchemist (the A770) keeps 16 for every prompt chunk: its long prompts are not measured at either value, and a 32K
+    prompt at `fz` 1 once ended in a GPU hang (2026-12-11 below). The other kinds' `fz` is 16: unchanged.
+- **2026-12-13, the HC mixers' quantization in a launch of its own on every GPU; `hc_down1` in one wave on a B70**
+  (Qwen4 / Flash Next, passes of 1-8 rows; `xe2_hc_upq` in `zero/xe2/engine_xe2.h`, `hc_down_wave` in
+  `zero/gemm/kind_defaults.h`). Measured by their owners with the switches, not yet as defaults:
+
+  | Qwen4, tg128 tok/s | before | after |
+  |---|---|---|
+  | Pro B60, precise (`ARC_HC_UPQ` not set / 0, A B B A, Q2_K_XL, after 4K; skipzx-lab, #121) | 63.45 / 63.05 | 67.29 / 67.08 |
+  | ... fast | 76.81 / 76.88 | 82.51 / 82.65 |
+  | Pro B70, fast, 256 tokens (`ARC_HC_DOWN_WAVE` not set / 1, UD-Q4_K_XL; WitcherWanderer, #122) | 100.42 / 100.47 | 101.35 / 101.54 / 101.48 |
+
+  - The B60's median step: 15.1 -> 14.2 ms precise, 12.8-12.9 -> 11.9 ms fast; its prompt speed is the same. The
+    laptop has had the separate launch since 2026-12-12 (+1.7 % plain, +2.6 % drafted).
+  - `hc_down_wave` is on for the B-series above 1,280 hardware threads only. `ARC_HC_UPQ=1` (the fused form) stays
+    until a B70 and an A770 have measured the separate launch (both have; removed, the entry above).
+  - Cost: two launches a layer more where the fused form was the default.
+  - Not measured: the A770, B580, B50, B390, 140T and 140V; for the quantization the B70 too.
+  - Logits equal bit for bit on the laptop, the fused form against the default, with `ARC_HC_DOWN_WAVE` 0 and 1:
+    Qwen4 UD-IQ4_XS, precise and fast, plain and `--mtp`, 128 tokens after `tests/draft_prompt_code.txt`.
+  - Spills, ocloc 26.40, `hc_up1` without `-DHC_UPQ` and its `hc_down1`: 0 scratch messages in 96 builds (the four
+    weight forms; one row, one row with the combine, 4 and 8 rows; dg2-g10, arl-h, lnl-m, bmg-g21, bmg-g31, ptl-h).
+  - The laptop's launches a token: unchanged (856), the launch budget 0 over on six models.
+
+- **2026-12-13, Inkling 2: inputs loaded ahead in three kernels, the depth mix in two launches** (skipzx-lab, #171;
+  `zero/kernels/ops_inkling.cl`, `zero/engine_inkling.h`). Every GPU, the same output bit for bit:
+  1. `ink_mix` for up to 8 rows is `ink_mix_sums` (a work-group a sum and row) + `ink_mix_out` (norms, softmax, the
+     mix). It was one work-group a row. Prompt chunks keep `ink_mix`.
+  2. `ink_mm_f32_sg` and `ink_ctrl_fused` load 16 steps' inputs before their multiply-adds, each sum in its order.
+  3. `ink_attn_pp`, the prompt attention, loads the K / V rows of 2 keys at a time (`IAP_KB`).
+
+  The laptop (Core Ultra 5 125H), Inkling 2 Mini UD-IQ4_XS, the runs in turns; the A770 (its owner's numbers), GSQ-RCO
+  IQ3_S. Kernel times from `--prof-gen` / `--prof`:
+
+  | | 125H before | 125H after | A770 before | A770 after |
+  |---|---|---|---|---|
+  | tg128 after 512, tok/s | 11.80 / 11.81 / 11.80 | 13.00 / 13.03 | 28.4 | 40.1 |
+  | ... without 1. | | 12.47 / 12.47 | | |
+  | pp512, tok/s | 138.5 / 138.8 | 143.1-143.5 | | |
+  | pp4096, tok/s | 200.0 / 199.1 | 254.4 / 252.4 | 954 | 1,001 |
+  | pp16384, tok/s (one run each on the 125H) | 108.2 | 196.1 | ~600 | ~745 |
+  | the mix, ms over tg128 | 712 | 154 + 120 | | |
+  | `ink_ctrl_fused`, ms over tg128 | 498 | 357 | 257 | 119 |
+  | the prompt attention at 16K, s | 99.8 | 35.8 | 16.35 | 9.1 |
+
+  - On the A770, `IAP_KB` 3 / 4 / 8 were slower than 2 at 16K (10.1 / 10.7 / 12.5 s). On the 125H only 2 was run.
+  - Bit for bit on the laptop against the release before: 300 tokens plain and with `--dspark`, and 32 tokens after a
+    long prompt (`docs/architecture.md`, 18 KB). On the A770: three prompts, the longest 4,096 tokens.
+  - No register spills on Alchemist, Xe-LPG, the Arc 140T, the B-series and Xe3 (ocloc 26.40).
+  - Memory: 2.5 KB for the sums. Launches: 120 more a token (two for one, at each mix), the launch budget's row raised
+    on purpose.
+  - Not measured: the B-series, a B390, an Arc 140T.
+
+- **2026-12-13, the B-series' precise one-token expert forms only from 1,280 threads up** (catduckgnaf, PR #177, #124;
+  `moe_hc_gr_gu_2p`, `moe_hc_rl_dn` in `zero/gemm/kind_defaults.h`): below that 0 again, as before 2026.12.10.05. A Pro
+  B50 has 1,024 threads (128 EUs of 8), a B570 1,152 (not measured), a B60 1,280, a B70 2,048.
+  - Three Pro B50s, Linux, Qwen4 UD-IQ4_XS, `--gpus 3 --bench-pp 512 --n 128`, 2026.12.10.04 / .05 / .05 / .04, precise:
+    44.62 / 43.26 / 43.22 / 44.79 tok/s. `.05` with the old forms by switch: 44.60 / 44.50. `moe_gateup` +35 % and
+    `moe_down` +55 % on two of the three cards; why not on the third is not known.
+  - The fast mode: equal within 0.8 % in both forms. Its own gate / up form (`moe_hc_rl_gu_1p`) stays.
+  - The change itself was not run on a card: it picks the values the switches set above. Host tests only.
+- **2026-12-13, the 35B's prompt on the laptop: not slower than in November; no code changed.** The README read
+  851 tok/s at 8K on 2026-11-09 and 745 on 2026-12-12 (637 and 590 at 32K). Qwen3.6 35B-A3B UD-IQ4_XS, Core Ultra 5
+  125H, `--bench-pp N --n 1 --prof`, every expert in the GPU's cache, the last of 3 passes of each run; November's
+  build is 2026.11.09.7, today's 2026.12.13.01:
+
+  | Prompt, chunk | 2026.11.09.7 | 2026.12.13.01 |
+  |---|---|---|
+  | 8K, 4,096 (today's default), series 1 | 857-861 | 865-872 |
+  | 8K, 4,096, series 2 | not run | 871 / 872 / 875 |
+  | 8K, 8,192 (November's default), series 2 | 905 / 974 | 900 / 975 / 986 |
+  | 32K, 4,096 | not run | 676 / 678 |
+  | 32K, 8,192 | not run | 720 / 738 |
+
+  - Series 1 is 6 runs of each build in turns. The first one of each is left out: 767 and 753, slow in both builds,
+    cause unknown. No kernel is slower in the new build: `moe_gateup` 1,725 against 1,723-1,770 ms, `gdn_conv`
+    254-259 -> 231-235 ms.
+  - `moe_gateup` in 256 registers (`ARC_MOE_Q2F_GRF=256`) reads the same as the default's 128: 865-871 tok/s, its
+    first run (826) left out.
+  - The chunk of 4,096, the default since 2026-11-20, costs 3-12 % at 8K and 6-9 % at 32K against 8,192 here.
+  - An earlier series, with a text search using the CPU beside it, read 706-763 tok/s (today's build at 4,096), with
+    `moe_gateup` at 1,828-2,453 ms. Corrected the same day: a busy CPU does not explain the gap the README showed.
+    The laptop has a fast and a slow state with the same build, and the slow one also comes with a quiet CPU: the 8K
+    prompt at 4,096 read 737-767 tok/s that morning, `gdn_recur` 1,090 ms against 575 in the fast state and `gdn_conv`
+    407 against 235, the other kernels 1-25 % slower. The cause is not known. The table above is from the fast state.
+
+- **2026-12-13, Inkling 2: the decode attention's merge in a launch of its own, on every GPU; a fix for `--dspark` on an
+  A770** (skipzx-lab, PR #170, #125; `ink_attn_merge` in `zero/kernels/ops_inkling.cl`, `zero/engine_inkling.h`):
+  - Before: the last work-group of a (row, KV head) merged the key chunks inside `ink_attn_dec`, after a counter. One
+    work-item alone released to the device, so parts written by other threads could be missed. Now `ink_attn_dec` writes
+    its parts and ends, and `ink_attn_merge` merges them, one work-item an output, the same sums in the same order, 8
+    chunks read ahead. The counter form, its buffer and its fences are gone; no switch.
+  - The A770 (skipzx-lab, Inkling GSQ IQ3_S with its DSpark file, 1,000 tokens): two `--dspark` runs left plain at rows
+    427 / 497 before; three with the new merge equal plain bit for bit. `ink_attn_dec` over 128 tokens after 512: 434.4
+    -> 261.3 ms, + 51.3 for `ink_attn_merge`.
+  - The laptop (Core Ultra 5 125H), Inkling 2 Mini UD-IQ4_XS, interleaved, two runs each, before / after (timed while
+    the new merge was still behind a switch):
+
+    | | before | after |
+    |---|---|---|
+    | tg128 after 512 (`--prof-gen`), tok/s | 11.52 / 11.51 | 11.80 / 11.81 |
+    | tg128 after 4,096, tok/s | 10.39 / 10.41 | 10.88 / 10.89 |
+    | `ink_attn_dec` + `ink_attn_merge`, ms | 1,176 / 1,175 | 931 + 56 / 931 + 56 |
+
+    pp4096 ~200 tok/s either way.
+  - Not measured: the B-series, the B390, the 140T, Lunar Lake.
+  - Logits on the laptop equal to main's bit for bit over 300 tokens, plain and `--dspark`. Spills, ocloc 26.40: 0
+    scratch messages in both kernels on dg2-g10, mtl-h, arl-h, bmg-g21 and ptl-h.
+  - Launches a token: 1,387 -> 1,435 (one a layer visit). Memory: a 256-byte counter buffer fewer.
+- **2026-12-13, `attn_fa`'s `fz` default only for passes of 1-8 rows; prompt chunks back to 16** (the plan's `fa_fz_pp`,
+  `zero/gemm/attn_plan.h`; `zero/engine_qwen.h`):
+  - A regression since b006b4bc (2026-12-11, Xe-LPG's `fz` 16 -> 1, measured on generation only): the prompt's
+    `attn_fa` took the same value. Found by timing 2026.12.09.07 against main, then a bisect over 7 builds.
+  - The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, precise, pp4096, `--prof`, main / fix interleaved, three
+    runs each: `attention` 2,221 / 2,212 / 2,219 -> 1,949 / 1,956 / 1,935 ms (-12 %), `gemm_qkv` 1,327 -> 1,328; the
+    prompt (the last of each run's three) 287.8 / 288.2 / 288.2 -> 293.6 / 293.8 / 294.1 tok/s (+1.9 %).
+  - Alchemist (the A770) has had the same default since 3f012f02 (2026-12-11), so its prompts were affected too; not
+    measured there, before or after. The other kinds' default is 16: unchanged.
+  - A hand-set `ARC_ATTN_PLAN=fz=N` still applies to every pass. One-token passes unchanged.
+  - Logits equal to main's bit for bit, a ~1,000-token prompt + 64 tokens: precise and fast, plain and `--mtp`.
+  - The same comparison on the 9B UD-Q4_K_XL, pp8192: 554 tok/s on both builds. The rest of the gap seen on Qwen4 since
+    2026.12.09.07 (277-281 then, 253-261 on 12-12) is this laptop's state: one build read 253 and 295 in one series,
+    with the same expert hits and SSD reads; the cause of that drift is not known.
+- **2026-12-12, merges by the last work-group: every sub-group releases its writes; on Xe-LPG the HC mixers'
+  quantization is a launch of its own** (`hc_up1` -DHC_UPQ, `gdn_recur` -DGNORM_EPI, the qkv GEMV's GDN_EPI in
+  `zero/kernels/`; `xe2_hc_upq`, `zero/xe2/engine_xe2.h`; #125):
+  - Before: after the work-group's barrier, work-item 0 alone released to the device. ocloc 26.40, dg2-g10, `hc_up1`:
+    one thread issues `fence.ugm.evict.tile`, the others only `fence.ugm.none.group`. After: every thread issues it
+    before the barrier. The merging group's threads all had the acquire already. 0 scratch messages.
+  - No wrong output is known from these three; Inkling's `ink_attn_dec` has the same form and failed on an A770.
+  - The laptop (Core Ultra 5 125H), Qwen4 35B-A3B UD-IQ4_XS, precise, 200 tokens, tok/s, interleaved, two runs each:
+
+    | | before | every sub-group releases | the separate launch (the default on Xe-LPG) |
+    |---|---|---|---|
+    | plain | 17.28 / 17.64 | 17.38 / 17.48 | 17.85 / 17.67 |
+    | `--mtp` | 20.50 / 21.08 | 20.61 / 20.95 | 21.33 / 21.33 |
+
+    An earlier A B B A, plain: 17.82 / 17.85 before, 17.60 / 17.64 with the releases, 17.96 / 17.97 separate.
+  - Launches a token on Xe-LPG: 774 -> 856. The other kinds keep the fused form, with the releases; not measured there.
+  - Logits of both forms equal to main's bit for bit over 200 tokens: precise and fast, plain and `--mtp`; the two
+    opt-in forms, precise, plain; two conversations batched give each one's own text. Spill scan: 169 forms, 0 spill.
+    Flash Next itself was not run (its file is not on the laptop).
 - **2026-12-13, DeepSeek-V4.1 tool-call constraint (`tools/tool_constraint.h` DsmlCall, src/chat_deepseek.h)**:
   DSML calls had no constrained decoding (Qwen and Gemma did), so a model that wrote one marker character
   wrong shipped a broken call. Accuracy of the calls, same suite of 12 (single, parallel, typed, enum, long
@@ -5365,3 +5715,4 @@ Measure before and after on the same build options with a pause in between, best
 noisy, and state the check: bit-identical logits (`runz --dump-logits A.bin` vs `B.bin`, `cmp`), identical greedy
 text, or KL against the f32 reference / the int8 cache (`runz --ppl-kl-save` / `--ppl-kl`) for changes that are
 meant to change the numbers.
+

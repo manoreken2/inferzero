@@ -533,6 +533,7 @@
           const size_t n = pc.to - done, base = done;
           segment_to = pc.segment ? pc.to : 0;
           eng_.progress = [&](int d, int) { report_in(base + d); };
+          eng_.prompt_more = (int)(P.size() - pc.to);
           logits = eng_.forward(P.data() + done, (int)n);
           eng_.progress = nullptr;
           if (ckpt) take_ckpts(pc.to);

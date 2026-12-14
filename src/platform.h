@@ -45,8 +45,7 @@
 #endif
 #endif
 
-// The folder separator as a string literal, to join with others: app_dir() + PLAT_SEP "kernels" (Windows: the same
-// bytes as the "\\kernels" written before)
+// A path app_dir() can join with "kernels" via filesystem's path operator (Windows keeps wide characters).
 #ifdef _WIN32
 #define PLAT_SEP "\\"
 #else
@@ -584,6 +583,30 @@ inline void prefetch_mapped(const void* p, size_t n) {
   madvise((void*)a, n + ((uintptr_t)p - a), MADV_WILLNEED);
 #endif
 }
+// Rows of n bytes scattered over a mapped file (the n-gram tables), at the addresses in rows: asked for in one list
+// before they are read. Faulted in one by one they take ~25 us each on the laptop's SSD with every core reading, in the
+// list ~8; on Linux a fault also reads the 128 KB around it. Windows returns when the reads are done, so a caller that
+// wants them while it works calls this on a thread of its own. Only a hint, as prefetch_mapped
+inline void prefetch_rows(const std::vector<const uint8_t*>& rows, size_t n) {
+#ifdef _WIN32
+  std::vector<WIN32_MEMORY_RANGE_ENTRY> e;
+  e.reserve(rows.size());
+  for (const uint8_t* r : rows) e.push_back({(void*)r, n});
+  if (!e.empty()) PrefetchVirtualMemory(GetCurrentProcess(), e.size(), e.data(), 0);
+#else
+  for (const uint8_t* r : rows) prefetch_mapped(r, n);
+#endif
+}
+// [p, p + n) of a mapped file is read a few rows here and there: a fault reads its page alone (Linux; Windows' faults
+// read little around them already)
+inline void mapped_rows_at_random(const void* p, size_t n) {
+#ifdef _WIN32
+  (void)p, (void)n;
+#else
+  const uintptr_t pg = 4096, a = (uintptr_t)p & ~(pg - 1);
+  madvise((void*)a, n + ((uintptr_t)p - a), MADV_RANDOM);
+#endif
+}
 // S4 (2026-11-21): a copy out of a file mapping that comes back false when a page cannot be read (a drive error, a
 // file shrunk under the mapping) instead of ending the process: Windows EXCEPTION_IN_PAGE_ERROR caught around the copy,
 // Linux SIGBUS through a handler that jumps back while this thread copies (other threads' SIGBUS as before: the
@@ -715,6 +738,20 @@ struct BuildLock {
 #endif
 };
 // `from` renamed to `to`, an existing `to` replaced: false on failure (last_error() says why)
+inline bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+#ifdef _WIN32
+  return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+  return ::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+inline void remove_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+  DeleteFileW(path.c_str());
+#else
+  ::unlink(path.c_str());
+#endif
+}
 inline bool replace_file(const char* from, const char* to) {
 #ifdef _WIN32
   return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) != 0;
@@ -937,6 +974,38 @@ inline int physical_cores() {
 // is found. (2026-11-23: a B580 under CachyOS started without HOME put the data folder at "./.inferzero", relative to
 // wherever serverz started: the kernel cache, the logs and the GPU hang marker split over folders)
 inline bool& home_fallback() { static bool f = false; return f; }  // (true: the variable was missing, the account's used)
+inline std::string path_utf8(const std::filesystem::path& p) {
+  const auto s = p.u8string();
+  return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+}
+// A path as the narrow string older code used for it (Windows: the ANSI code page). Where the path has letters outside
+// that code page, p.string() throws on Windows; the UTF-8 bytes then, so the caller gets a name and not an exception.
+// Paths that fit the code page keep the same bytes as before. (#176)
+inline std::string path_narrow(const std::filesystem::path& p) {
+  try {
+    return p.string();
+  } catch (const std::exception&) {
+    return path_utf8(p);
+  }
+}
+inline std::filesystem::path home_path() {
+#ifdef _WIN32
+  if (const wchar_t* e = _wgetenv(L"USERPROFILE"); e && *e) return std::filesystem::path(e);
+  PWSTR w = nullptr;
+  if (SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &w) != S_OK || !w) return {};
+  const std::filesystem::path p(w);
+  CoTaskMemFree(w);
+  home_fallback() = true;
+  return p;
+#else
+  if (const char* e = getenv("HOME"); e && *e) return std::filesystem::path(e);
+  if (const struct passwd* pw = getpwuid(getuid()); pw && pw->pw_dir && *pw->pw_dir) {
+    home_fallback() = true;
+    return std::filesystem::path(pw->pw_dir);
+  }
+  return {};
+#endif
+}
 inline const char* home_env() {
   static const std::string h = [] {
     std::string s;

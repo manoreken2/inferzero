@@ -1021,7 +1021,7 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
   // -DGNORM_EPI (ARC_GDN_NORM_EPI=1, one generated token, 2026-12-07; Phase 2 item 3 step 3, the gated norm in the
   // recurrence's epilogue): gated_norm_quant run here, one launch fewer a DeltaNet layer. The local size is 64 (the
   // host's), so 4 work-groups write a 256-value superblock of o; each counts in on gcnt[superblock] after its values
-  // are written (a device-scope release before, an acquire after, as ops_flashnext.cl hc_up1 HC_UPQ), and the last to
+  // are written (a device-scope release before, an acquire after), and the last to
   // arrive runs the superblock's norm and quantization, then sets the count back to 0. No work-group waits for another.
   // Work-items 0-15 play gated_norm_quant's 16 lanes (lane L: values 16 L .. 16 L + 15) with its expressions in its
   // order; its shuffles become local memory (the xor butterfly sums each lane's own value first, as `ss += shuffle`;
@@ -1031,6 +1031,10 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
   // as well. Not H8's rows (gated_norm_h8r: the host's rule)
   {
     const int li = get_local_id(0), L = li & 15, sbk = get_group_id(0) * 64 / 256, K = nv * 128;
+    // (every sub-group releases its own values to the device, then the barrier. Work-item 0's release alone, below,
+    //  need not cover the other hardware threads' writes: on an A770 Inkling's merge of this form read parts not yet
+    //  there and its text changed from run to run; #125, 2026-12-12)
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
     barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);  // (this work-group's o values written)
     if (li == 0) {
       atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);

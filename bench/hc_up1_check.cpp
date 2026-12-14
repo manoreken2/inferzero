@@ -1,8 +1,7 @@
 // hc_up1 before and after a source change, bit for bit, on random inputs (2026-12-04, Qwen4 step 0: the loop that
 // writes the inject logits past the padded low rank). Builds hc_up1 from two kernel sources (each the ops parts up to
 // ops_flashnext.cl, joined) with the engine's options, runs both on the same inputs and compares every output byte:
-// lo, mixed and, with -DHC_UPQ, the quantized rows (aq, the H8F copy, asc, absum). For every weight form (Q8_0 rows,
-// -DHC_BF16, -DHC_F32), with and without -DHC_UPQ (and its H8F copy), one row and eight (-DHC_RT=8).
+// lo and mixed. For every weight form (Q8_0 rows, -DHC_BF16, -DHC_F32), one row and eight (-DHC_RT=8).
 // Also, with the new source alone at a second shape: lo against the CPU's sum of the same partial sums, in the
 // kernel's order (all N values, the ones past KP included).
 //   hc_up1_check OLD.cl NEW.cl [E HC LR NI] [E2 HC2 LR2 NI2]
@@ -89,36 +88,26 @@ static std::vector<uint8_t> get(cl_mem b, size_t n) {
   return v;
 }
 
-struct Outputs { std::vector<uint8_t> lo, mixed, aq, asc, absum; };
+struct Outputs { std::vector<uint8_t> lo, mixed; };
 
-// one run of hc_up1 from program p on the inputs; M rows for the quantized output (UPQ)
-static Outputs run(ClRt& cl, cl_program p, const Shape& s, int RT, const Inputs& in, bool upq, size_t h8f) {
-  const int N = N_of(s), KP = KP_of(s), M = 16, E = s.E;
+// one run of hc_up1 from program p on the inputs
+static Outputs run(ClRt& cl, cl_program p, const Shape& s, int RT, const Inputs& in) {
+  const int N = N_of(s), KP = KP_of(s), E = s.E;
   cl_kernel k = cl.kernel(p, "hc_up1");
   cl_mem res = dev(in.res.size() * 4, in.res.data()), w = dev(in.w.size() * 4, in.w.data()),
          rinv = dev(in.rinv.size() * 4, in.rinv.data()), part = dev(in.part.size() * 4, in.part.data()),
          wu = dev(in.wu.size(), in.wu.data());
   const size_t nlo = (size_t)RT * N * 4, nmix = (size_t)RT * E * 4;
-  const size_t naq = (size_t)M * E + (h8f ? (size_t)M * E * 4 : 0), nasc = (size_t)M * E * 4, nabs = (size_t)M * E * 2;
-  cl_mem lo = dev(nlo), mixed = dev(nmix), aq = dev(naq), asc = dev(nasc), absum = dev(nabs), cnt = dev((size_t)E / 256 * 4);
+  cl_mem lo = dev(nlo), mixed = dev(nmix);
   int r0 = 0, n = N, lr = s.LR, kp = KP, e = E, hc = s.HC;
   set_args(k, 0, res, r0, w, rinv, part, n, lo, lr, kp, e, hc, wu, mixed);
-  if (upq) {
-    int mm = M, a32 = 0;
-    set_args(k, 13, mm, aq, asc, absum, a32, cnt);
-  }
   size_t g = (size_t)256 * ((E + 15) / 16), l = 256;
   CL_CHECK(clEnqueueNDRangeKernel(nullptr, k, 1, nullptr, &g, &l, 0, nullptr, nullptr));
   clFinish(nullptr);
   Outputs o;
   o.lo = get(lo, nlo);
   o.mixed = get(mixed, nmix);
-  if (upq) {
-    o.aq = get(aq, naq);
-    o.asc = get(asc, nasc);
-    o.absum = get(absum, nabs);
-  }
-  for (cl_mem b : {res, w, rinv, part, wu, lo, mixed, aq, asc, absum, cnt}) clReleaseMemObject(b);
+  for (cl_mem b : {res, w, rinv, part, wu, lo, mixed}) clReleaseMemObject(b);
   return o;
 }
 
@@ -134,7 +123,7 @@ int main(int argc, char** argv) {
     printf("usage: hc_up1_check OLD.cl NEW.cl [E HC LR NI] [E2 HC2 LR2 NI2]\n");
     return 2;
   }
-  setvbuf(stdout, nullptr, _IONBF, 0);  // (each line as it comes: 36 builds of the ops parts take minutes)
+  setvbuf(stdout, nullptr, _IONBF, 0);  // (each line as it comes: 14 builds of the ops parts take minutes)
   Shape a{2560, 4, 320, 4}, b{2048, 4, 256, 4};
   if (argc >= 7) a = {atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6])};
   if (argc >= 11) b = {atoi(argv[7]), atoi(argv[8]), atoi(argv[9]), atoi(argv[10])};
@@ -150,46 +139,44 @@ int main(int argc, char** argv) {
   int runs = 0, bad = 0;
   printf("old vs new at E %d HC %d LR %d NI %d: N %d KP %d\n", a.E, a.HC, a.LR, a.NI, N_of(a), KP_of(a));
   for (int wf = 0; wf < 3; ++wf)
-    for (int up = 0; up < 3; ++up)  // (0: no UPQ; 1: UPQ; 2: UPQ with the H8F copy)
-      for (int RT : {1, 8}) {
-        const size_t h8f = up == 2 ? (size_t)16 * a.E : 0;
-        std::string opts = std::string("-cl-std=CL3.0 -cl-mad-enable ") + (RT > 1 ? "-DHC_RT=" + std::to_string(RT) : std::string()) +
-                           wdef[wf] + (up ? " -DHC_UPQ" : "") + (up == 2 ? " -DH8F=" + std::to_string(h8f) : std::string());
-        if (!cl.sg8) opts += " -DNO_SG8";
-        const Inputs in = make_inputs(a, RT, wf, 1234u + 17u * wf + 5u * RT + up);
-        const Outputs o0 = run(cl, cl.build(src_old, opts), a, RT, in, up != 0, h8f);
-        const Outputs o1 = run(cl, cl.build(src_new, opts), a, RT, in, up != 0, h8f);
-        const std::vector<uint8_t>* x0[5] = {&o0.lo, &o0.mixed, &o0.aq, &o0.asc, &o0.absum};
-        const std::vector<uint8_t>* x1[5] = {&o1.lo, &o1.mixed, &o1.aq, &o1.asc, &o1.absum};
-        const char* nm[5] = {"lo", "mixed", "aq", "asc", "absum"};
-        bool same = true;
-        size_t bytes = 0;
-        std::string why;
-        for (int j = 0; j < 5; ++j) {
-          bytes += x0[j]->size();
-          const size_t d = diff_at(*x0[j], *x1[j]);
-          if (d != SIZE_MAX) {
-            same = false;
-            why += std::string(" ") + nm[j] + " at byte " + std::to_string(d);
-          }
+    for (int RT : {1, 8}) {
+      std::string opts = std::string("-cl-std=CL3.0 -cl-mad-enable ") + (RT > 1 ? "-DHC_RT=" + std::to_string(RT) : std::string()) +
+                         wdef[wf];
+      if (!cl.sg8) opts += " -DNO_SG8";
+      const Inputs in = make_inputs(a, RT, wf, 1234u + 17u * wf + 5u * RT);
+      const Outputs o0 = run(cl, cl.build(src_old, opts), a, RT, in);
+      const Outputs o1 = run(cl, cl.build(src_new, opts), a, RT, in);
+      const std::vector<uint8_t>* x0[2] = {&o0.lo, &o0.mixed};
+      const std::vector<uint8_t>* x1[2] = {&o1.lo, &o1.mixed};
+      const char* nm[2] = {"lo", "mixed"};
+      bool same = true;
+      size_t bytes = 0;
+      std::string why;
+      for (int j = 0; j < 2; ++j) {
+        bytes += x0[j]->size();
+        const size_t d = diff_at(*x0[j], *x1[j]);
+        if (d != SIZE_MAX) {
+          same = false;
+          why += std::string(" ") + nm[j] + " at byte " + std::to_string(d);
         }
-        // (a run that wrote nothing would compare equal: the outputs must not be all zero)
-        bool any = false;
-        for (uint8_t c : o1.mixed) any = any || c;
-        for (uint8_t c : o1.lo) any = any || c;
-        if (!any) same = false, why += " (no output written)";
-        ++runs;
-        bad += !same;
-        printf("%-4s %-9s RT %d: %s (%zu bytes compared)%s\n", wname[wf], up == 0 ? "" : up == 1 ? "UPQ" : "UPQ+H8F", RT,
-               same ? "IDENTICAL" : "DIFFERENT", bytes, why.c_str());
       }
+      // (a run that wrote nothing would compare equal: the outputs must not be all zero)
+      bool any = false;
+      for (uint8_t c : o1.mixed) any = any || c;
+      for (uint8_t c : o1.lo) any = any || c;
+      if (!any) same = false, why += " (no output written)";
+      ++runs;
+      bad += !same;
+      printf("%-4s RT %d: %s (%zu bytes compared)%s\n", wname[wf], RT,
+             same ? "IDENTICAL" : "DIFFERENT", bytes, why.c_str());
+    }
   // the new source at the second shape: every lo value (N of them, past KP included) = the CPU's sum of the partials
   printf("new at E %d HC %d LR %d NI %d: N %d KP %d, lo against the CPU's sum\n", b.E, b.HC, b.LR, b.NI, N_of(b), KP_of(b));
   for (int RT : {1, 8}) {
     std::string opts = std::string("-cl-std=CL3.0 -cl-mad-enable ") + (RT > 1 ? "-DHC_RT=" + std::to_string(RT) : std::string());
     if (!cl.sg8) opts += " -DNO_SG8";
     const Inputs in = make_inputs(b, RT, 0, 99u + RT);
-    const Outputs o = run(cl, cl.build(src_new, opts), b, RT, in, false, 0);
+    const Outputs o = run(cl, cl.build(src_new, opts), b, RT, in);
     const int N = N_of(b);
     int wrong = 0, first = -1;
     for (int r = 0; r < RT; ++r)

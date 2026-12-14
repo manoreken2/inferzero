@@ -45,7 +45,8 @@ static bool same_file(const std::string& a, const std::string& b) {
 }
 // (defined below) the auto context of a model file with / without its MTP block and image encoders
 static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision);
-static std::string find_dflash(const std::string& model);  // (defined below) a DFlash2 drafter for the file
+// (defined below) a DFlash2 drafter for the file; on_request: one the default choice of drafter leaves out
+static std::string find_dflash(const std::string& model, bool* on_request = nullptr);
 
 // the Hugging Face cache (HF_HUB_CACHE, HF_HOME\hub or %USERPROFILE%\.cache\huggingface\hub)
 static std::string hf_hub_dir() {
@@ -263,6 +264,12 @@ static const char* qwen4_note() {
   return "Qwen4-35B-A3B: experimental (today's Flash Next path; the shared GEMM layer's faster version comes later)";
 }
 
+// (Qwen4-35B-A3B: qwen4exp at 40 layers of 2048 without the MTP block, hp.qwen4's test)
+static bool qwen4_file(const GgufFile& g) {
+  const std::string a = g.get_str("general.architecture", "");
+  return a == "qwen4exp" && g.get_int(a + ".embedding_length", 0) == 2048 &&
+         g.get_int(a + ".block_count", 0) - g.get_int(a + ".nextn_predict_layers", 0) == 40;
+}
 static std::vector<ModelInfo> scan_models() {
   namespace fs = std::filesystem;
   const std::string hub = hf_hub_dir();
@@ -403,9 +410,7 @@ static std::vector<ModelInfo> scan_models() {
       gsq = g.get_str("inferzero.expert_format", "") == "gsq2-v1";
       m.ctx_train = g.get_int(m.arch + ".context_length", 0);
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
-      // (Qwen4-35B-A3B: qwen4exp at 40 layers of 2048, hp.qwen4's test; below)
-      qwen4 = m.arch == "qwen4exp" && g.get_int(m.arch + ".block_count", 0) - nextn == 40 &&
-              g.get_int(m.arch + ".embedding_length", 0) == 2048;
+      qwen4 = qwen4_file(g);
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
@@ -563,9 +568,12 @@ static std::vector<ModelInfo> scan_models() {
       all.push_back(e);
     }
     // a file with a DFlash2 drafter: its main variant also with one drafter only (to pick in Pi's /model)
-    if (m.supported && all.back().base == m.alias && all[all.size() - vs.size()].mtp && !find_dflash(m.path).empty()) {
+    // (one used only on request: "-df" alone, the main variant being the MTP block's already)
+    bool ask = false;
+    if (m.supported && all.back().base == m.alias && all[all.size() - vs.size()].mtp &&
+        !find_dflash(m.path, &ask).empty()) {
       const ModelInfo main = all[all.size() - vs.size()];
-      for (int d = 1; d <= 2; ++d) {
+      for (int d = ask ? 2 : 1; d <= 2; ++d) {
         ModelInfo e = main;
         e.draft = d;
         const char* suf = d == 1 ? "-nodf" : "-df";
@@ -583,6 +591,9 @@ static std::vector<ModelInfo> scan_models() {
 // in the Hugging Face cache or an extra model folder whose config is a DFlash2DraftModel of the model's width
 // (hidden_size = <arch>.embedding_length) and depth (num_target_layers = <arch>.block_count without the MTP layers);
 // the newest snapshot of the first folder that has one. Empty if none.
+// A config without a depth (null in incoai's and RadixArk's Qwen4-35B-A3B-DFlash2, 2026-12-13) matches only when both
+// names give the same Qwen version and the model has every layer it reads. Such a drafter is used on request only
+// (--draft dflash, the "-df" variant) until a discrete card has timed it: on_request
 // a DFlash2 drafter found next to a model is used only when the automatic context with it is at least this long (27B
 // with images, MTP and the drafter: 8,192 tokens; without the drafter 45,056)
 constexpr int kDflashMinCtx = 32768;
@@ -602,8 +613,21 @@ static std::string qwen_version(const std::string& name) {
   }
   return "";
 }
-static std::string find_dflash(const std::string& model) {
+// the drafter's config fits a model of these sizes; *no_depth: it does not say its model's depth
+static bool dflash_fits(const Json& cfg, int64_t n_embd, int64_t n_layer, bool same_version, bool* no_depth) {
+  const Json& d = cfg["dflash_config"];
+  if (!d.is_object() || cfg["hidden_size"].as_int() != n_embd) return false;
+  *no_depth = !cfg["num_target_layers"].is_number();
+  if (!*no_depth) return cfg["num_target_layers"].as_int() == n_layer;
+  if (d["num_target_layers"].is_number() && d["num_target_layers"].as_int() != n_layer) return false;
+  const auto& ids = d["target_layer_ids"].items();
+  for (const auto& i : ids)
+    if (!i.is_number() || i.as_int() < 0 || i.as_int() >= n_layer) return false;
+  return same_version && !ids.empty();
+}
+static std::string find_dflash(const std::string& model, bool* on_request) {
   namespace fs = std::filesystem;
+  if (on_request) *on_request = false;
   int64_t n_embd = 0, n_layer = 0;
   // (the model's Qwen version from its file name, else its general.name / basename: a drafter named for another
   //  version is skipped. 2026-12-04: Qwen4-35B-A3B loaded Qwen3.6-35B-A3B's drafter. No version in any of them: the
@@ -628,6 +652,7 @@ static std::string find_dflash(const std::string& model) {
   for (const auto& dir : dirs) {
     fs::path best;
     fs::file_time_type best_t{};
+    bool best_ask = false;
     for (const auto& d : dir_list(fs::path(dir))) {
       const std::string dn = lower_ascii(d.path().filename().string());
       if (!d.is_directory(ec) || dn.rfind("models--", 0) != 0 || dn.find("dflash") == std::string::npos) continue;
@@ -640,14 +665,18 @@ static std::string find_dflash(const std::string& model) {
         if (!f || !Json::try_parse(std::string(std::istreambuf_iterator<char>(f), {}), cfg) || !cfg.is_object()) continue;
         bool arch = false;
         for (const auto& a : cfg["architectures"].items()) arch = arch || a.str() == "DFlash2DraftModel";
-        if (!arch || cfg["hidden_size"].as_int() != n_embd || cfg["num_target_layers"].as_int() != n_layer ||
-            !cfg["dflash_config"].is_object())
-          continue;
+        bool ask = false;
+        if (!arch || !dflash_fits(cfg, n_embd, n_layer, !ver.empty() && dv == ver, &ask)) continue;
         const fs::file_time_type t = fs::last_write_time(s.path(), ec);
-        if (best.empty() || t > best_t) best = s.path(), best_t = t;
+        // (one that names its depth before one that does not, then the newest)
+        if (best.empty() || (best_ask && !ask) || (best_ask == ask && t > best_t))
+          best = s.path(), best_t = t, best_ask = ask;
       }
     }
-    if (!best.empty()) return best.lexically_normal().string();
+    if (!best.empty()) {
+      if (on_request) *on_request = best_ask;
+      return best.lexically_normal().string();
+    }
   }
   return "";
 }
@@ -687,7 +716,7 @@ static bool device_integrated() {
   return v == 1;
 }
 static std::string ctx_cache_file() {
-  return app_dir() + ARC_DATA "ctx-auto.txt";
+  return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
 // (Flash Next's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: its default since 2026-11-22
 //  (ARC_FN_PRECISE=0 / --fast: the fast mode); in the context key, so a size
@@ -1207,23 +1236,27 @@ static AutoCtx mtp_trade_chunk(EngineOptions& eo, AutoCtx a, Probe probe, bool s
 // -> 1,659 tok/s (kludged, #74); the laptop's 35B IQ4_XS, 10,752 tokens, 664.5 / 669.8 -> 695.8 / 698.2. "Cost
 // nothing": the same context as 4,096 gave and the same weights on the GPU: 16,384 kept the laptop's 131,072 tokens
 // but took 2.5 GB of its expert cache. ARC_MOE_BIG_CHUNK=1: 16,384 first (cjm801's B390, #75: 1,166 -> 1,714 tok/s at
-// 16K), =0: off (4,096)
+// 16K), =0: off (4,096).
+// Qwen4 in its fast mode too since 2026-12-13, by the same rule: a B70 with every expert on the GPU, a 16K prompt 3,154
+// -> 3,344 tok/s (WitcherWanderer, #122), 1.19 GiB more buffers. Its precise mode has not been timed: 4,096
 static int moe_big_chunk_env() {
   static const int v = getenv("ARC_MOE_BIG_CHUNK") ? atoi(getenv("ARC_MOE_BIG_CHUNK")) : -1;
   return v;
 }
-static bool moe_big_chunk_model(const std::string& model) {
+static bool moe_big_chunk_model(const std::string& model, int opt_precise) {
   if (moe_big_chunk_env() == 0) return false;
   try {
     const GgufFile g(model);
-    return g.get_str("general.architecture", "") == "qwen35moe" && g.get_str("inferzero.expert_format", "") != "gsq2-v1";
+    if (g.get_str("inferzero.expert_format", "") == "gsq2-v1") return false;
+    if (qwen4_file(g)) return !precise_model(model, opt_precise);
+    return g.get_str("general.architecture", "") == "qwen35moe";
   } catch (const std::exception&) {
     return false;
   }
 }
 template <class Probe>
 static AutoCtx moe_grow_chunk(const std::string& model, EngineOptions& eo, AutoCtx a, Probe probe, bool say) {
-  if (eo.chunk != 0 || a.ctx <= 0 || !moe_big_chunk_model(model)) return a;
+  if (eo.chunk != 0 || a.ctx <= 0 || !moe_big_chunk_model(model, eo.fn_precise)) return a;
   for (int ch : {16384, 8192}) {
     if (ch == 16384 && moe_big_chunk_env() != 1) continue;
     EngineOptions e2 = eo;
@@ -1371,7 +1404,8 @@ static void model_options(Json& j, const ModelInfo& m) {
 static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::path& exe_dir = {}) {
   const srvstart::OptionCatalog cat = srvstart::option_catalog(exe_dir);
   Json out = Json::array();
-  std::map<std::string, std::string> dflash;  // model file -> its DFlash2 drafter (one search per file, not per variant)
+  // model file -> its DFlash2 drafter, whether on request only (one search per file, not per variant)
+  std::map<std::string, std::pair<std::string, bool>> dflash;
   for (const ModelInfo& m : scan_models()) {
     Json j = Json::object();
     j.set("name", m.name);
@@ -1396,8 +1430,13 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
     // server picks it up with --mtp, see load_model), so their context and defaults count it
     std::string dfl;
     if (m.supported) {
-      if (!dflash.count(m.path)) dflash[m.path] = find_dflash(m.path);
-      dfl = dflash[m.path];
+      if (!dflash.count(m.path)) {
+        bool ask = false;
+        const std::string d = find_dflash(m.path, &ask);
+        dflash[m.path] = {d, ask};
+      }
+      dfl = dflash[m.path].first;
+      if (dflash[m.path].second && m.draft != 2) dfl.clear();  // (used on request only: the "-df" entry's)
     }
     if (m.draft == 1) dfl.clear();
     j.set("dflash", !dfl.empty());

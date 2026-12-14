@@ -73,7 +73,7 @@ inline bool parse(const std::string& s, size_t n, std::vector<int>& o) {
 
 // The cache file: a line per set of GPUs, "key<TAB>order<TAB>note" (the note: the links as measured, for people).
 // load: the order kept for this key, if it is one of n GPUs
-inline bool load(const std::string& file, const std::string& k, size_t n, std::vector<int>& o) {
+inline bool load(const std::filesystem::path& file, const std::string& k, size_t n, std::vector<int>& o) {
   std::ifstream f(file);
   std::string line;
   while (std::getline(f, line)) {
@@ -86,7 +86,8 @@ inline bool load(const std::string& file, const std::string& k, size_t n, std::v
 }
 
 // save: this key's line replaced (other keys' lines kept), written to a temporary file and renamed over the old one
-inline bool save(const std::string& file, const std::string& k, const std::vector<int>& o, const std::string& note) {
+inline bool save(const std::filesystem::path& file, const std::string& k, const std::vector<int>& o,
+                 const std::string& note) {
   std::vector<std::string> keep;
   {
     std::ifstream f(file);
@@ -97,7 +98,8 @@ inline bool save(const std::string& file, const std::string& k, const std::vecto
     }
   }
   keep.push_back(k + "\t" + join(o) + "\t" + note);
-  const std::string tmp = file + ".tmp";
+  std::filesystem::path tmp = file;
+  tmp += ".tmp";
   {
     std::ofstream f(tmp, std::ios::trunc);
     if (!f) return false;

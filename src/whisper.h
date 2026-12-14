@@ -8,6 +8,7 @@
 #pragma once
 #include "audio.h"
 #include "json.h"
+#include "logits_scan.h"
 #include "tokenizer.h"
 #include "platform.h"  // (windows.h on Windows; plat::FileMap)
 #ifdef _WIN32
@@ -1193,7 +1194,7 @@ class Transcriber {
         log_softmax(lg.data(), V, lp);
         int t = 0;
         if (!sampling) {
-          t = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+          t = (int)logit_scan::first_max(lg.data(), lg.size());
         } else {
           std::vector<double> p(V);
           for (int i = 0; i < V; ++i) p[i] = (lg[i] > kMaskedHalf) ? std::exp((double)lp[i] / temperature) : 0.0;

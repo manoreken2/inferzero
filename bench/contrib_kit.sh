@@ -469,12 +469,12 @@ proof() {  # MODEL
   fi
 }
 
-# S: the spill scan (docs/spills.md: the gate is each family's driver count). runz --spill-scan builds every kernel
+# S: the spill scan (docs/spills.md: information, each family's driver count). runz --spill-scan builds every kernel
 # form the model takes on this GPU and prints each with the driver's spill bytes; the switches read once a process are
 # a run each, so one run a switch set: the defaults; each env option of scripts/options.tsv that applies to this PC's
 # kind (zero-launcher.sh's sw_pc_kinds, as the launcher reads it) at its other value (both when the engine picks it);
 # best-setups.tsv's rows for this PC's kind; with --full the tuner's forms too (bench/gpu_sweep.sh's lists, one value a
-# run: for fitting kernels, not a merge gate). The forms that spill, merged over the sets, with the sets that made them
+# run: for fitting kernels). The forms that spill, merged over the sets, with the sets that made them
 # Which options apply, as the launcher greys them (zero-launcher.sh's sw_reason, the .ps1 kit's Get-SwReason): the
 # model's words runz printed in step A ("model words: dense h8 mtp"), this PC's kind, one GPU, an option's needs: and
 # not: by the defaults (needs:mtp: a model with MTP). Without the words, the PC's kind alone as before. A set left out

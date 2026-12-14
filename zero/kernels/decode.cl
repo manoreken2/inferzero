@@ -1224,7 +1224,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 // sub-group's rows lie in one group, never two; rows from gC on (z, alpha / beta) take no part. After its rows are
 // stored, a work-group meets at a barrier (its own sub-groups only). If its rows are whole groups, its sub-groups run
 // those groups' convs. Otherwise its rows divide 128: it adds them to its group's counter (a device-scope release
-// before, as ops_flashnext.cl hc_up1 HC_UPQ), and the work-group whose add completes the 128 runs the group's conv and
+// before), and the work-group whose add completes the 128 runs the group's conv and
 // state update after an acquire, then sets the counter back to 0. Either way the conv is gdn_conv's arithmetic (ops.cl
 // gdn_conv_tok, put in front of this file). No work-group waits for another: one that is not last just ends. The reset
 // is for the next launch: every add of this launch's group came before the last one's, and the engine's launches run in
@@ -1249,6 +1249,8 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #define GDN_EPI                                                                                         \
   __local int gdn_last;                                                                                 \
   {                                                                                                     \
+    /* (every sub-group's release before the barrier: ops.cl, gdn_recur -DGNORM_EPI) */                 \
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);            \
     barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);                                                \
     const int rw = get_num_sub_groups() * GROWS, wr0 = (int)get_group_id(0) * rw;                      \
     if (rw % 128 == 0) {                                                                                \

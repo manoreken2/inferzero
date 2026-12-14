@@ -54,7 +54,7 @@ The headless server and a terminal launcher (no window), on Ubuntu 24.04 or newe
    downloads one with curl (resumes, checks SHA-256) into the Hugging Face cache, starts
    `bin/serverz` and opens the web UI at `http://127.0.0.1:8090/` when it is ready. Ctrl+C stops it.
 4. **Without the menu:** `./zero-launcher.sh --model 4b` (a catalog key, see `--list`, or a path to a `.gguf`),
-   `--download 4b`, `--port N`, `--host H`, `--gpus N`, `--no-browser`, and `-- <serverz options>`. An Inkling 2
+   `--download 4b`, `--port N`, `--host H`, `--gpus N` (or `--main-gpu N --gpus a,b`: the cards, [docs/multi-gpu.md](multi-gpu.md)), `--no-browser`, and `-- <serverz options>`. An Inkling 2
    `.gguf` gets its DSpark drafter (`dspark-*.gguf`) when one is next to it or in its Hugging Face repository;
    `--dspark off` starts without it, `--dspark FILE` gives another one.
 5. **As a service:** `./zero-launcher.sh --model 4b --install-service` writes a systemd user unit

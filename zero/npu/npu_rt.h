@@ -44,7 +44,7 @@ struct Rt {
   ze_command_list_handle_t cl = nullptr;
   ze_graph_dditable_t* g = nullptr;
   ze_device_graph_properties_t gp{};
-  std::string cache_dir;
+  std::filesystem::path cache_dir;
   std::vector<std::pair<void*, size_t>> blobs_;  // (native binaries of the graphs loaded from the cache, their sizes)
   std::vector<void*> hosts_;  // (host allocations of host())
   std::vector<ze_graph_handle_t> graphs_;
@@ -104,7 +104,7 @@ struct Rt {
     if (zeContextCreate(drv, &cd, &ctx) != 0) return false;
     ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 0, 0, 0};
     if (zeCommandListCreateImmediate(ctx, dev, &qd, &cl) != 0) return false;
-    cache_dir = app_dir() + PLAT_SEP "npu";  // (src/app_dir.h: %USERPROFILE%\.inferzero)
+    cache_dir = app_dir() / "npu";  // (src/app_dir.h: %USERPROFILE%\.inferzero)
     return true;
   }
   // compiled graph of ir: from the blob cache when it holds one for this model text and compiler, else compiled (and
@@ -114,7 +114,8 @@ struct Rt {
     char hex[17];
     snprintf(hex, sizeof hex, "%016llx",
              (unsigned long long)fnv1a(&driver_version, sizeof driver_version, fnv1a(in.data(), in.size())));
-    const std::string path = cache_dir.empty() ? std::string() : cache_dir + PLAT_SEP + hex + ".blob";
+    const std::filesystem::path path =
+        cache_dir.empty() ? std::filesystem::path() : cache_dir / (std::string(hex) + ".blob");
     std::vector<uint8_t> blob;
     if (!path.empty()) {
       std::ifstream f(path, std::ios::binary);
@@ -153,8 +154,9 @@ struct Rt {
           std::error_code ec;
           std::filesystem::create_directories(cache_dir, ec);
           // (a temporary file of this process and thread: two processes compiling the same graph do not interleave)
-          const std::string tmp = path + "." + std::to_string(plat::process_id()) + "_" +
-                                  std::to_string(plat::thread_id()) + ".tmp";
+          const std::filesystem::path tmp = path.parent_path() /
+                                            (path.filename().string() + "." + std::to_string(plat::process_id()) + "_" +
+                                             std::to_string(plat::thread_id()) + ".tmp");
           bool ok = false;
           {
             std::ofstream o(tmp, std::ios::binary);

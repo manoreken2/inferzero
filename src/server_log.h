@@ -36,7 +36,7 @@
 namespace slog {
 namespace fs = std::filesystem;
 
-inline fs::path default_dir() { return fs::path(app_dir()) / "logs"; }
+inline fs::path default_dir() { return app_dir() / "logs"; }
 
 // d made and a file creatable in it
 inline bool usable_dir(const fs::path& d) {
@@ -133,7 +133,8 @@ inline bool zip_one(const fs::path& src, const fs::path& dst) {
   const size_t cd_size = o.size();
   u32(0x06054b50u), u16(0), u16(0), u16(1), u16(1), u32((uint32_t)cd_size), u32((uint32_t)cd_at), u16(0);
   if (cd_at >= 0xFFFFFFFFull) return false;
-  const fs::path tmp = dst.string() + ".tmp";
+  fs::path tmp = dst;
+  tmp += ".tmp";
   FILE* out = plat::fopen_path(tmp, "wb");
   if (!out) return false;
   bool ok = fwrite(head.data(), 1, head.size(), out) == head.size();
@@ -183,7 +184,7 @@ inline bool keep_earlier(const fs::path& dir, const fs::path& log) {
       return false;
     }
   }
-  gpufail::marker_log_moved(log.string(), dest.string());  // (a GPU fault's marker names the log of its run)
+  gpufail::marker_log_moved(log, dest);  // (a GPU fault's marker names the log of its run)
   return true;
 }
 
@@ -295,20 +296,21 @@ inline void roll_now() {
 constexpr size_t kRollBytes = 256ull << 20;
 
 // The server's log at its start (see the top): cli_dir is --log-dir's value or "". Sets zlog's dfile and its path.
-inline void open_default(const std::string& cli_dir) {
+inline void open_default(const fs::path& cli_dir) {
   zlog::Config& c = zlog::cfg();
   if (c.disabled) return;
   fs::path dir;
   const char* env = getenv("ARC_LOG_DIR");
-  const std::string asked = !cli_dir.empty() ? cli_dir : env && *env ? std::string(env) : std::string();
+  const fs::path asked = !cli_dir.empty() ? cli_dir : env && *env ? fs::path(env) : fs::path();
   if (!asked.empty()) {
     if (usable_dir(asked)) dir = asked;
-    else LOG_WRN("inferzero: the log folder %s cannot be written: the default one\n", asked.c_str());
+    else LOG_WRN("inferzero: the log folder %s cannot be written: the default one\n", plat::path_utf8(asked).c_str());
   }
   if (dir.empty()) {
     dir = default_dir();
     if (!usable_dir(dir)) {
-      LOG_WRN("inferzero: the log folder %s cannot be written: no log file (the log on stderr only)\n", dir.string().c_str());
+      LOG_WRN("inferzero: the log folder %s cannot be written: no log file (the log on stderr only)\n",
+              plat::path_utf8(dir).c_str());
       return;
     }
   }
@@ -317,16 +319,17 @@ inline void open_default(const std::string& cli_dir) {
   auto own_file = [&](const char* why) {
     const fs::path mine = dir / ("server_pid" + std::to_string(plat::process_id()) + ".log");
     c.dfile = plat::fopen_path(mine, "wb");
-    if (c.dfile) snprintf(c.dfile_path, sizeof c.dfile_path, "%s", mine.string().c_str());
-    LOG_WRN("inferzero: %s: this run's log is %s\n", why, c.dfile ? mine.string().c_str() : "on stderr only");
+    if (c.dfile) snprintf(c.dfile_path, sizeof c.dfile_path, "%s", plat::path_utf8(mine).c_str());
+    LOG_WRN("inferzero: %s: this run's log is %s\n", why,
+            c.dfile ? plat::path_utf8(mine).c_str() : "on stderr only");
   };
   unsigned long holder = 0;
   if (!take_lock(dir, &holder)) {  // (another serverz owns this folder's server.log: it is left alone)
-    const std::string why = "another server (process " + std::to_string(holder) + ") writes " + log.string();
+    const std::string why = "another server (process " + std::to_string(holder) + ") writes " + plat::path_utf8(log);
     own_file(why.c_str());
     return;
   }
-  snprintf(c.dfile_path, sizeof c.dfile_path, "%s", log.string().c_str());
+  snprintf(c.dfile_path, sizeof c.dfile_path, "%s", plat::path_utf8(log).c_str());
   // (stderr already that file: zero-server.ps1 rotated it and redirects every line there)
   if (FILE* f = plat::fopen_path(log, "rb")) {
     const bool same = plat::same_file(stderr, f);
@@ -340,7 +343,7 @@ inline void open_default(const std::string& cli_dir) {
   }
   std::error_code ec;
   // (the place before 2026-11-23: the data folder's top, zero-server.ps1's server.log there; an earlier run now)
-  const fs::path top = fs::path(app_dir()) / "server.log";
+  const fs::path top = app_dir() / "server.log";
   if (fs::exists(top, ec) && !fs::equivalent(top, log, ec)) {
     bool same = false;
     if (FILE* f = plat::fopen_path(top, "rb")) {
@@ -350,13 +353,13 @@ inline void open_default(const std::string& cli_dir) {
     if (!same) keep_earlier(dir, top);
   }
   if (fs::exists(log, ec) && !keep_earlier(dir, log)) {  // (in use: never truncated)
-    own_file(("the last run's log " + log.string() + " is in use").c_str());
+    own_file(("the last run's log " + plat::path_utf8(log) + " is in use").c_str());
     return;
   }
   prune(dir);
   c.dfile = plat::fopen_path(log, "wb");
   if (!c.dfile) {
-    LOG_WRN("inferzero: cannot open the log file %s: the log on stderr only\n", log.string().c_str());
+    LOG_WRN("inferzero: cannot open the log file %s: the log on stderr only\n", plat::path_utf8(log).c_str());
     c.dfile_path[0] = 0;
     return;
   }
@@ -364,6 +367,6 @@ inline void open_default(const std::string& cli_dir) {
   c.dfile_cap = kRollBytes;
   if (const char* e = getenv("ARC_LOG_ROLL_KB")) c.dfile_cap = (size_t)(std::max(0.1, atof(e)) * 1024);  // (tests)
   c.dfile_roll = roll_now;
-  LOG_INF("inferzero: log file %s (earlier runs' next to it)\n", log.string().c_str());
+  LOG_INF("inferzero: log file %s (earlier runs' next to it)\n", plat::path_utf8(log).c_str());
 }
 }  // namespace slog

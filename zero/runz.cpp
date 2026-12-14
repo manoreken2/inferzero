@@ -479,7 +479,7 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
   if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
-  int tok = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+  int tok = (int)logit_scan::first_max(lg.data(), lg.size());
   if (bench_pp > 0) tok = 1000;
   std::vector<int> gen;
   std::vector<double> step_ms;
@@ -491,7 +491,7 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     const auto& l2 = pp.forward(&tok, 1);
     step_ms.push_back(ms_since(ts));
     if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-    tok = (int)(std::max_element(l2.begin(), l2.end()) - l2.begin());
+    tok = (int)logit_scan::first_max(l2.data(), l2.size());
   }
   if (dl) fclose(dl);
   const double gms = ms_since(t1);
@@ -851,7 +851,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
   if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
-  int tok = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+  int tok = (int)logit_scan::first_max(lg.data(), lg.size());
   if (bench_pp > 0) tok = 1000;
   std::vector<int> gen;
   std::vector<double> step_ms;
@@ -863,7 +863,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     // shard, greedy acceptance on the host, the dump's rows the same as the plain loop's
     const size_t V = (size_t)tp.vocab();
     auto argmax_row = [&](const std::vector<float>& l, int r) {
-      return (int)(std::max_element(l.begin() + r * V, l.begin() + (r + 1) * V) - (l.begin() + r * V));
+      return (int)logit_scan::first_max(l.data() + r * V, V);
     };
     std::vector<int> hist(prompt.begin(), prompt.end());
     int steps = 0, accepted = 0, drafted = 0;
@@ -909,7 +909,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     const auto& l2 = tp.forward(&tok, 1);
     step_ms.push_back(ms_since(ts));
     if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-    tok = (int)(std::max_element(l2.begin(), l2.end()) - l2.begin());
+    tok = (int)logit_scan::first_max(l2.data(), l2.size());
   }
   if (dl) fclose(dl);
   const double gms = ms_since(t1);
@@ -960,9 +960,8 @@ int main(int argc, char** argv) {
 
 static int run_main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "--clear-hang") {  // (the failsafe's marker, src/gpu_fail.h; no GPU)
-    const std::string p = gpufail::marker_path();
-    if (gpufail::clear_marker()) printf("deleted the GPU hang marker %s\n", p.c_str());
-    else printf("no GPU hang marker (%s)\n", p.c_str());
+    if (gpufail::clear_marker()) printf("deleted the GPU hang marker\n");
+    else printf("no GPU hang marker\n");
     return 0;
   }
   if (argc >= 2 && std::string(argv[1]) == "--host-usm-check") {  // (zrt::host_usm on this driver: no kernel runs)
@@ -2496,19 +2495,19 @@ static int run_main(int argc, char** argv) {
     auto gen_step = [&](int t) {
       if (!eng.compact_ok()) {
         const auto& lg = eng.forward(&t, 1);
-        return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        return (int)logit_scan::first_max(lg.data(), lg.size());
       }
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng};
       eng.defer_logits = true;
       const auto& lg = eng.forward(&t, 1);
       eng.defer_logits = false;
-      if (!eng.compact_pending()) return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+      if (!eng.compact_pending()) return (int)logit_scan::first_max(lg.data(), lg.size());
       // (the head's own argmax first: no launch of its own; else, as before, lg_max / lg_compact)
       if (int ht = -1; eng.head_argmax(ht)) return ht;
       eng.compact_logits(1, 0.0f, 0, {}, amax);
       if (amax[0].complete && !amax[0].cand.empty()) return amax[0].cand[0].first;
       eng.full_row(0, amax_row);
-      return (int)(std::max_element(amax_row.begin(), amax_row.end()) - amax_row.begin());
+      return (int)logit_scan::first_max(amax_row.data(), amax_row.size());
     };
     if (prof_gen && n_gen > 0) {
       eng.prof_clear();
@@ -2807,7 +2806,7 @@ static int run_main(int argc, char** argv) {
       // speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass
       const size_t V = eng.hp.n_vocab;
       auto argmax_row = [&](const std::vector<float>& l, int r) {
-        return (int)(std::max_element(l.begin() + r * V, l.begin() + (r + 1) * V) - (l.begin() + r * V));
+        return (int)logit_scan::first_max(l.data() + r * V, V);
       };
       // (--dump-logits: the prompt's logits, then each verification pass's rows that chose a token: the same rows,
       //  in the same order, as the plain loop below writes, so the two files compare bitwise)
@@ -2862,7 +2861,7 @@ static int run_main(int argc, char** argv) {
         if (tok == vocab.eos) break;
         const auto& l2 = eng.forward(&tok, 1);
         if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-        tok = (int)(std::max_element(l2.begin(), l2.end()) - l2.begin());
+        tok = (int)logit_scan::first_max(l2.data(), l2.size());
       }
     }
     double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();

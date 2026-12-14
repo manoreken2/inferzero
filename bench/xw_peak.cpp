@@ -298,7 +298,7 @@ int main(int argc, char** argv) {
              "  --kernels DIR   the kernel sources (default zero/kernels)\n"
              "  --all           every gemm_xw8 form with both operands packed (~600: plain TM 16 / 32 / 64 x NC 1 / 2 / 4 x\n"
              "                  WGX 1 / 2 / 4 x DB 0 / 1 / 2 x EPI2 0 / 1; local memory TM x NC x X,Y 2 / 4 / 8 x CPS 1 / 2 / 4\n"
-             "                  where it fits in 64 KB, x EPI2), in stages: 0 build and drop spills, 1 every survivor\n"
+             "                  where it fits in 64 KB, x EPI2), in stages: 0 build (spilling forms stay), 1 each\n"
              "                  quickly, 2 the --top again and bit for bit, 3 the best 3 with ARC_GEMM_RG and the prefetch.\n"
              "                  An untimed launch before every timing, a progress bar with the time left. Default shapes:\n"
              "                  the 27B's gate, up+SwiGLU, down, qkv, z, ssm_out. Within 1 %% the smaller binary ranks first\n"
