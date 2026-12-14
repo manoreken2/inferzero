@@ -4,7 +4,7 @@
 # scripts\hf-get.ps1. What it holds: every file git tracks (sources too, so setup -Rebuild still builds; nothing
 # untracked: no recordings, reports or models), plus bin\ with serverz, runz, transcribez, zero_recorder, clinfo,
 # mgpu_probe, event_probe, replay_probe, membw_probe, gemv_grid, gpu_bench, xw_peak, ref_forward, gguf_dump,
-# convert_gsq, gemm_check.
+# convert_gsq, gemm_check, task_gen, task_run.
 #   powershell -File scripts\make-package.ps1            build the exes, then the zip
 #   powershell -File scripts\make-package.ps1 -NoBuild   the exes as they are in bin\
 #   powershell -File scripts\make-package.ps1 -Release 2026.11.13.01   the release's number in the package's name
@@ -16,6 +16,7 @@ Set-Location $root
 $exes = @("zero\serverz", "zero\runz", "zero\transcribez", "tools\zero_recorder", "tools\clinfo", "zero\mgpu_probe",
           "zero\event_probe", "bench\replay_probe", "bench\membw_probe", "bench\gemv_grid",
           "bench\gpu_bench",
+          "bench\task_gen", "bench\task_run",  # (the task tests contributors run: docs\task-tests.md, 2026-12-14)
           "bench\xw_peak", "tools\ref_forward", "tools\gguf_dump", "tools\convert_gsq", "tools\gemm_check")  # (gemm_check: the GEMM layer's check on the user's card, which the contributor kit runs, 2026-12-01; ref_forward: the f32 CPU reference of bench\website_bench.ps1's KL, 2026-11-09; gguf_dump: a model's keys and tensors, for reports; xw_peak: the 140T's XMX GEMM in TOPS, 2026-11-12)
 if (-not $NoBuild) {
   $srcs = @($exes | ForEach-Object { "$_.cpp" })  # (splatted from a variable: @(...) inline is one argument)
@@ -37,7 +38,8 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 # (and of the Markdown files only CHANGELOG.md, README.md and USAGE.md, 2026-11-17: the benchmark scripts and the KL
 #  commands read USAGE.md as their text, the tests and runs README.md; docs/, QUEUE.md, BUGS.md, AGENTS.md and the
 #  other notes stay on GitHub, ~0.85 MB of 1.5 MB of Markdown out of the package)
-$keepMd = @("CHANGELOG.md", "README.md", "USAGE.md")
+# (and docs/task-tests.md, the how-to of task_gen / task_run, 2026-12-14)
+$keepMd = @("CHANGELOG.md", "README.md", "USAGE.md", "docs/task-tests.md")
 # (nor the test PDFs, tests/data/*.pdf (0.55 MB): only tests/test_doc_read.cpp reads them, and skips without them)
 $files = @(git ls-files | Where-Object { $_ -notlike "*.py" -and ($_ -notlike "*.md" -or $keepMd -contains $_) -and $_ -notlike "tests/data/*.pdf" })
 foreach ($f in $files) {

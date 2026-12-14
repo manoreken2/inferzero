@@ -412,11 +412,9 @@ class OutputParser : public chat::OutputParserBase {
   }
 
   void update(const std::string& text, bool final, std::string& d_reason, std::string& d_content) override {
-    d_reason.clear();
-    d_content.clear();
     const Split sp = split(text, final, in_thought_);
-    emit(sp.reason, reason_sent_, d_reason);
-    emit(sp.content, content_sent_, d_content);
+    d_reason = chat::new_end(sp.reason, reason_sent_);
+    d_content = chat::new_end(sp.content, content_sent_);
   }
   // Whole-output split (non-streaming responses): computed from the text alone, independent of update().
   std::string reasoning_text(const std::string& text) const override { return chat::trim(split(text, true, in_thought_).reason); }
@@ -430,14 +428,6 @@ class OutputParser : public chat::OutputParserBase {
   bool in_thought_ = false;
   Json tools_;
   size_t reason_sent_ = 0, content_sent_ = 0;
-
-  // the new end of a growing part, UTF-8 characters kept whole
-  static void emit(const std::string& part, size_t& sent, std::string& out) {
-    if (part.size() <= sent) return;
-    const size_t t = chat::utf8_end(part, sent, part.size());
-    out = part.substr(sent, t - sent);
-    sent = t;
-  }
 };
 
 }  // namespace gemma4

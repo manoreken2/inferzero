@@ -173,6 +173,7 @@ svg { width: 22px; height: 22px; fill: currentColor; display: block; }
 .frow .fmeta a { color: var(--accent); cursor: pointer; }
 .frow .iconbtn { width: 32px; height: 32px; }
 .frow .iconbtn svg { width: 18px; height: 18px; }
+.frow .iconbtn + .iconbtn { margin-left: -8px; }  /* (three buttons: room for the name) */
 .ffoot { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--head); }
 .fbtn { flex: 1; padding: 7px 8px; border-radius: 8px; background: var(--side); border: 1px solid var(--line); font-size: 13px; }
 /* (hover: the accent; red only for the buttons that delete, .danger: Summarize turned red as Clear chats did) */
@@ -2974,11 +2975,19 @@ function ocrBatchAsk(names, inProject) {
     if (inProject) folderIn.placeholder = "empty: the project's ocr folder";
     const per = () => d.querySelector('input[name="ocrmode"]:checked').value === "per";
     for (const r of d.querySelectorAll('input[name="ocrmode"]')) r.addEventListener("change", () => { nameBox.hidden = per(); });
+    if (prefs.ocrPer) {  // (the last save's choice)
+      d.querySelector('input[value="per"]').checked = true;
+      nameBox.hidden = true;
+    }
     const finish = (v) => { d.close(); d.remove(); done(v); };
     const [no, yes] = d.querySelectorAll("button");
     no.addEventListener("click", () => finish(null));
-    yes.addEventListener("click", () => finish({ name: per() ? "" : nameIn.value.trim() || nameIn.value, perFile: per(),
-      folder: folderIn.value.trim().replace(/^"|"$/g, ""), inProject }));
+    yes.addEventListener("click", () => {
+      prefs.ocrPer = per();
+      store.set("inferzero-prefs", prefs);
+      finish({ name: per() ? "" : nameIn.value.trim() || nameIn.value, perFile: per(),
+        folder: folderIn.value.trim().replace(/^"|"$/g, ""), inProject });
+    });
     for (const i of [nameIn, folderIn]) i.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); yes.click(); } });
     d.addEventListener("cancel", (e) => { e.preventDefault(); finish(null); });  // (Esc)
     document.body.appendChild(d);
@@ -3662,6 +3671,8 @@ function renderFiles() {
     r.className = "frow";
     r.innerHTML = '<input type="checkbox" aria-label="Select"><div class="thumb"></div><div class="ftxt"><a class="fname" target="_blank" rel="noopener"></a><div class="fmeta"></div></div>' +
       '<button class="iconbtn fatt" title="Attach to the message" aria-label="Attach to the message"><svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6h-1.5z"/></svg></button>' +
+      '<a class="iconbtn fdl" title="Download the file" aria-label="Download the file" download="">' +
+        '<svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></a>' +
       '<button class="iconbtn fdel" title="Delete the file" aria-label="Delete the file"><svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg></button>';
     const cb = r.querySelector("input");
     cb.checked = fileSel.has(f.id);
@@ -3671,6 +3682,7 @@ function renderFiles() {
     else th.textContent = f.kind === "document" ? (String(f.filename).split(".").pop() || "doc").slice(0, 4) : f.kind;
     const a = r.querySelector(".fname");
     a.textContent = f.filename; a.href = f.url; a.title = f.filename;
+    r.querySelector(".fdl").href = f.url + "?download=1";
     const meta = r.querySelector(".fmeta");
     meta.append(kb(f.bytes) + " · " + new Date(f.created_at * 1000).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) + " · ");
     if (f.used_by && f.used_by.length) {

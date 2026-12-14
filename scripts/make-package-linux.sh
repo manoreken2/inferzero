@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The Linux package: dist/inferzero-<version>-linux-x64.tar.gz, the Linux side of scripts/make-package.ps1. Unpacked
-# anywhere, ./zero-launcher.sh runs without a compiler: bin/ holds runz, serverz, mgpu_probe, ref_forward, gpu_bench, xw_peak, gemm_check, membw_probe and clinfo built by ./build.sh,
-# bin/PREBUILT.txt says so. It holds every file git tracks but the .py ones (the sources too, so ./build.sh still builds), nothing
+# anywhere, ./zero-launcher.sh runs without a compiler: bin/ holds the programs of progs below (runz, serverz, the
+# probes and the task tests among them) built by ./build.sh, and bin/PREBUILT.txt says so. It holds every file git
+# tracks but the .py ones (the sources too, so ./build.sh still builds), nothing
 # untracked (no recordings, reports or models).
 #   scripts/make-package-linux.sh                       build, then the archive
 #   scripts/make-package-linux.sh --no-build            the programs as they are in bin/
@@ -23,10 +24,10 @@ done
 if [ -n "$release" ] && ! [[ "$release" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; then
   echo "--release: yyyy.MM.dd.NN with two digits for NN, e.g. 2026.11.14.13 (got $release)" >&2; exit 2
 fi
-progs=(runz serverz mgpu_probe ref_forward gpu_bench xw_peak gemm_check membw_probe clinfo gemv_grid)
+progs=(runz serverz mgpu_probe ref_forward gpu_bench xw_peak gemm_check membw_probe clinfo gemv_grid task_gen task_run)
 # (xw_peak: gpu_sweep.sh's phase X, 2026-11-21; gemm_check: the contributor kit's check of the GEMM layer,
 #  2026-12-01; membw_probe / clinfo: gemv_probe.sh's read rate and header, #121, 2026-12-07; gemv_grid: the GEMV's
-#  grid without decode, #121)
+#  grid without decode, #121; task_gen / task_run: the task tests contributors run, docs/task-tests.md, 2026-12-14)
 [ $build -eq 1 ] && ./build.sh "${progs[@]}"
 commit=$(git rev-parse --short HEAD)
 dirty=""; [ -n "$(git status --porcelain --untracked-files=no)" ] && dirty="-dirty"
@@ -42,7 +43,8 @@ git ls-files -z | while IFS= read -r -d '' f; do
   case "$f" in *.py) continue ;; esac
   # (Markdown: only CHANGELOG.md, README.md and USAGE.md, as make-package.ps1: the benchmarks read USAGE.md, the
   #  tests README.md; the other notes stay on GitHub, 2026-11-17)
-  case "$f" in CHANGELOG.md|README.md|USAGE.md) ;; *.md) continue ;; esac
+  # (and docs/task-tests.md, the how-to of task_gen / task_run)
+  case "$f" in CHANGELOG.md|README.md|USAGE.md|docs/task-tests.md) ;; *.md) continue ;; esac
   case "$f" in tests/data/*.pdf) continue ;; esac  # (only tests/test_doc_read.cpp reads them, and skips without them)
   mkdir -p "$stage/$(dirname "$f")"
   cp -p "$f" "$stage/$f"

@@ -393,6 +393,14 @@ inline size_t utf8_end(const std::string& s, size_t from, size_t to) {
   const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
   return to - (k - 1) >= need ? to : k - 1;
 }
+// The new end of a part that only grows, for streaming it: what follows the `sent` bytes, UTF-8 characters kept whole
+// (one split over tokens waits for its last byte).
+inline std::string new_end(const std::string& part, size_t& sent) {
+  if (part.size() <= sent) return "";
+  const size_t from = sent;
+  sent = utf8_end(part, from, part.size());
+  return part.substr(from, sent - from);
+}
 // JSON string escaping without the quotes (escaping is per byte, so the escape of a prefix is a prefix).
 inline std::string json_str_body(const std::string& s) {
   std::string e;

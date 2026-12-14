@@ -1,8 +1,8 @@
 # Task tests, and a super fast mode (design)
 
-Status: 2026-12-14, a design; nothing is built. The user: a "super fast mode where KL is out of the window", judged by
-practical tests instead, and "the code must be a chained code from one file called in another file, or a rather large
-codebase". Part A is the tests, part B the mode. A comes first: without it nobody can say whether B is good enough.
+Status: 2026-12-14; step A-1's programs are built (A6), no result yet. The user: a "super fast mode
+where KL is out of the window", judged by practical tests instead, and "the code must be a chained code from one file
+called in another file, or a rather large codebase". Part A is the tests, part B the mode. A comes first: without it nobody can say whether B is good enough.
 
 ## Why KL is not enough here
 
@@ -50,16 +50,26 @@ run the visible tests. It ends when the model says it is done, after 40 steps, o
   that cannot be parsed should never happen; what can go wrong is its content. The constraint stays on, as for users.
 - Greedy (temperature 0) and thinking off in levels 1 and 2: short, repeatable, and no second thoughts that hide a slip.
   Level 3 runs as a client would: thinking on, the model's own sampling settings, a fixed seed per task.
-- The saved prompts are off (`--no-prefix-cache`), so every prompt is really computed in the mode under test.
+- Nothing of an earlier prompt is reused, so every prompt is really computed in the mode under test:
+  `--no-prefix-cache` turns off the copies on disk, and every request says `"cache_prompt": false`, because a slot
+  would still keep the start it shares with the last request (the same system text and tools in every task).
+  `task_run` checks `timings.cache_n` = 0 in every answer.
+- All edits go in one reply, and the prompt says so. A model may still stop after its first call to wait for its
+  result. That has a result of its own, "stopped early" (A3), and is counted before anything is tuned. If it is common,
+  the tool answers a neutral "received" (never whether the edit applied) and the model gets another turn, at most 8; the
+  report then says how many turns each solved task took, so that modes stay comparable.
 
 ### A3. What is counted
 
-For each task: **passed** (it builds and the hidden tests pass), and the first thing that went wrong:
+For each task: **passed** (it builds and the hidden tests pass), and the first thing that went wrong. The hidden test
+prints a word chosen at scoring time after its last check, and only that word counts: a program that ends early with
+exit code 0 has not passed.
 1. an edit that does not apply (`old_text` not found, or found twice), or a file that does not exist;
 2. it does not build: a name that does not exist, wrong arguments or types, other;
 3. it builds and a hidden test fails (a wrong number is listed apart);
-4. a loop: the same 30 or more tokens five times in a row, the same tool call with the same arguments three times in a
-   row, or the token limit reached.
+4. a loop: the same piece of 100 or more characters five times in a row (the API gives text, not tokens), the same tool
+   call with the same arguments three times in a row. The token limit reached is counted on its own line;
+5. stopped early: the reply ended with files of the task left untouched. It is listed apart from "does not build".
 
 The report also has the tokens, the time and the tokens a second. A mode that writes twice as much is not faster.
 
@@ -99,14 +109,31 @@ Set now, before any result, against precise mode, for levels 1 and 2 together:
 
 No Python (AGENTS.md). Three small programs, each with one job:
 - `bench/task_gen.cpp`: makes the tasks from a list of seeds; the level 2 bugs are patch files in `bench/tasks/`;
+  `task_gen --apply` puts an answer's edits into a fresh copy of the task: bash cannot read the JSON, and applying an
+  edit exactly is half of the test. It refuses a path outside the task's folder;
 - `bench/task_run.cpp`: sends the tasks to a running server over the normal API and writes what the model answered, one
   file a task. It continues after a stop. It does not build or run anything the model wrote;
 - `bench/task_score.sh`: builds and tests the answers, in WSL or Linux, and writes the report.
+
+Every raw answer and the list of seeds are kept, so a later fix of the scoring runs over the same answers without a GPU.
 
 **The model's code is never run on a contributor's machine** in levels 1 and 2: they run the first two programs and post
 one results file, and the scoring happens here. No compiler is needed on their side. The scoring itself runs without
 network, as a user without rights, in a temporary folder, with limits on time, memory and disk. Level 3 has to build as it
 goes, so it runs only inside that closed box, in WSL or Linux.
+
+**The box has a root of its own.** WSL runs as root, the Windows drives are writable from it and Windows programs start
+from it, so a user without rights in a temporary folder is not enough. The box is an empty root with `/usr`, `/lib` and
+`/bin` read-only and one work folder: no `/mnt`, no home, no WSL socket; its own network (none), processes and users;
+limits on time, memory, processes and file size. Compiling happens inside it too. It needs `unshare`, `setpriv` and
+`prlimit`, which Ubuntu has. Before any answer is built, the script tests the box: code inside tries to reach a Windows
+drive, a file of the user's home, the network and a Windows program, to start processes without end, to write a huge
+file, and to leave a process running. Each must fail, or the script stops; it never goes on without the box.
+
+How a contributor runs them: [task-tests.md](task-tests.md), which the packages hold too.
+
+On the laptop the server runs under `gpu_guard` with `-WaitS 60`: the guard otherwise gives the program its own long
+limit, and a hang would be noticed only after hours.
 
 Expected time for levels 1 and 2 on a card: the tokens divided by its speeds. For example 250 level 1 tasks of 5K prompt
 and 1K answer tokens at 2,000 and 60 tok/s take about 80 minutes; 60 level 2 tasks of 40K take about 37. `task_run`
@@ -137,7 +164,7 @@ fast mode. Qwen4-35B-A3B first. Each step is measured alone, speed and tasks, an
 
 | Step | What | Needs | Ends with |
 |---|---|---|---|
-| A-1 | `task_gen` with 3 families, `task_run`, `task_score`; 60 tasks | the laptop | precise mode's score; is the difficulty right |
+| A-1 | `task_gen` with 3 families, `task_run`, `task_score`; 60 tasks; the chain length tuned once, then new seeds | contributors' cards; the scoring here | precise mode's score (about 12 points either way), each family apart, how often it stops early |
 | A-2 | All families, the level 2 bugs, the control run, llama.cpp once | the laptop, one fast card | the real flip rate, the final task counts |
 | A-3 | Today's fast mode against precise; the one-pass mixers (#125) | an owner's card | a first useful answer, without any new mode |
 | B-1 | The count of near-tie drafts | the laptop | build it or stop |

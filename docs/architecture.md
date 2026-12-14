@@ -184,6 +184,7 @@ setup.cmd   setup.ps1: checks, builds, downloads models, connects Pi;  build.ps1
   [docs/before-after.md](before-after.md).
 - `tools/tok_test` compares tokenization with reference token ids.
 - `tools/tool_stream_test` checks the streamed tool calls: for every prefix of a response the arguments sent so far
-  are a prefix of the final ones, and the final ones equal the whole-response parse.
+  are a prefix of the final ones, and the final ones equal the whole-response parse. It also feeds each chat format's
+  parser one byte at a time: no piece may hold half a character.
 - Speeds measured while another GPU process runs (a serverz, a stray `runz.exe`, llama.cpp) are not
   representative: they share the iGPU and its memory. `runz.exe` prints a note when it finds one.

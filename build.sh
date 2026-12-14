@@ -8,7 +8,8 @@
 #   ./build.sh runz serverz    only these (./build.sh xw_peak: the XMX GEMM tile probe, bench/xw_peak.cpp;
 #                              gguf_dump: a model file's header and tensors, tools/gguf_dump.cpp; replay_probe:
 #                              kernel launches against replayed command lists, bench/replay_probe.cpp; gemm_check:
-#                              the GEMM layer's check on this card, tools/gemm_check.cpp, which the contributor kit runs)
+#                              the GEMM layer's check on this card, tools/gemm_check.cpp, which the contributor kit
+#                              runs; task_gen, task_run: the task tests, docs/design-task-tests.md)
 # (ref_forward is built without -ffast-math, as the Windows build keeps it off /fp:fast: it is the reference)
 # Needs g++ 13 or newer (C++20) and an x86-64 CPU; with AVX2 / FMA / F16C (as the Windows build) or, without them,
 # a build for this CPU alone (-march=native, below). Nothing else at
@@ -19,7 +20,8 @@ CXX="${CXX:-g++}"
 declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zero/mgpu_probe.cpp
                 [ref_forward]=tools/ref_forward.cpp [gpu_bench]=bench/gpu_bench.cpp [xw_peak]=bench/xw_peak.cpp
                 [gguf_dump]=tools/gguf_dump.cpp [replay_probe]=bench/replay_probe.cpp [gemm_check]=tools/gemm_check.cpp
-                [membw_probe]=bench/membw_probe.cpp [clinfo]=tools/clinfo.cpp [gemv_grid]=bench/gemv_grid.cpp)
+                [membw_probe]=bench/membw_probe.cpp [clinfo]=tools/clinfo.cpp [gemv_grid]=bench/gemv_grid.cpp
+                [task_gen]=bench/task_gen.cpp [task_run]=bench/task_run.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)

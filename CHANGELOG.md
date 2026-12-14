@@ -1,6 +1,15 @@
 # Changelog
 
-## 2026-12-14, after 2026.12.14.01 (unreleased)
+## 2026-12-14, after 2026.12.14.02 (unreleased)
+
+- **Web UI: the Files panel has a download button for every file.** Until now a file had to be opened first.
+- **Web UI: the window that saves several files' OCR text remembers "One Markdown file per file"** (or one merged file),
+  the choice of the last save, in this browser.
+- **Fixed: Inkling 2's streamed answers broke characters outside the English alphabet** (Japanese, Chinese, emoji and
+  some accented letters), where the model writes one character in several tokens: each part was sent as it came. The
+  server now waits for the whole character, as it does for the other models. Answers that are not streamed were right.
+
+## 2026-12-14: released as 2026.12.14.02
 
 - **Streaming answers no longer split a character in half** (`tools/server_chat.h`). The server sends one SSE delta
   per token, and a byte-level vocabulary can put a token boundary inside one UTF-8 character: half a character left
@@ -40,6 +49,11 @@
   another release's folder. It looked in the current folder first, so there it ran the other release's kernels, or
   stopped at the start. Now its own folder comes first and the current folder last; `--kernels` and `--webui` are used
   as given.
+- **Coding tasks a contributor's card can answer: `task_gen` and `task_run` in both packages** (docs/task-tests.md).
+  `task_gen` writes 60 small C++ changes that each go through several files, the same on every computer; `task_run`
+  asks a running server and saves the answers as text. Neither builds or runs what the model wrote: that is done on
+  our side, in a closed box (`bench/task_score.sh`). Checked without a model: all 60 reference solutions pass and all
+  60 unchanged projects fail. No model has been asked yet.
 
 ## 2026-12-13 (unreleased)
 
@@ -474,7 +488,6 @@
   were printed only after `--bench-pp`'s tg run; `runz <model> "<prompt>" --n N` printed none of them. Now it prints
   the same lines after its "generation:" line. (The line on the GPU's idle time after waits goes to stderr at exit,
   as before.)
-
 
 - **The server: sampled JSON output faster again (#151).** Since `json_object` / `json_schema`
   output began with the model's own draw, every sampled token read the whole logits row (248,320 values) and ran the
@@ -6008,7 +6021,6 @@ iGPU path is bit-identical to the build before (4B and 27B, `--dump-logits`, eve
 - Checked: logits identical bit for bit before and after on Qwen3.5 4B, Gemma 4 E4B and Qwen3.8 27B, and the 4B over
   2 GPUs (`ARC_TP_SIM=1`).
 
-
 ## 2026-11-17: L1 column sharing for the Arc 140T's prompt GEMM, its full form (opt-in)
 
 (Release 2026.11.17.02 carried a first form of these two switches on 8 lanes, the section below; this one replaces
@@ -9524,7 +9536,6 @@ b3da0bf by default; f16 fallback equal to f32; the server's wait fault, OOM fall
   and 27B come with their image projectors now; `35b` is Unsloth's UD-IQ4_XS (MTP, images, no conversion) and
   `35b-gsq` the converted 2-bit file (the one step that still needs Python).
 
-
 ## 2026-10-29: the data folder is %USERPROFILE%\.arcinferzero; Qwen3-ASR keeps the language; Flash Next images
 
 - The data folder (kernel cache, model packages and expert files, caches, logs, settings, chats, transcripts,
@@ -10402,7 +10413,6 @@ fixed (docs/self-audit-2026-10-28.md, "All sources"):
   together, as llama-server's does (Studio keeps the timings only from a chunk with usage, so it showed no token
   statistics), and `/v1/models` gives the served window as llama-server's `meta.n_ctx` (plus `max_model_len`), which
   Studio reads for the context size.
-
 
 - **Talk** (web UI, Gemma 4 E4B / 12B): an always-open microphone with speech detection, each utterance sent as
   audio to the model, the answer read aloud sentence by sentence while it streams (browser speech synthesis, voice

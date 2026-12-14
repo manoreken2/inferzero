@@ -1,9 +1,12 @@
-// Checks the streaming of tool calls (chat::partial_tool_calls, gemma4::partial_tool_calls) against the parsers of
-// whole responses: for every prefix of a response, each call's streamed arguments must be a prefix of its final
-// arguments, end on a whole UTF-8 character and only grow; the final arguments must be valid JSON equal to
-// parse_tool_calls' (with a repeated key read as JSON readers do: the last value counts).
+// Checks the streaming of tool calls (chat::partial_tool_calls, gemma4::partial_tool_calls, Inkling's parser) against
+// the parsers of whole responses: for every prefix of a response, each call's streamed arguments must be a prefix of
+// its final arguments, end on a whole UTF-8 character and only grow; the final arguments must be valid JSON equal to
+// parse_tool_calls' (with a repeated key read as JSON readers do: the last value counts). Then the reasoning and
+// content of every parser, fed a byte at a time: each piece whole UTF-8 characters, all of them the whole response's.
 // usage: tool_stream_test [fuzz iterations]
 #include "../src/chat_gemma4.h"
+#include "../src/chat_inkling.h"
+#include "../src/log.h"
 #include <cstdio>
 #include <random>
 
@@ -179,7 +182,8 @@ int main(int argc, char** argv) {
       Json args;
       if (fin.size() != 1 || !Json::try_parse(fin[0].args, args)) { fail("Pi tool: final arguments", t, t.size(), fin.empty() ? "none" : fin[0].args); continue; }
       const Json& types = pi[(int)c]["p"];
-      for (const auto& [k, v] : dedupe(args).entries()) {
+      const Json last = dedupe(args);  // (kept: entries() points into it)
+      for (const auto& [k, v] : last.entries()) {
         const std::string ty = types[k].str();
         const bool good = ty == "string" ? v.is_string() : ty == "number" ? v.is_number() : ty == "boolean" ? v.is_bool() : ty == "array" ? v.is_array() : false;
         if (!good) fail(("Pi tool " + fin[0].name + ": type of " + k).c_str(), t, t.size(), v.dump() + " is not a " + ty);
@@ -217,22 +221,61 @@ int main(int argc, char** argv) {
     else check(t, qp, qw);
   }
 
-  // reasoning / content deltas, text fed byte by byte (characters split over tokens): every delta must end on a
-  // whole UTF-8 character
-  auto check_deltas = [](chat::OutputParserBase& p, const std::string& text) {
-    std::string dr, dc, all;
+  // Inkling 2: a call comes whole once its message ends
+  inkling::OutputParser ip;
+  const std::string ink = "<|message_model|><|content_thinking|>\xE8\x80\x83\xE3\x81\x88\xE3\x82\x8B \xE2\x98\x95"
+                          "<|end_message|><|message_model|><|content_text|>\xE3\x81\x93\xE3\x82\x93 caf\xC3\xA9 "
+                          "\xF0\x9F\x98\x80.<|end_message|>";
+  const std::string ink_call = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{"
+                               "\"content\":\"\xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80\",\"path\":\"a\"}}"
+                               "<|end_message|>";
+  check(ink + ink_call, [&](const std::string& t, bool f) { return ip.partial_tool_calls(t, f); },
+        [&](const std::string& t) { return ip.tool_calls(t); });
+
+  // reasoning / content deltas, text fed byte by byte (characters split over tokens; Inkling's markers whole, each is
+  // one token): every delta must be whole UTF-8 characters, and together they must be the whole response's parts (but
+  // for spaces and line breaks at the ends: the line break before <tool_call> is sent before the tag is seen).
+  // cut: the response stops inside a character, whose bytes are not sent
+  auto check_deltas = [](chat::OutputParserBase& p, const std::string& text, bool markers = false, size_t cut = 0) {
+    std::string dr, dc, r, c;
     for (size_t n = 1; n <= text.size(); ++n) {
+      const size_t open = text.rfind("<|", n - 1);
+      if (markers && n < text.size() && open != std::string::npos && text.find("|>", open) + 2 > n) continue;
       p.update(text.substr(0, n), n == text.size(), dr, dc);
       for (const std::string* d : {&dr, &dc})
-        if (chat::utf8_end(*d, 0, d->size()) != d->size()) fail("delta splits a UTF-8 character", text, n, *d);
-      all += dr + dc;
+        if (!d->empty() && (chat::utf8_end(*d, 0, d->size()) != d->size() || ((unsigned char)(*d)[0] & 0xC0) == 0x80))
+          fail("delta splits a UTF-8 character", text, n, *d);
+      r += dr;
+      c += dc;
     }
-    if (all.find("\xE2\x98\x95") == std::string::npos) fail("delta text lost a character", text, text.size(), all);
+    const std::string whole = text.substr(0, text.size() - cut);
+    if (chat::trim(r) != chat::trim(p.reasoning_text(whole))) fail("streamed reasoning", text, text.size(), r);
+    if (chat::trim(c) != chat::trim(p.content_text(whole))) fail("streamed content", text, text.size(), c);
   };
-  chat::OutputParser qd(true, tools);
-  check_deltas(qd, "caf\xC3\xA9 \xE2\x98\x95 \xF0\x9F\x98\x80</think>\n\nAnswer \xE2\x80\x94 na\xC3\xAFve \xE2\x98\x95.");
-  gemma4::OutputParser gd;
-  check_deltas(gd, "<|channel>thought\nthinking \xE2\x98\x95<channel|>Answer \xE2\x80\x94 \xF0\x9F\x98\x80 \xE2\x98\x95");
+  const std::string qwen_text =
+      "caf\xC3\xA9 \xE2\x98\x95 \xF0\x9F\x98\x80</think>\n\nAnswer \xE2\x80\x94 na\xC3\xAFve \xE2\x98\x95.";
+  for (const std::string& t : {qwen_text, qwen_text + "\n\n" + qwen[0]}) {
+    chat::OutputParser p(true, tools);
+    check_deltas(p, t);
+  }
+  const std::string gemma_text =
+      "<|channel>thought\nthinking \xE2\x98\x95<channel|>Answer \xE2\x80\x94 \xF0\x9F\x98\x80 \xE2\x98\x95";
+  for (const std::string& t : {gemma_text, gemma_text + gemma[0]}) {
+    gemma4::OutputParser p;
+    check_deltas(p, t);
+  }
+  for (const std::string& t : {ink, ink + ink_call}) {
+    inkling::OutputParser p;
+    check_deltas(p, t, true);
+  }
+  {
+    chat::OutputParser q(true, tools);
+    check_deltas(q, qwen_text + " \xE4\xB8", false, 2);
+    gemma4::OutputParser g;
+    check_deltas(g, gemma_text + " \xE4\xB8", false, 2);
+    inkling::OutputParser k;
+    check_deltas(k, "<|message_model|><|content_text|>\xE3\x81\x93 \xE4\xB8", true, 2);
+  }
 
   // the parser wrappers: Qwen calls only after the reasoning, Gemma anywhere
   chat::OutputParser qparser(true, tools);

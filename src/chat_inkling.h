@@ -253,16 +253,14 @@ inline Parsed parse(const std::string& s, bool final = true) {
 }
 
 // The server's parser (chat::OutputParserBase) over parse(): the stream sends each part's new end. The format's
-// markers are single tokens, so no text is held back for a marker still being written; a tool call comes whole
-// once its message ends.
+// markers are single tokens, so no text is held back for a marker still being written; a character split over tokens
+// waits for its last byte; a tool call comes whole once its message ends.
 class OutputParser : public chat::OutputParserBase {
  public:
   void update(const std::string& text, bool final, std::string& d_reason, std::string& d_content) override {
     const Parsed p = parse(text, final);
-    d_reason = p.reasoning.size() > sent_r_ ? p.reasoning.substr(sent_r_) : std::string();
-    d_content = p.content.size() > sent_c_ ? p.content.substr(sent_c_) : std::string();
-    sent_r_ = std::max(sent_r_, p.reasoning.size());
-    sent_c_ = std::max(sent_c_, p.content.size());
+    d_reason = chat::new_end(p.reasoning, sent_r_);
+    d_content = chat::new_end(p.content, sent_c_);
   }
   std::string reasoning_text(const std::string& text) const override { return parse(text).reasoning; }
   std::string content_text(const std::string& text) const override { return parse(text).content; }
