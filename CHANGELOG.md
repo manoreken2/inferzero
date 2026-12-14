@@ -2,6 +2,14 @@
 
 ## 2026-12-14, after 2026.12.14.01 (unreleased)
 
+- **Streaming answers no longer split a character in half** (`tools/server_chat.h`). The server sends one SSE delta
+  per token, and a byte-level vocabulary can put a token boundary inside one UTF-8 character: half a character left
+  in one event and its rest arrived in the next, and a client that decodes each event on its own shows a broken
+  character there. A user's Japanese answers broke the same way every time (2026-12-14): the characters whose
+  tokens end mid-character, e.g. the "pa" of one word cut after the bytes `E3 83`. A delta's last bytes are now held
+  back while they are the start of a character and sent with the delta that closes it; the last delta sends what is
+  left. Tool-call arguments that stream as they grow keep the same rule. The answer's bytes do not change, only
+  where one delta ends and the next begins.
 - **Drafting finds its next word faster on the CPU**, the same output. After each draft the CPU searches the model's
   whole vocabulary (248,320 values for Qwen4); that search now uses the CPU's vector instructions everywhere. On the
   Core Ultra 5 125H laptop with Windows, Qwen4 with `--mtp`: a drafted step about 1 % faster on code and 0.5 % on a

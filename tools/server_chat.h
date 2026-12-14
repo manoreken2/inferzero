@@ -702,6 +702,20 @@
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
     std::string text, dr, dc;
+    std::string hold_r, hold_c;  // (a delta's last bytes when they are half a UTF-8 character: held for the next one)
+    // the bytes at the end of s that started a UTF-8 sequence none of us has finished yet (0: s ends whole).
+    // Half a character must never leave in an SSE delta: a client that decodes each event on its own turns the
+    // missing continuation bytes into a broken one (measured 2026-12-14: DeepSeek's vocabulary splits some Japanese
+    // characters over two tokens, and the users saw those characters always garbled, the others never).
+    auto open_tail = [](const std::string& s) {
+      for (size_t k = 1; k <= 3 && k <= s.size(); ++k) {
+        const unsigned char c = (unsigned char)s[s.size() - k];
+        if ((c & 0xC0) == 0x80) continue;  // (a continuation byte: the sequence began further back)
+        const size_t need = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;  // (continuation bytes it wants)
+        return k > need ? (size_t)0 : k;  // (every byte there: clean; else these k bytes are half a character)
+      }
+      return (size_t)0;  // (three continuation bytes and no start: broken input, send it as it is)
+    };
     std::string finish = "length";
     if (getenv("ARC_PROF_REQ")) eng_.profile = true;  // (the generation's kernels; printed after the request)
     const auto t_gen = clk::now();
@@ -770,9 +784,16 @@
           zlog::eprintf("[%s] tool call %zu: streamed arguments diverged\n", id.c_str(), k);
           continue;
         }
+        std::string ad = a.substr(tc_sent[k].size());
+        // (the same rule as the text deltas: arguments that stream as they grow must not end half a character;
+        //  the held bytes go with the next piece, and a finished call's arguments are whole so nothing is held)
+        if (!fin) {
+          if (const size_t kh = open_tail(ad)) ad.resize(ad.size() - kh);
+          if (ad.empty() && !first) continue;
+        }
         Json fn = Json::object();
         if (first) fn.set("name", pcs[k].name);
-        fn.set("arguments", a.substr(tc_sent[k].size()));
+        fn.set("arguments", ad);
         Json tc = Json::object();
         tc.set("index", (int)k);
         if (first) {
@@ -780,7 +801,7 @@
           tc.set("type", "function");
         }
         tc.set("function", fn);
-        tc_sent[k] = a;
+        tc_sent[k].append(ad);  // (not the whole a: the held bytes go with the next piece, see open_tail)
         Json calls = Json::array();
         calls.push(tc);
         Json d = Json::object();
@@ -1119,6 +1140,12 @@
       if (stream) {  // (held back: a possible beginning of a stop string, which a later token may complete)
         const std::string shown = hit_stop ? text : before_stops(text);
         parser.update(shown, false, dr, dc);
+        // (a delta ends at a character boundary: the bytes of a character the tokens split stay in hold_r / hold_c
+        //  until its last byte arrived, and go with the delta that closes it)
+        dr = hold_r + dr, hold_r.clear();
+        dc = hold_c + dc, hold_c.clear();
+        if (const size_t k = open_tail(dr)) { hold_r = dr.substr(dr.size() - k); dr.resize(dr.size() - k); }
+        if (const size_t k = open_tail(dc)) { hold_c = dc.substr(dc.size() - k); dc.resize(dc.size() - k); }
         if (!send_delta(dr, dc) || !send_tool_deltas(shown, false)) gone = true;
       }
       if (hit_stop) { finish = "stop"; break; }
@@ -1208,7 +1235,8 @@
     }
     if (stream) {
       parser.update(text, true, dr, dc);
-      send_delta(dr, dc);
+      send_delta(hold_r + dr, hold_c + dc);  // (the last delta takes whatever was held: the answer is complete now)
+      hold_r.clear(), hold_c.clear();
       send_tool_deltas(text, true);
     }
     const auto calls = parser.tool_calls(text);
