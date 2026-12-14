@@ -8,17 +8,19 @@
 - **Fixed: Inkling 2's streamed answers broke characters outside the English alphabet** (Japanese, Chinese, emoji and
   some accented letters), where the model writes one character in several tokens: each part was sent as it came. The
   server now waits for the whole character, as it does for the other models. Answers that are not streamed were right.
+- **Fixed: DeepSeek-V4.1's streamed answers broke the same way** (the user, 2026-12-14, found on a chat screen). The
+  model's own parser (`src/chat_deepseek.h`) copied the generic parser's slicing but dropped its whole-character rule
+  (`chat::utf8_end`), so a character written over two tokens left half of it in one SSE delta and its rest in the next:
+  a Japanese answer lost the same few characters every time (a "pa" cut after the bytes `E3 83`), 24-64 events in a
+  few hundred per answer; the generic parser's models (Qwen, Gemma) never broke, nor did any streamed answer of the
+  release builds, which parse DeepSeek with the generic parser. The parser keeps half a character for the token that
+  closes it, like the generic one; the server additionally holds a delta that would end mid-character as a last
+  defence, and streamed tool-call arguments keep the same rule. Measured on the model at four GPUs: 0 events end
+  mid-character (a strict decoder over the raw stream), and the streamed answer equals the non-streamed one byte for
+  byte at temperature 0. Answers that are not streamed were right.
 
 ## 2026-12-14: released as 2026.12.14.02
 
-- **Streaming answers no longer split a character in half** (`tools/server_chat.h`). The server sends one SSE delta
-  per token, and a byte-level vocabulary can put a token boundary inside one UTF-8 character: half a character left
-  in one event and its rest arrived in the next, and a client that decodes each event on its own shows a broken
-  character there. A user's Japanese answers broke the same way every time (2026-12-14): the characters whose
-  tokens end mid-character, e.g. the "pa" of one word cut after the bytes `E3 83`. A delta's last bytes are now held
-  back while they are the start of a character and sent with the delta that closes it; the last delta sends what is
-  left. Tool-call arguments that stream as they grow keep the same rule. The answer's bytes do not change, only
-  where one delta ends and the next begins.
 - **Drafting finds its next word faster on the CPU**, the same output. After each draft the CPU searches the model's
   whole vocabulary (248,320 values for Qwen4); that search now uses the CPU's vector instructions everywhere. On the
   Core Ultra 5 125H laptop with Windows, Qwen4 with `--mtp`: a drafted step about 1 % faster on code and 0.5 % on a

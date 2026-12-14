@@ -578,8 +578,11 @@ class OutputParser : public chat::OutputParserBase {
   }
   static void emit(const std::string& text, size_t& from, size_t to, std::string& out) {
     if (to <= from) return;
-    out += text.substr(from, to - from);
-    from = to;
+    // do not split a UTF-8 sequence, also not one whose last bytes are still to come (a character split over tokens)
+    const size_t t = chat::utf8_end(text, from, to);
+    if (t <= from) return;  // (the slice holds only the start of a character: it waits for the token that closes it)
+    out += text.substr(from, t - from);
+    from = t;
   }
   bool in_reasoning_, in_reasoning_start_;
   size_t reason_end_ = 0, content_start_ = std::string::npos, content_end_ = 0;

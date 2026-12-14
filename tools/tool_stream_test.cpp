@@ -4,6 +4,7 @@
 // parse_tool_calls' (with a repeated key read as JSON readers do: the last value counts). Then the reasoning and
 // content of every parser, fed a byte at a time: each piece whole UTF-8 characters, all of them the whole response's.
 // usage: tool_stream_test [fuzz iterations]
+#include "../src/chat_deepseek.h"
 #include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"
 #include "../src/log.h"
@@ -232,6 +233,16 @@ int main(int argc, char** argv) {
   check(ink + ink_call, [&](const std::string& t, bool f) { return ip.partial_tool_calls(t, f); },
         [&](const std::string& t) { return ip.tool_calls(t); });
 
+  // DeepSeek-V4.1: a call comes whole at its closing invoke tag. Its markers are several tokens, but a marker's bytes
+  // arrive as any other text here (byte by byte): the parser holds back a partial marker, which is the model's worst case
+  dschat::OutputParser dp(true);
+  const std::string ds_text = "Think \xE6\x97\xA5\xE6\x9C\xAC \xE2\x98\x95</think>\n\nAnswer \xE3\x81\x93\xE3\x82\x93 caf\xC3\xA9 \xF0\x9F\x98\x80.";
+  const std::string ds_call = "\n" + dschat::kCallsOpen + "\n" + dschat::kInvokeOpen + "write\">\n" +
+                              dschat::kParamOpen + "content\" string=\"true\">\xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80</" +
+                              dschat::kDsmlBar + " parameter>\n</" + dschat::kDsmlBar + " invoke>\n";
+  check(ds_text + ds_call, [&](const std::string& t, bool f) { return dp.partial_tool_calls(t, f); },
+        [&](const std::string& t) { return dp.tool_calls(t); });
+
   // reasoning / content deltas, text fed byte by byte (characters split over tokens; Inkling's markers whole, each is
   // one token): every delta must be whole UTF-8 characters, and together they must be the whole response's parts (but
   // for spaces and line breaks at the ends: the line break before <tool_call> is sent before the tag is seen).
@@ -275,6 +286,16 @@ int main(int argc, char** argv) {
     check_deltas(g, gemma_text + " \xE4\xB8", false, 2);
     inkling::OutputParser k;
     check_deltas(k, "<|message_model|><|content_text|>\xE3\x81\x93 \xE4\xB8", true, 2);
+  }
+  // DeepSeek-V4.1: the think close and the DSML markers are several tokens and held back while partial, exactly
+  // same rule as the generic parser: feeding byte by byte checks the marker holds and whole characters
+  for (const std::string& t : {ds_text, ds_text + ds_call}) {
+    dschat::OutputParser p(true);
+    check_deltas(p, t);
+  }
+  {
+    dschat::OutputParser d(true);
+    check_deltas(d, ds_text + " \xE4\xB8", false, 2);
   }
 
   // the parser wrappers: Qwen calls only after the reasoning, Gemma anywhere

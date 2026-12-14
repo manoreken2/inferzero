@@ -80,18 +80,24 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-14, streaming deltas keep whole characters (`tools/server_chat.h`)** (the user's Japanese through an
-  OpenAI client, 4x Pro B60, Windows):
-  - Before: one SSE delta per token could end inside a UTF-8 character - DeepSeek-V4.1's vocabulary cuts "pa"
-    (`E3 83 91`) after the first two bytes of a token (id 10230) and "te" after token 73892 - and `escape()`
-    (`src/json.h`) sends those bytes verbatim, so a client decoding each event on its own showed a broken character
-    at every split. The tokenizer itself is byte-exact: all 129,280 token strings checked, round trips exact.
-    After: `open_tail` finds an unfinished sequence at a delta's end, the bytes wait in `hold_r` / `hold_c` for the
-    delta that closes the character, and the final delta flushes; streamed arguments advance `tc_sent` by what was
-    sent, not by the whole string. The answer's bytes are unchanged.
-  - Measured with a decoder that accepts only whole UTF-8 per event, seven Japanese words at temperature 0
-    (DeepSeek-V4.1 Q8_K_XL): 254 events, 0 ending mid-character, no replacement characters; streamed content equals
-    the non-streamed answer (31 characters, byte for byte); a tool call streams and parses as before.
+- **2026-12-14, DeepSeek-V4.1's streamed answers keep whole characters (`src/chat_deepseek.h`, `tools/server_chat.h`)**
+  (the user's Japanese through an OpenAI client, 4x Pro B60, Windows):
+  - Before: DeepSeek's own parser sliced the answer at token ends with a plain `substr`, without the generic parser's
+    whole-character rule (`chat::utf8_end`, `src/chat.h`), and `escape()` (`src/json.h`) sends every byte `>= 0x20`
+    verbatim - so a delta ended inside a UTF-8 character and a client decoding each event on its own showed a broken
+    character there. DeepSeek's vocabulary splits some characters over tokens ("pa" `E3 83 91` after token id 10230,
+    "te" after 73892; the tokenizer itself is byte-exact - all 129,280 token strings checked, round trips exact).
+    A/B on the same prompt set (seven Japanese requests, temperature 0 / 0.7): the branch cut 24-64 events out of
+    ~700 per answer (5 runs, 3,000 events, 260 broken); the release builds cut 0 of 8,709 - they parse DeepSeek with
+    the generic parser, which holds a half character since upstream fix 0ce7db4c gave Inkling the same rule.
+  - After: the parser's `emit()` clamps at `chat::utf8_end` like the generic one's; the server additionally holds a
+    delta's unfinished last bytes (`open_tail`, `hold_r` / `hold_c`) as a last defence and flushes in the final delta;
+    streamed arguments advance `tc_sent` by what was sent, not by the whole string. The answer's bytes are unchanged.
+  - Measured with a decoder that accepts only whole UTF-8 per event (DeepSeek-V4.1 Q8_K_XL): seven Japanese words at
+    temperature 0 -> 254 events, 0 ending mid-character, no replacement characters; streamed content equals the
+    non-streamed answer (31 characters, byte for byte); a tool call streams and parses as before. The parser is in
+    `tools/tool_stream_test.cpp`: its answers fed a byte at a time, every delta whole characters, the tool call
+    checked per prefix.
 
 - **2026-12-14, the host's searches through a logits row vectorized (`src/logits_scan.h`: `first_max`, `exp_sum`,
   `top_k`; from metalchef1's B60 runs, #121)** (`zero/engine_drafters.h`, `zero/engine_dspark.h`, `zero/runz.cpp`,
