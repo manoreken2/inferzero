@@ -70,7 +70,8 @@ runz and the other tools print as before, byte for byte: the bench scripts parse
   ([options.md](options.md)): `options: CPU experts: off; Copy drafting; Resident weights (12)`, or `none (the
   defaults)`. It names an env option whose variable is set and a flag option on the command line, however they were
   chosen (a launcher, `zero-server -Opt`, Docker's `OPTIONS`, by hand). A value the catalog doesn't name shows as
-  `(NAME=value)`.
+  `(NAME=value)`. Flags outside the catalog that change what a model answers are named too, such as
+  `f32 attention (--attn-f32)` or `Prompt chunk (--chunk 2048)`; `--think-budget` isn't: the launchers always pass it.
 - **GPU line:** after the NPU and speech to text have started (its probe would hide the NPU from them).
 
 **At each model load:**

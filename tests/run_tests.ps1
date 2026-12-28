@@ -202,6 +202,7 @@ if ((Get-Command git -ErrorAction Ignore) -and (git rev-parse -q --verify origin
 Unit "HTTP parser (malformed requests)" .\bin\test_http.exe @() "test_http: all passed"
 Unit "API compatibility" .\bin\test_api_compat.exe @() "all passed"
 Unit "web tools (HTML to text, result parsing, address filter)" .\bin\test_web_tools.exe @() "test_web_tools: all passed"
+Unit "web download (names, limits, the file store)" .\bin\test_web_download.exe @() "test_web_download: all passed"
 if (Test-Path .\bin\test_chat_store.exe) { Unit "chat folders and the terminal tool" .\bin\test_chat_store.exe @() "test_chat_store: all passed" }
 if (Test-Path .\bin\test_doc_read.exe) { Unit "reading DOCX / PDF, outline, search" .\bin\test_doc_read.exe @() "test_doc_read: all passed" }
 if (Test-Path .\bin\test_office.exe) { Unit "Excel XLSX read and written, PowerPoint, CSV" .\bin\test_office.exe @() "test_office: all passed" }
@@ -225,6 +226,9 @@ if (Test-Path .\bin\test_json.exe) { Unit "JSON parser and schema checks (number
 if (Test-Path .\bin\test_cpu_kquants.exe) { Unit "CPU experts' K-quant dot products (ARC_XCPU) against dequant_row" .\bin\test_cpu_kquants.exe @() "test_cpu_kquants: all passed" }
 if (Test-Path .\bin\test_sampler.exe) { Unit "sampler" .\bin\test_sampler.exe @() "ALL OK" }
 if (Test-Path .\bin\test_logits_scan.exe) { Unit "logits rows in AVX2" .\bin\test_logits_scan.exe @() "ALL OK" }
+if (Test-Path .\bin\test_mtp_generation.exe) {
+  Unit "runz's MTP generation loop" .\bin\test_mtp_generation.exe @() "test_mtp_generation: all passed"
+}
 Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
 # (it needs a model's vocabulary: the 4B's, 40 steps a call, ~4 min on the laptop; 400, the PR's full run, ~30 min)
 if (-not $Model4B) { Skip "tool constraint memo (same verdicts)" "no -Model4B (its vocabulary)" }
@@ -259,6 +263,11 @@ elseif (Test-Path .\bin\test_fa.exe) { Unit "float attention kernels (zero)" .\b
 # MoE routing kernels (softmax) vs a CPU computation (uses the GPU)
 if ($SkipGpu) { Skip "MoE routing kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_route.exe) { Unit "MoE routing kernels (zero)" .\bin\test_route.exe @() "test_route: all passed" }
+# Inkling 2's prompt attention (ink_attn_pp, ink_attn_pt) at its edges vs a CPU computation in double (uses the GPU)
+if ($SkipGpu) { Skip "Inkling 2's prompt attention kernels (zero)" "-SkipGpu" }
+elseif (Test-Path .\bin\test_ink_attn.exe) {
+  Unit "Inkling 2's prompt attention kernels (zero)" .\bin\test_ink_attn.exe @() "ALL OK"
+}
 # the spill budget (docs/spills.md): runz --spill-scan of each model in tests\spill_budget.txt found in the HF cache, on
 # this GPU; a new spilling form or one that spills more is listed, not failed (-AllowNone: a card
 # with no rows yet passes, its forms printed to add them)

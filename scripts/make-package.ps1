@@ -17,6 +17,7 @@ $exes = @("zero\serverz", "zero\runz", "zero\transcribez", "tools\zero_recorder"
           "zero\event_probe", "bench\replay_probe", "bench\membw_probe", "bench\gemv_grid",
           "bench\gpu_bench",
           "bench\task_gen", "bench\task_run",  # (the task tests contributors run: docs\task-tests.md, 2026-12-14)
+          "bench\pp_kit",  # (new prompt kernels timed on the owners' cards without a model, 2026-12-15)
           "bench\xw_peak", "tools\ref_forward", "tools\gguf_dump", "tools\convert_gsq", "tools\gemm_check")  # (gemm_check: the GEMM layer's check on the user's card, which the contributor kit runs, 2026-12-01; ref_forward: the f32 CPU reference of bench\website_bench.ps1's KL, 2026-11-09; gguf_dump: a model's keys and tensors, for reports; xw_peak: the 140T's XMX GEMM in TOPS, 2026-11-12)
 if (-not $NoBuild) {
   $srcs = @($exes | ForEach-Object { "$_.cpp" })  # (splatted from a variable: @(...) inline is one argument)

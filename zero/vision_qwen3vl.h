@@ -215,8 +215,6 @@ class VisionQwen3VL {
   int cap_ = 0;  // rows the buffers hold
   cl_mem bin_ = nullptr, badd_ = nullptr, bpos_ = nullptr, x_ = nullptr, hn_ = nullptr, h_ = nullptr, o_ = nullptr,
          q_ = nullptr, k_ = nullptr, v_ = nullptr, dummy_ = nullptr;
-  const int vcg_ = getenv("ARC_VCG") ? atoi(getenv("ARC_VCG")) : 1, vwgy_ = getenv("ARC_VWGY") ? atoi(getenv("ARC_VWGY")) : 8;
-  const std::string vgdefs_ = getenv("ARC_VGDEFS") ? getenv("ARC_VGDEFS") : "";
   const int arsg_ = getenv("ARC_ARSG") ? atoi(getenv("ARC_ARSG")) : 4;  // sub-groups (of 8 query rows) per work-group
   const std::string ardefs_ = getenv("ARC_ARDEFS") ? getenv("ARC_ARDEFS") : "";
 
@@ -339,7 +337,11 @@ class VisionQwen3VL {
   void gemm(cl_mem A, int lda, const FW& w, cl_mem C, int ldc, int c_off, bool acc, int M, int n) {
     if (!path_said_) {  // (E0, 2026-11-21: what this encoder's GEMMs run on, said once)
       path_said_ = true;
-      zlog::eprintf("inferzero: the vision encoder (Qwen3-VL): %s\n", w.q8.raw ? (std::string("int8 GEMMs, two passes, on the prompt GEMM (") + e_.gemm_path_name(w.q8.gemm_qtype) + ")").c_str() : "f16 GEMMs (vit_gemm_f16, no XMX)");
+      const std::string path =
+          w.q8.raw ? std::string("int8 GEMMs, two passes, on the prompt GEMM (") +
+                         e_.gemm_path_name(w.q8.gemm_qtype) + ")"
+                   : e_.f16_path_name();
+      zlog::eprintf("inferzero: the vision encoder (Qwen3-VL): %s\n", path.c_str());
     }
     if (w.q8.raw) {  // two int8 passes on the engine's GEMM, rows in equal chunks of at most q2_rows_
       const int nch = (n + q2_rows_ - 1) / q2_rows_, rows = ((n + nch - 1) / nch + 127) / 128 * 128;
@@ -369,18 +371,10 @@ class VisionQwen3VL {
       }
       return;
     }
-    e_.gemm_body(gemm::OpKind::F16, "vit_gemm", gemm::Route::VitF16, [&] {  // (the shared layer, zero/gemm/layer.h)
-      cl_kernel k = kern("vit_gemm_f16", "-cl-intel-256-GRF-per-thread " + vgdefs_);  // (128 registers spill: 2.2x slower)
-      int ld = lda, K = w.K, lc = ldc, co = c_off, ac = acc ? 1 : 0, mv = n;
-      set_args(k, 0, A, ld, w.w, K, C, lc, co, ac, mv);
-      const int vtm = vgdefs_.find("-DVTM=") != std::string::npos ? atoi(vgdefs_.c_str() + vgdefs_.find("-DVTM=") + 6) : 16;
-      const int tiles = M / vtm;
-      int wgy = vwgy_, cg = vcg_;
-      while (tiles % wgy) wgy /= 2;
-      while ((w.N / 16) % cg) cg /= 2;
-      size_t g[2] = {(size_t)w.N, (size_t)tiles}, lw[2] = {(size_t)16 * cg, (size_t)wgy};
-      e_.run("vit_gemm", k, 2, g, lw);
-    });
+    gemm::F16In a;
+    a.A = A, a.lda = lda, a.w = w.w, a.K = w.K, a.N = w.N, a.C = C, a.ldc = ldc, a.c_off = c_off;
+    a.acc = acc, a.M = M, a.n = n;
+    e_.linear_f16("vit_gemm", a);  // (the shared layer's f16 strategy, zero/gemm/strategies/f16.h)
   }
   // LayerNorm of the n valid rows into `out` (f32)
   void ln(cl_mem x, cl_mem w, cl_mem b, int Mp, int n, cl_mem out) {

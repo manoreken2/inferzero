@@ -588,7 +588,9 @@ details[open].think > div { animation: fade-up .2s var(--ease-out); }
             <label class="switch"><input type="checkbox" id="ftools"><span></span></label></div>
           <div class="opt"><div class="lab">Terminal<small>The model may run commands in the chat's terminal (PowerShell on Windows, bash on Linux; the Terminal button above the chat), opening it itself when closed: ask each time, run without asking (the first command of a terminal still asks), or never</small></div>
             <select id="term" aria-label="Terminal"><option value="ask">Ask once per terminal session</option><option value="each">Ask before every command</option><option value="off">Model never</option></select></div>
-          <div class="opt"><div class="lab">Web search<small>The model may search the web and read pages (web_search / web_fetch on this server)</small></div>
+          <div class="opt"><div class="lab">Web search<small>The model may search the web, read pages and
+            download files; each download asks you first
+            (web_search / web_fetch / web_download on this server)</small></div>
             <label class="switch"><input type="checkbox" id="web"><span></span></label></div>
         </div>
         <div class="sec">
@@ -988,7 +990,9 @@ function projSystem(id) {
   return "Project: " + p.name + " (the folder " + p.folder + "). This chat works in it: list_files with scope \"project\" " +
     "lists its files (file_id \"project:...\"), read_file / search_file / digest_file read them, and the terminal starts " +
     "in its folder. create_file writes into this chat's own files; to put a file into the project folder, use run_command " +
-    "(the user allows it). remember keeps notes with this project." + (ins.trim() ? "\nThe project's instructions (" + (p.instructions_file || "AGENTS.md") + "):\n" + ins : "");
+    "(the user allows it)" + ($("web").checked ? "; web_download saves into the project folder" : "") +
+    ". remember keeps notes with this project." +
+    (ins.trim() ? "\nThe project's instructions (" + (p.instructions_file || "AGENTS.md") + "):\n" + ins : "");
 }
 $("tempon").addEventListener("change", () => { $("temp").disabled = $("temp").hidden = !$("tempon").checked; savePrefs(); });
 $("theme").addEventListener("change", () => { applyTheme(); savePrefs(); });
@@ -1851,7 +1855,12 @@ const WEB_TOOLS = [
       "ran. For a page's look, a chart on it, or text web_fetch could not get. 5-15 s.",
     parameters: { type: "object", properties: { url: { type: "string" },
       screen: { type: "integer", description: "0 top (default) .. 5, one screen down each" },
-      offset: { type: "integer" }, links: { type: "boolean" } }, required: ["url"] } } }];
+      offset: { type: "integer" }, links: { type: "boolean" } }, required: ["url"] } } },
+  { type: "function", function: { name: "web_download",
+    description: "Save a file of any type (archive, program, video, data; up to 4 GB) from its direct URL into the " +
+      "chat's folder, or the project's folder in a project. The user allows each download. Then read_file / " +
+      "search_file read it by the file_id returned. Only to read a page or document, use web_fetch.",
+    parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } } }];
 // (the tools' and these texts' words are the prompt of every chat with tools: kept short, 2026-10-28; each rule and
 //  parameter kept, what the system text and a tool's description both said is said once)
 const WEB_SYSTEM = () => "Today is " + new Date().toDateString() + ". For current or specific information: web_search, " +
@@ -2256,6 +2265,7 @@ async function runTool(call, card, signal, job) {
   if (!args) { card.status.textContent = "invalid arguments"; return "error: the arguments are not valid JSON"; }
   if (["list_files", "read_file", "search_file", "create_file", "search_chats", "digest_file"].includes(name)) return runFileTool(name, args, card, signal, job);
   if (name === "run_command") return runTermTool(args, card, signal, job);
+  if (name === "web_download") return runDownload(args, card, signal, job);
   if (name === "remember" || name === "forget") return runMemTool(name, args, card, signal, job?.id || convId);
   if (name === "terminal_panel") return panelTermTool(String(args.action || ""), card, signal, job);
   const mc = mcpCached(job?.id || convId).map.get(name);  // (an MCP server's tool: server__tool)
@@ -2300,12 +2310,67 @@ async function runTool(call, card, signal, job) {
     (j.next_offset ? "\n\n[it goes on: call " + name + " with offset " + j.next_offset + " to read more]" : "");
 }
 
+// web_download (tools/server_download.h): the server reads the link's headers, the user allows it (name, size and
+// where from, in the card), then the file is saved into the chat's or the project's folder, its progress in the card
+async function runDownload(args, card, signal, job) {
+  const chat = job?.id || ensureConv(), pid = projectOf(chat);
+  const body = { url: String(args.url ?? ""), chat_id: chat, ...(pid ? { project_id: pid } : {}) };
+  const post = (b) => fetch("/v1/tools/web_download", { method: "POST", signal,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) });
+  const failed = (m) => { card.status.textContent = "· failed: " + m; return "error: " + m; };
+  const size = (n) => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(2) + " GB" : kb(n);
+  card.status.textContent = "· looking at the link…";
+  let res = await post(body);
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) return failed(j.error?.message || "HTTP " + res.status);
+  termCmd(card.el, j.filename + "  (" + (j.bytes >= 0 ? size(j.bytes) : "size not said, at most 4 GB") +
+    (j.type ? ", " + j.type : "") + ")\nfrom " + j.url + "\ninto " + (j.folder || "this chat's files") +
+    (j.program ? "\nThis is a program or script. It is only saved, not run." : ""));
+  card.status.textContent = "· waiting for you";
+  if (job) { job.asking = true; renderConvs(); }
+  let ok;
+  try { ok = await askRun(card.el, signal, "Download", "Don't download"); }
+  finally { if (job) { job.asking = false; renderConvs(); } }
+  if (!ok) { card.status.textContent = "· not downloaded"; return "error: the user did not allow this download"; }
+  card.status.textContent = "· downloading…";
+  res = await post({ ...body, save: true, filename: j.filename, bytes: j.bytes });
+  if (!res.ok) return failed((await res.json().catch(() => ({}))).error?.message || "HTTP " + res.status);
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = "", f = null, err = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    buf += done ? "\n" : dec.decode(value, { stream: true });
+    const lines = buf.split("\n");
+    buf = lines.pop();
+    for (const l of lines.filter((x) => x.trim())) {
+      const e = JSON.parse(l);
+      if (e.done) f = e.done;
+      else if (e.error) err = e.error;
+      else card.status.textContent = "· " + size(e.got) +
+        (e.bytes > 0 ? " of " + size(e.bytes) + " (" + Math.floor(100 * e.got / e.bytes) + " %)" : "");
+    }
+    if (done) break;
+  }
+  if (!f) return failed(err || "the connection to the server stopped");
+  card.status.textContent = "· saved: " + f.filename + " (" + size(f.bytes) + ")";
+  if (f.object === "file") {
+    card.file(f);
+    job?.made?.push(f);
+    if ($("filespanel").classList.contains("open")) loadFiles();
+    // (an image: shown to a model that sees images after this round of tools, as web_fetch's)
+    if (f.kind === "image" && hasVision && job?.history && f.bytes <= 20 * 2 ** 20)
+      (job.seen ||= []).push({ id: f.file_id, name: f.filename, url: j.url });
+  }
+  return JSON.stringify(f);
+}
 // Run / Don't run under the command in its card (Stop: the answer stops, the command does not count as refused)
-function askRun(d, signal) {
+function askRun(d, signal, yes = "Run", no = "Don't run") {
   return new Promise((done, fail) => {
     const box = document.createElement("div");
     box.className = "ask";
-    box.innerHTML = '<button class="run">Run</button><button class="no">Don\'t run</button>';
+    box.innerHTML = '<button class="run"></button><button class="no"></button>';
+    box.querySelector(".run").textContent = yes;
+    box.querySelector(".no").textContent = no;
     const end = (ok) => { box.remove(); signal?.removeEventListener("abort", stop); done(ok); };
     const stop = () => { box.remove(); fail(new DOMException("stopped", "AbortError")); };
     if (signal?.aborted) return stop();  // (stopped before it was asked: no Run button left waiting)
@@ -3314,7 +3379,7 @@ async function send() {
       takeSteers(job);  // (messages steered meanwhile: read by the model before its next round)
       if (job.seen?.length) {  // (images web_fetch saved: shown to the model as a message of their own, the files by id)
         job.history.push({ role: "user", fetched: true, content: [{ type: "text", text: "[the image" + (job.seen.length > 1 ? "s" : "") +
-          " web_fetch opened: " + job.seen.map((s) => s.name + " (" + s.url + ")").join(", ") + "]" },
+          " opened from the web: " + job.seen.map((s) => s.name + " (" + s.url + ")").join(", ") + "]" },
           ...job.seen.map((s) => ({ type: "file", file: { file_id: s.id, filename: s.name } }))] });
         job.seen = [];
       }
@@ -3463,7 +3528,8 @@ function renderConvs() {
     const day = new Date(c.at || 0);
     d.querySelector(".time").textContent = day.toDateString() === new Date().toDateString() ? hhmm(c.at) : day.toLocaleDateString([], { day: "numeric", month: "short" });
     const job = jobs.get(c.id);
-    d.querySelector(".snip").textContent = job ? (job.asking ? "needs your OK: Run or Don't run" : job.waiting ? "waiting for a free slot…" : "answering…") : c.snippet || "";
+    d.querySelector(".snip").textContent = !job ? c.snippet || "" :
+      job.asking ? "needs your OK" : job.waiting ? "waiting for a free slot…" : "answering…";
     if (job) d.classList.add("busy");
     d.addEventListener("click", (e) => { if (!e.target.closest(".del")) openConv(c.id); });
     d.querySelector(".del").addEventListener("click", () => deleteConv(c));
@@ -3611,8 +3677,11 @@ async function openConv(id) {
         let j = null;
         try { j = JSON.parse(m.content); } catch (e) {}
         if (j && j.object === "file" && j.file_id) { toolCardFile(card, j); files.push(j); }  // (create_file's result: its file card)
+        else if (j && j.object === "project_file")  // (web_download's, in a project)
+          card.querySelector(".st").textContent = "· saved: " + j.filename;
         else if (j && j.exit_code !== undefined) termResult(card, j);    // (run_command's: its exit code and output)
-        else if (/^error: the user did not allow/.test(m.content)) card.querySelector(".st").textContent = "· not run";
+        else if (/^error: the user did not allow/.test(m.content))
+          card.querySelector(".st").textContent = m.name === "web_download" ? "· not downloaded" : "· not run";
       }
     }
   }

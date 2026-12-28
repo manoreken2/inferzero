@@ -124,10 +124,11 @@ class Tokenizer {
       if (i < types.size() && (types[i] == 3 || types[i] == 4)) special[tokens[i]] = (int)i;
       else token_id_[tokens[i]] = (int)i;
     }
-    // (the specials text can name: those starting with '<', by text, and their lengths, longest first; a lookup per
-    //  length at each '<' instead of a scan of the whole list (Gemma 4: thousands of <unusedN>), same longest match)
+    // (the specials text can name: those starting as special_head says, by text, and their lengths, longest first; a
+    //  lookup per length at each such place instead of a scan of the whole list (Gemma 4: thousands of <unusedN>),
+    //  same longest match)
     for (const auto& [s, id] : special)
-      if (!s.empty() && s[0] == '<') {
+      if (special_head(s, 0)) {
         sp_text_.emplace(s, id);
         if (std::find(sp_lens_.begin(), sp_lens_.end(), s.size()) == sp_lens_.end()) sp_lens_.push_back(s.size());
       }
@@ -160,7 +161,7 @@ class Tokenizer {
     if (parse_special) {
       for (size_t i = 0; i < text.size();) {
         size_t len = 0;
-        const int id = text[i] == '<' ? special_at(text, i, len) : -1;
+        const int id = special_head(text, i) ? special_at(text, i, len) : -1;
         if (id >= 0) {
           encode_plain(text.substr(start, i - start), out);
           out.push_back(id);
@@ -174,19 +175,21 @@ class Tokenizer {
     encode_plain(text.substr(start), out);
     return out;
   }
-  // text in which encode() finds no special token: a zero-width space (U+200B) after the '<' of each one written in
+  // text in which encode() finds no special token: a zero-width space (U+200B) after the first sign of each one in
   // it, so that it is read as plain text (a chat message's content: a user's text or a fetched web page cannot forge
   // a turn, a tool response or an image placeholder). Text without one comes back unchanged.
   std::string defuse_specials(const std::string& text) const {
     std::string out;
     size_t start = 0;
     size_t len = 0;
-    for (size_t i = text.find('<'); i != std::string::npos; i = text.find('<', i + 1))
-      if (special_at(text, i, len) >= 0) {
-        out.append(text, start, i + 1 - start);
+    for (size_t i = 0; i < text.size(); ++i) {
+      const size_t h = special_head(text, i);
+      if (h && special_at(text, i, len) >= 0) {
+        out.append(text, start, i + h - start);
         out += "\xE2\x80\x8B";
-        start = i + 1;
+        start = i + h;
       }
+    }
     if (start == 0) return text;
     out.append(text, start, std::string::npos);
     return out;
@@ -474,6 +477,12 @@ class Tokenizer {
   };
   std::unordered_map<std::string, int, SvHash, std::equal_to<>> sp_text_;
   std::vector<size_t> sp_lens_;
+  // how many bytes the sign at text[i] has when a special token can start with it, else 0: '<', and U+FF5C, the bar of
+  // DeepSeek's tool marker (the one token of its format with no '<' of its own)
+  static size_t special_head(const std::string& text, size_t i) {
+    if (text[i] == '<') return 1;
+    return text[i] == '\xEF' && text.compare(i, 3, "\xEF\xBD\x9C") == 0 ? 3 : 0;
+  }
   // the id of the longest special token written at text[i] (its length in len), -1 when none
   int special_at(const std::string& text, size_t i, size_t& len) const {
     for (size_t l : sp_lens_) {

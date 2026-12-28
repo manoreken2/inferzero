@@ -4,6 +4,7 @@
 //   runz model.gguf --bench-pp 2048 [--prof]
 #include "../src/full_speed.h"
 #include "engine.h"  // inferzero (Level Zero)
+#include "mtp_generation.h"
 #include "../src/tokenizer.h"
 #include "../tools/sampler.h"  // (--sample-check: the server's sampler on compacted rows)
 #include <cstdio>
@@ -292,6 +293,24 @@ static std::string prof_bw(Engine& e, const std::string& n, double ms) {
   return b;
 }
 
+// --prof / --prof-gen: the experts' launches by weight type and matrix (Engine::launch_tag), after the table. (A "|"
+// after the name, so the scripts that read the table's rows skip these.)
+static void print_expert_types(Engine& e) {
+  if (e.prof_tags.empty()) return;
+  std::vector<std::pair<double, std::string>> rows;
+  for (auto& [n, p] : e.prof_tags) rows.push_back({p.ms, n});
+  std::sort(rows.rbegin(), rows.rend());
+  printf("The experts by weight type and matrix:\n");
+  for (auto& [ms, n] : rows) {
+    const Engine::PartStat& p = e.prof_tags[n];
+    printf("  %-32s %8.2f ms  (%d launches)", n.c_str(), ms, p.n);
+    if (p.nb == p.n && ms > 0)
+      printf("  %7.1f GB/s  %6.2f TOPS%s", p.bytes / ms / 1e6, e.prof_tag_ops[n] / ms / 1e9,
+             e.prof_tag_x[n] ? " XMX" : "");
+    printf("\n");
+  }
+}
+
 // --prof-gen of a drafted generation: the same launches apart by the part of the step, after the table above, whose
 // rows and names stay as they are. (A row here has a "|" after its name, so the scripts that read the first table skip
 // it.)
@@ -418,11 +437,13 @@ static void print_tp_block_bytes(TpEngine& tp, int gpus) {
 }
 
 // --gpus N --split layer: the model's layers over N GPUs (zero/mgpu/engine_pp.h): the prompt (or --bench-pp N), then
-// greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers
+// greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers. With --mtp, the last stage
+// drafts with its MTP block, every stage verifies the drafts in one pass and rolls its own state back
 static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<double>& shares,
                   const std::vector<int>& toks, int n_gen, int bench_pp, const std::string& dump_logits, bool show,
                   bool prof = false, bool prof_gen = false, bool must_fit = false) {
   PpEngine pp(model, eo, gpus, shares);
+  pp.serve();  // (el drives the split, as the server's engine: its calls run on the earlier stages first)
   Engine& el = pp.last();
   Vocab vocab(el.gguf());
   printf("loaded: %d GPUs by layers, %d layers, n_embd %d, vocab %d | GPU buffers", gpus, el.hp.n_layer, el.hp.n_embd,
@@ -444,14 +465,23 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     for (int i = 0; i < bench_pp; ++i) prompt[i] = 1000 + (i * 7919) % 50000;
   }
   if (prompt.empty()) { zlog::eprintf("no tokens\n"); return 1; }
-  if (bench_pp > 0) pp.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
+  // (the drafting and verification kernels built once before any timed run, as the server's warm-up: the marker
+  //  names the split (every stage's layers and GPU), so a one-GPU run's does not stand for it)
+  if (el.has_mtp) {
+    std::string split_key = "|pp" + std::to_string(pp.stages());
+    for (int r = 0; r < pp.stages(); ++r)
+      split_key += "|" + std::to_string(pp.stage(r).opt.pp_begin) + "-" + std::to_string(pp.stage(r).opt.pp_end) +
+                   "@" + pp.stage(r).gpu_id();
+    el.warm_up_once(prompt[0], false, split_key);
+  }
+  if (bench_pp > 0) el.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
   const int runs = bench_pp > 0 ? 3 : 1;
   std::vector<float> lg;
   for (int r = 0; r < runs; ++r) {
-    if (bench_pp > 0) pp.reset();
+    if (bench_pp > 0) el.reset();
     for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof && !prof_gen && r == runs - 1;
     const auto t0 = std::chrono::steady_clock::now();
-    lg = pp.forward(prompt.data(), (int)prompt.size());
+    lg = el.forward(prompt.data(), (int)prompt.size());
     const double ms = ms_since(t0);
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s%s\n", prompt.size(), r, ms, prompt.size() / ms * 1000.0,
            prof && !prof_gen && r == runs - 1 ? " (profiled)" : "");
@@ -483,15 +513,39 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   if (bench_pp > 0) tok = 1000;
   std::vector<int> gen;
   std::vector<double> step_ms;
+  MtpRunStats mtp_stats;
   const auto t1 = std::chrono::steady_clock::now();
-  for (int i = 0; i < n_gen; ++i) {
-    gen.push_back(tok);
-    if (bench_pp <= 0 && tok == vocab.eos) break;
-    const auto ts = std::chrono::steady_clock::now();
-    const auto& l2 = pp.forward(&tok, 1);
-    step_ms.push_back(ms_since(ts));
-    if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
-    tok = (int)logit_scan::first_max(l2.data(), l2.size());
+  if (el.has_mtp && bench_pp <= 0) {
+    // Speculative decoding over the stages: the last stage drafts alone, one pass of every stage verifies.
+    std::vector<int> hist(prompt.begin(), prompt.end());
+    mtp_stats = run_mtp_generation(
+        gen, tok, n_gen, vocab.eos, (size_t)el.hp.n_vocab, dl,
+        [&](int token, const std::vector<int>& generated) {
+          hist.resize(prompt.size());
+          hist.insert(hist.end(), generated.begin(), generated.end() - 1);
+          MtpPass pass;
+          const auto c0 = std::chrono::steady_clock::now();
+          pass.drafts = el.mtp_draft(token, el.opt.mtp_drafts, &hist);
+          pass.copied = el.last_draft_copy();
+          const auto c1 = std::chrono::steady_clock::now();
+          const std::vector<float>& lv = el.verify(token, pass.drafts);
+          const auto c2 = std::chrono::steady_clock::now();
+          pass.draft_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
+          pass.verify_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
+          pass.logits = &lv;
+          return pass;
+        },
+        [&](int accepted) { el.verify_done(accepted); });
+  } else {
+    for (int i = 0; i < n_gen; ++i) {
+      gen.push_back(tok);
+      if (bench_pp <= 0 && tok == vocab.eos) break;
+      const auto ts = std::chrono::steady_clock::now();
+      const auto& l2 = el.forward(&tok, 1);
+      step_ms.push_back(ms_since(ts));
+      if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
+      tok = (int)logit_scan::first_max(l2.data(), l2.size());
+    }
   }
   if (dl) fclose(dl);
   const double gms = ms_since(t1);
@@ -502,14 +556,30 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     // (the one-GPU path's line, the same count: tests/gemm_golden.ps1 reads it for every path, 2026-11-28)
     printf("generation: %zu tokens in %.1f ms (%.2f t/s)\n", gen.size(), gms, gen.size() / gms * 1000.0);
   }
+  if (mtp_stats.steps) {
+    printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n", mtp_stats.drafted,
+           mtp_stats.accepted, mtp_stats.drafted ? 100.0 * mtp_stats.accepted / mtp_stats.drafted : 0.0,
+           (double)(mtp_stats.steps + mtp_stats.accepted) / mtp_stats.steps, mtp_stats.steps);
+    if (mtp_stats.copy_steps)
+      printf("copy drafting: %d of %d steps, %d drafts, %d accepted (%.1f %%)\n", mtp_stats.copy_steps,
+             mtp_stats.steps, mtp_stats.copy_drafted, mtp_stats.copy_accepted,
+             100.0 * mtp_stats.copy_accepted / std::max(mtp_stats.copy_drafted, 1));
+    printf("MTP time: drafting %.1f ms, verification %.1f ms (%.1f ms a pass), verify_done %.1f ms\n",
+           mtp_stats.draft_ms, mtp_stats.verify_ms, mtp_stats.verify_ms / mtp_stats.steps, mtp_stats.done_ms);
+  }
   if (!step_ms.empty()) {
     std::vector<double> st = step_ms;
     std::sort(st.begin(), st.end());
     printf("tg%zu: %.1f ms  ->  %.2f tokens/s | steps min %.1f, median %.1f ms%s\n", step_ms.size(), gms,
            step_ms.size() / gms * 1000.0, st.front(), st[st.size() / 2], prof_gen ? " (profiled: slower)" : "");
+    if (bench_pp > 0 && el.has_mtp)
+      printf("(tg%zu is plain decoding even with --mtp: MTP's speed comes from a prompt, e.g. "
+             "runz <model> \"<text>\" --gpus %d --split layer --n 256 --mtp)\n", step_ms.size(), gpus);
   }
   if (prof_gen) {
-    const std::string over = "(over " + std::to_string(step_ms.size()) + " generation steps)\n";
+    const std::string over = mtp_stats.steps
+                                 ? "(over " + std::to_string(mtp_stats.steps) + " MTP passes)\n"
+                                 : "(over " + std::to_string(step_ms.size()) + " generation steps)\n";
     stage_tables("generation, stage", over.c_str());
   }
   if (show) printf("----- text -----\n%s\n----------------\n", vocab.decode(gen).c_str());
@@ -859,48 +929,27 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   const auto [w0, n0] = syncs();
   const auto t1 = std::chrono::steady_clock::now();
   if (eo.mtp && tp.mtp_drafting() && bench_pp <= 0) {
-    // speculative decoding with GPU 0's MTP block, as the one-GPU loop (run_main): drafts verified by one pass of every
-    // shard, greedy acceptance on the host, the dump's rows the same as the plain loop's
-    const size_t V = (size_t)tp.vocab();
-    auto argmax_row = [&](const std::vector<float>& l, int r) {
-      return (int)logit_scan::first_max(l.data() + r * V, V);
-    };
+    // Speculative decoding with GPU 0's MTP block, verified by one pass of every shard.
     std::vector<int> hist(prompt.begin(), prompt.end());
-    int steps = 0, accepted = 0, drafted = 0;
-    double draft_ms = 0, done_ms = 0;
     const int nd = std::max(1, tp.shard(0).opt.mtp_drafts);  // (--mtp-drafts, or the count GPU 0 chose for the model)
-    while ((int)gen.size() < n_gen) {
-      gen.push_back(tok);
-      if (tok == vocab.eos || (int)gen.size() >= n_gen) break;
-      hist.resize(prompt.size());
-      hist.insert(hist.end(), gen.begin(), gen.end() - 1);
-      std::vector<int> drafts;
-      bool copied = false;
-      const auto c0 = std::chrono::steady_clock::now();
-      const std::vector<float>& lv = tp.draft_verify(tok, nd, &hist, drafts, copied);
-      draft_ms += ms_since(c0);
-      int acc = 0, next = argmax_row(lv, 0);
-      if (dl) fwrite(lv.data(), sizeof(float), V, dl);
-      bool stop = false;
-      while (acc < (int)drafts.size() && next == drafts[acc]) {
-        gen.push_back(next);
-        ++acc;
-        if (next == vocab.eos || (int)gen.size() >= n_gen) { stop = true; break; }
-        next = argmax_row(lv, acc);
-        if (dl) fwrite(lv.data() + acc * V, sizeof(float), V, dl);
-      }
-      const auto c3 = std::chrono::steady_clock::now();
-      tp.verify_done_all(acc);
-      done_ms += ms_since(c3);
-      ++steps;
-      drafted += (int)drafts.size();
-      accepted += acc;
-      if (stop) break;
-      tok = next;
-    }
-    if (steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n", drafted, accepted,
-                      drafted ? 100.0 * accepted / drafted : 0.0, (double)(steps + accepted) / steps, steps);
-    if (steps) printf("MTP time: drafting and verification %.1f ms, verify_done %.1f ms\n", draft_ms, done_ms);
+    const MtpRunStats stats = run_mtp_generation(
+        gen, tok, n_gen, vocab.eos, (size_t)tp.vocab(), dl,
+        [&](int token, const std::vector<int>& generated) {
+          hist.resize(prompt.size());
+          hist.insert(hist.end(), generated.begin(), generated.end() - 1);
+          MtpPass pass;
+          const auto start = std::chrono::steady_clock::now();
+          const std::vector<float>& logits = tp.draft_verify(token, nd, &hist, pass.drafts, pass.copied);
+          pass.draft_ms = ms_since(start);
+          pass.logits = &logits;
+          return pass;
+        },
+        [&](int accepted) { tp.verify_done_all(accepted); });
+    if (stats.steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n",
+                            stats.drafted, stats.accepted, stats.drafted ? 100.0 * stats.accepted / stats.drafted : 0.0,
+                            (double)(stats.steps + stats.accepted) / stats.steps, stats.steps);
+    if (stats.steps) printf("MTP time: drafting and verification %.1f ms, verify_done %.1f ms\n",
+                            stats.draft_ms + stats.verify_ms, stats.done_ms);
   } else
   for (int i = 0; i < n_gen; ++i) {
     gen.push_back(tok);
@@ -1047,9 +1096,10 @@ static int run_main(int argc, char** argv) {
             "                        DeepSeek-V4.1): the prompt or --bench-pp, then greedy generation (ARC_TP_SIM=1: N\n"
             "                        shards on GPU 0, to test the split)\n"
             "  --split tensor|layer  with --gpus: tensor (the default) splits each layer's matrices over the GPUs, with\n"
-            "                        sums every layer; layer gives each GPU whole layers, one hand-off a token (Qwen's dense\n"
-            "                        models for now, no --mtp yet): no sums, so slow links cost little, but one request\n"
-            "                        runs at about one card's speed. --tensor-split a,b,...: each GPU's share of the layers\n"
+            "                        sums every layer; layer gives each GPU whole layers, one hand-off a token\n"
+            "                        (--mtp drafts on the last stage, all stages verify): no sums, so slow links\n"
+            "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
+            "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
@@ -1367,7 +1417,6 @@ static int run_main(int argc, char** argv) {
   }
   warn_gpu_neighbours();
   if (gpus > 1 && split_mode == "layer") {
-    if (eo.mtp) { zlog::eprintf("--split layer: no --mtp yet (drafting over the stages: QUEUE)\n"); return 1; }
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
                   must_fit);
   }
@@ -2803,55 +2852,43 @@ static int run_main(int argc, char** argv) {
       ln = l, sy = s;
     };
     if (eng.has_mtp) {
-      // speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass
+      // Speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass.
       const size_t V = eng.hp.n_vocab;
-      auto argmax_row = [&](const std::vector<float>& l, int r) {
-        return (int)logit_scan::first_max(l.data() + r * V, V);
-      };
       // (--dump-logits: the prompt's logits, then each verification pass's rows that chose a token: the same rows,
       //  in the same order, as the plain loop below writes, so the two files compare bitwise)
       FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
       struct Close { FILE*& f; ~Close() { if (f) fclose(f); } } close_dl{dl};
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
       std::vector<int> hist(toks.begin(), toks.end());  // (the tokens before `tok`: copy drafting's context, R1)
-      while ((int)gen.size() < n_gen) {
-        gen.push_back(tok);
-        if (tok == vocab.eos || (int)gen.size() >= n_gen) break;
-        const auto c0 = std::chrono::steady_clock::now();
-        uint64_t s_ln = zrt::launch_n, s_sy = zrt::sync_n;
-        hist.resize(toks.size());
-        hist.insert(hist.end(), gen.begin(), gen.end() - 1);
-        const std::vector<int> drafts = eng.mtp_draft(tok, eng.opt.mtp_drafts, &hist);
-        const bool copied = eng.last_draft_copy();
-        const auto c1 = std::chrono::steady_clock::now();
-        sp_add(sp_draft, s_ln, s_sy);
-        const auto& lv = eng.verify(tok, drafts);
-        const auto c2 = std::chrono::steady_clock::now();
-        sp_add(sp_verify, s_ln, s_sy);
-        ++verify_rows[1 + (int)drafts.size()];
-        mtp_draft_ms += std::chrono::duration<double, std::milli>(c1 - c0).count();
-        mtp_verify_ms += std::chrono::duration<double, std::milli>(c2 - c1).count();
-        int acc = 0, next = argmax_row(lv, 0);
-        if (dl) fwrite(lv.data(), sizeof(float), V, dl);
-        bool stop = false;
-        while (acc < (int)drafts.size() && next == drafts[acc]) {
-          gen.push_back(next);
-          ++acc;
-          if (next == vocab.eos || (int)gen.size() >= n_gen) { stop = true; break; }
-          next = argmax_row(lv, acc);
-          if (dl) fwrite(lv.data() + acc * V, sizeof(float), V, dl);
-        }
-        const auto c3 = std::chrono::steady_clock::now();
-        eng.verify_done(acc);
-        mtp_done_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c3).count();
-        sp_add(sp_done, s_ln, s_sy);
-        ++steps;
-        drafted += (int)drafts.size();
-        accepted += acc;
-        if (copied) ++copy_steps, copy_drafted += (int)drafts.size(), copy_accepted += acc;
-        if (stop) break;
-        tok = next;
-      }
+      uint64_t part_ln = 0, part_sy = 0;
+      const MtpRunStats stats = run_mtp_generation(
+          gen, tok, n_gen, vocab.eos, V, dl,
+          [&](int token, const std::vector<int>& generated) {
+            const auto c0 = std::chrono::steady_clock::now();
+            part_ln = zrt::launch_n, part_sy = zrt::sync_n;
+            hist.resize(toks.size());
+            hist.insert(hist.end(), generated.begin(), generated.end() - 1);
+            MtpPass pass;
+            pass.drafts = eng.mtp_draft(token, eng.opt.mtp_drafts, &hist);
+            pass.copied = eng.last_draft_copy();
+            const auto c1 = std::chrono::steady_clock::now();
+            sp_add(sp_draft, part_ln, part_sy);
+            const std::vector<float>& logits = eng.verify(token, pass.drafts);
+            const auto c2 = std::chrono::steady_clock::now();
+            sp_add(sp_verify, part_ln, part_sy);
+            ++verify_rows[1 + (int)pass.drafts.size()];
+            pass.draft_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
+            pass.verify_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
+            pass.logits = &logits;
+            return pass;
+          },
+          [&](int accepted) {
+            eng.verify_done(accepted);
+            sp_add(sp_done, part_ln, part_sy);
+          });
+      steps = stats.steps, accepted = stats.accepted, drafted = stats.drafted;
+      copy_steps = stats.copy_steps, copy_drafted = stats.copy_drafted, copy_accepted = stats.copy_accepted;
+      mtp_draft_ms = stats.draft_ms, mtp_verify_ms = stats.verify_ms, mtp_done_ms = stats.done_ms;
     } else {
       FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
       struct Close { FILE*& f; ~Close() { if (f) fclose(f); } } close_dl{dl};
@@ -2928,7 +2965,9 @@ static int run_main(int argc, char** argv) {
       printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, 100 * ms / total, eng.prof_n[n],
              prof_bw(eng, n, ms).c_str());
     print_grf_names(eng, rows);
+    print_expert_types(eng);
     if (prof_steps) print_draft_parts(eng, prof_steps);
   }
+  eng.placement_recheck("after the generation");  // (ARC_XPLACE=3 only, #125; last, so that no figure counts its reads)
   return 0;
 }

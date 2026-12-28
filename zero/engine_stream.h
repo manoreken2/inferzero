@@ -457,6 +457,7 @@
     zlog::eprintf("inferzero: expert cache %.2f GiB (%.0f %% of %.2f GiB experts, %d slots), staging %.0f MiB, file %s\n",
             xc_->cache_bytes / GiB, 100.0 * xc_->cache_bytes / all, all / GiB, xc_->slots(), xc_->stage_bytes / 1048576.0,
             xc_->st.path.c_str());
+    note_load_memory();
     xcache_placement_check();
   }
   // (2026-11-23, #45: a discrete card nearly full of buffers can get part of a large allocation placed in system memory
@@ -939,11 +940,46 @@
   //  the driver moved to system memory after the load shows here and not at load. menaechus' B580, Inkling 2 Mini with
   //  ARC_GEMM_SHARED=1: decode_w8 / moe_gateup / moe_down 9-40x slower at pp512 with the same kernels and launches, no
   //  warning at load)
+  // (2026-12-16, #125: runz asks again after the generation, and the budget and use Windows gives are printed beside
+  //  the load's: an A770 whose load was fine read its experts slowly within the same run. Read before the checks,
+  //  whose own reads can bring a buffer back to the card)
   void placement_recheck(const char* when) {
     if (xplace_mode() < 3) return;
+    const PlacementMemory m = placement_memory(), &m0 = place_mem0_;
+    const double GiB = 1073741824.0;
+    if (m.ok && m0.ok)
+      zlog::eprintf("inferzero: ARC_XPLACE=3: GPU memory %s (after the load -> now): Windows budget %.2f -> %.2f GiB, "
+                    "in use %.2f -> %.2f GiB; RAM the GPU maps %.2f -> %.2f GiB; allocated by the engine %.2f -> %.2f "
+                    "GiB%s\n", when, m0.budget / GiB, m.budget / GiB, m0.use / GiB, m.use / GiB, m0.mapped / GiB,
+                    m.mapped / GiB, m0.engine / GiB, m.engine / GiB,
+                    m.budget < m.use ? "  <- over the budget"
+                    : m.budget + (1ull << 29) < m0.budget ? "  <- a lower budget" : "");
+    else
+      zlog::eprintf("inferzero: ARC_XPLACE=3: GPU memory %s: no Windows budget for this GPU\n", when);
     zlog::eprintf("inferzero: ARC_XPLACE=3: the buffers' read rates %s\n", when);
     buffers_placement_check();
     xcache_placement_check();
+  }
+  // what Windows says of this GPU's memory: its budget and this process's use of it, the RAM the GPU maps for it, and
+  // what the engine allocated (ARC_XPLACE=3). ok false: no WDDM budget (Linux, an adapter not found)
+  struct PlacementMemory {
+    bool ok = false;
+    uint64_t budget = 0, use = 0, mapped = 0, engine = 0;
+  };
+  PlacementMemory place_mem0_;  // (after the load, note_load_memory)
+  // what placement_recheck compares with, taken before the load's first placement check: its reads of one buffer each
+  // leave the others out of Windows' count until the next pass (the laptop: 18.26 GiB in use before them, 2.47 after)
+  void note_load_memory() {
+    if (xplace_mode() >= 3 && !opt.dry && !place_mem0_.ok) place_mem0_ = placement_memory();
+  }
+  PlacementMemory placement_memory() const {
+    PlacementMemory m;
+    std::string name;
+    uint64_t mapped_budget = 0;
+    m.ok = zrt::video_budget_this(m.budget, m.use, name);
+    if (m.ok) zrt::video_budget_this(mapped_budget, m.mapped, name, true);
+    m.engine = zrt::D().device_bytes;
+    return m;
   }
   // expert cache statistics (empty without streaming)
   std::string expert_stats() const {  // (+ host times, see stream_layer)
@@ -1095,61 +1131,65 @@
       }
       L.router_bf16 = buf(bf.size() * 2, bf.data());
     }
-    const GgufTensor& tg = f_.get(p + "ffn_gate_shexp.weight");
-    const GgufTensor& tu = f_.get(p + "ffn_up_shexp.weight");
     const int Fs = hp.n_ff_shexp, NRP = rgu_rows();
-    if (tg.type == GGML_Q8_0 && tu.type == GGML_Q8_0 && E % 256 == 0 && tg.nelements() == (uint64_t)Fs * E &&
-        tu.nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe)) {
-      // router + shared-expert gate + up rows in one Q8_0 buffer: single tokens run one GEMV over all of them
-      // (Layer::rgu); the three matrices are sub-buffers of it (stored once; their offsets are 512-byte aligned)
-      const size_t rowb = (size_t)E / 32 * 34, sbr = (size_t)E / 256 * raw_padded_sb_bytes(GGML_Q8_0);
-      std::vector<uint8_t> cat((size_t)(NRP + 2 * Fs) * rowb, 0);
-      memcpy(cat.data(), q8.data(), q8.size());
-      memcpy(cat.data() + (size_t)NRP * rowb, tg.data, tg.nbytes);
-      memcpy(cat.data() + (size_t)(NRP + Fs) * rowb, tu.data, tu.nbytes);
-      L.rgu.type = GGML_Q8_0;
-      L.rgu.N = NRP + 2 * Fs;
-      L.rgu.K = E;
-      L.rgu.role = kRoles - 1;
-      L.rgu.raw = upload_padded(GGML_Q8_0, cat.data(), cat.size());
-      L.rgu.host = up_host_;
-      has_rgu_ = true;
-      auto view = [&](int row0, int N, int role) {
-        GpuWeight w;
-        w.type = GGML_Q8_0;
-        w.gemm_qtype = (int)GGML_Q8_0;  // (prompt chunks: decoded just in time, as make_weight does for MoE models)
-        w.N = N;
-        w.K = E;
-        w.role = role;  // (a slot each: kept decoded through a layer-major segment, weight_role)
-        w.host = L.rgu.host;  // (a view of the stack: its memory)
-        stage_need_q_[w.role] = std::max(stage_need_q_[w.role], w8_bytes_q(N, E));
-        stage_need_h_[w.role] = std::max(stage_need_h_[w.role], w8_bytes_h(N, E));
-        if (L.rgu.raw) {  // (+kRawSlack: the GEMV's block reads run past a row's end, up to BBP + 63 bytes for an odd
-                          //  superblock count, as upload_padded allows)
-          cl_buffer_region reg{(size_t)row0 * sbr, (size_t)N * sbr + kRawSlack};
-          // (the 512-byte alignment the comment above promises, checked: table B finding 2, 2026-12-02; the views'
-          //  block reads assume it, and zrt's sub-buffers check only the bounds)
-          if (reg.origin % 512)
-            throw std::runtime_error("layer " + std::to_string(L.il) + ": the router / shared-expert view at row " +
-                                     std::to_string(row0) + " starts at byte " + std::to_string(reg.origin) +
-                                     ", not 512-byte aligned");
-          cl_int err;
-          w.raw = clCreateSubBuffer(L.rgu.raw, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
-          CL_CHECK(err);
-          mems_.push_back(w.raw);
-        }
-        return w;
-      };
-      L.router = view(0, NR, weight_role(p + "ffn_gate_inp.weight"));
-      L.gate_sh = view(NRP, Fs, weight_role(p + "ffn_gate_shexp.weight"));
-      L.up_sh = view(NRP + Fs, Fs, weight_role(p + "ffn_up_shexp.weight"));
-    } else {
+    if (tp_sh_split_ && Fs == 0) {
       L.router = make_weight(GGML_Q8_0, q8.data(), q8.size(), NR, E, weight_role(p + "ffn_gate_inp.weight"));
-      L.gate_sh = load_w_pad(p + "ffn_gate_shexp.weight", Fs);
-      L.up_sh = load_w_pad(p + "ffn_up_shexp.weight", Fs);
+    } else {
+      const GgufTensor& tg = T(p + "ffn_gate_shexp.weight");
+      const GgufTensor& tu = T(p + "ffn_up_shexp.weight");
+      if (tg.type == GGML_Q8_0 && tu.type == GGML_Q8_0 && E % 256 == 0 && tg.nelements() == (uint64_t)Fs * E &&
+          tu.nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe)) {
+        // router + shared-expert gate + up rows in one Q8_0 buffer: single tokens run one GEMV over all of them
+        // (Layer::rgu); the three matrices are sub-buffers of it (stored once; their offsets are 512-byte aligned)
+        const size_t rowb = (size_t)E / 32 * 34, sbr = (size_t)E / 256 * raw_padded_sb_bytes(GGML_Q8_0);
+        std::vector<uint8_t> cat((size_t)(NRP + 2 * Fs) * rowb, 0);
+        memcpy(cat.data(), q8.data(), q8.size());
+        memcpy(cat.data() + (size_t)NRP * rowb, tg.data, tg.nbytes);
+        memcpy(cat.data() + (size_t)(NRP + Fs) * rowb, tu.data, tu.nbytes);
+        L.rgu.type = GGML_Q8_0;
+        L.rgu.N = NRP + 2 * Fs;
+        L.rgu.K = E;
+        L.rgu.role = kRoles - 1;
+        L.rgu.raw = upload_padded(GGML_Q8_0, cat.data(), cat.size());
+        L.rgu.host = up_host_;
+        has_rgu_ = true;
+        auto view = [&](int row0, int N, int role) {
+          GpuWeight w;
+          w.type = GGML_Q8_0;
+          w.gemm_qtype = (int)GGML_Q8_0;  // (prompt chunks: decoded just in time, as make_weight does for MoE models)
+          w.N = N;
+          w.K = E;
+          w.role = role;  // (a slot each: kept decoded through a layer-major segment, weight_role)
+          w.host = L.rgu.host;  // (a view of the stack: its memory)
+          stage_need_q_[w.role] = std::max(stage_need_q_[w.role], w8_bytes_q(N, E));
+          stage_need_h_[w.role] = std::max(stage_need_h_[w.role], w8_bytes_h(N, E));
+          if (L.rgu.raw) {  // (+kRawSlack: the GEMV's block reads run past a row's end, up to BBP + 63 bytes for an odd
+                            //  superblock count, as upload_padded allows)
+            cl_buffer_region reg{(size_t)row0 * sbr, (size_t)N * sbr + kRawSlack};
+            // (the 512-byte alignment the comment above promises, checked: table B finding 2, 2026-12-02; the views'
+            //  block reads assume it, and zrt's sub-buffers check only the bounds)
+            if (reg.origin % 512)
+              throw std::runtime_error("layer " + std::to_string(L.il) + ": the router / shared-expert view at row " +
+                                       std::to_string(row0) + " starts at byte " + std::to_string(reg.origin) +
+                                       ", not 512-byte aligned");
+            cl_int err;
+            w.raw = clCreateSubBuffer(L.rgu.raw, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &reg, &err);
+            CL_CHECK(err);
+            mems_.push_back(w.raw);
+          }
+          return w;
+        };
+        L.router = view(0, NR, weight_role(p + "ffn_gate_inp.weight"));
+        L.gate_sh = view(NRP, Fs, weight_role(p + "ffn_gate_shexp.weight"));
+        L.up_sh = view(NRP + Fs, Fs, weight_role(p + "ffn_up_shexp.weight"));
+      } else {
+        L.router = make_weight(GGML_Q8_0, q8.data(), q8.size(), NR, E, weight_role(p + "ffn_gate_inp.weight"));
+        L.gate_sh = load_w_pad(p + "ffn_gate_shexp.weight", Fs);
+        L.up_sh = load_w_pad(p + "ffn_up_shexp.weight", Fs);
+      }
+      L.down_sh = load_w_pad(p + "ffn_down_shexp.weight", E);
+      if (L.gate_sh.N != Fs || L.down_sh.K != Fs) throw std::runtime_error("unexpected shared expert shape");
     }
-    L.down_sh = load_w_pad(p + "ffn_down_shexp.weight", E);
-    if (L.gate_sh.N != Fs || L.down_sh.K != Fs) throw std::runtime_error("unexpected shared expert shape");
     const char* names[3] = {"gate", "up", "down"};
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
     if (hp.moe_std) {

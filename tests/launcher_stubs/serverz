@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# A stand-in for bin/serverz in tests/test_launcher_run.sh: no GPU, no model read. It writes its arguments to
+# $STUB_DIR/serverz.args, then does what STUB_SERVERZ says:
+#   exitN   exits with code N at once (exit0, exit3, exit4)
+#   wait    writes $STUB_DIR/serverz.up (its pid), then runs until a SIGTERM, which it records in serverz.term
+printf '%s\n' "$@" > "$STUB_DIR/serverz.args"
+case "${STUB_SERVERZ:-exit0}" in
+  wait)
+    trap 'printf "TERM\n" > "$STUB_DIR/serverz.term"; exit 0' TERM
+    printf '%s\n' "$$" > "$STUB_DIR/serverz.up"
+    while :; do sleep 0.1; done;;
+  exit[0-9]*) exit "${STUB_SERVERZ#exit}";;
+  *) printf 'serverz stub: unknown STUB_SERVERZ %s\n' "$STUB_SERVERZ" >&2; exit 99;;
+esac

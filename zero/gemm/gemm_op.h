@@ -43,12 +43,13 @@ enum class Route : int {
   ExpertTile,   // layer_moe, GSQ experts (not moe_std): moe.cl moe_gateup / moe_down over the tiles
   ExpertCpu,    // xcpu_run: expert-cache misses computed by the CPU (ARC_XCPU)
   F32,          // gemv_bf16 / gemv_f32 / hc_gemm_f32 / ink_mm_f32
-  VitF16,       // the vision / audio encoders: ops_vit.cl vit_gemm_f16 on f16 rows
+  VitF16,       // the vision / audio encoders on f16 rows: ops_vit.cl vit_gemm_f16, vit_x.cl vit_gemm_x (XMX)
   // (the attention routes, gemm::AttnRoute's: zero/gemm/attn_plan.h, the Qwen models' attention)
   AttnQ8,       // attn_q8 (ops_attn.cl, DP4a; with Flash Next / Qwen4's sparse masks -DQSA)
   AttnQ8x,      // attn_q8 with attn_x.cl in front: its int8 dot products as DPAS (16-lane XMX)
   AttnPs,       // attn_ps: the head dims split over sub-groups
   AttnFx,       // attn_fx (attn_fx.cl): flash attention on XMX (16-lane XMX)
+  AttnFxq,      // attn_fxq (attn_fxq.cl): attn_fx with the sparse masks of Qwen4 / Flash Next's fast mode (opt-in)
   AttnFa,       // attn_fa: the float attention (Qwen4 / Flash Next precise, -DFA_QSA)
   AttnDec,      // up to 8 rows: attn_decode / attn_split / attn_dsplit + attn_combine
   Count
@@ -75,6 +76,7 @@ inline const char* route_name(Route r) {
     case Route::AttnQ8x: return "attn_q8x";
     case Route::AttnPs: return "attn_ps";
     case Route::AttnFx: return "attn_fx";
+    case Route::AttnFxq: return "attn_fxq";
     case Route::AttnFa: return "attn_fa";
     case Route::AttnDec: return "attn_dec";
     default: return "?";
@@ -107,6 +109,7 @@ struct GemvParams {
   bool grf256 = false;  // the large register file (ARC_GEMV_GRF=256)
   int pf = 0;           // the reads ahead: 0 none, 1 -DGEMV_DB, 2 -DGEMV_PF, 3 -DGEMV_DEEP (gemv_pf_kind)
   bool head = false;    // the output head: its softcap and argmax in the epilogue (-DSOFTCAP, -DHEAD_AMAX), no split-K
+  bool ink_conv = false;  // Inkling 2's attention output: ink_conv1 and its add in the epilogue (-DINK_CONV)
   bool gdn_conv = false;  // a DeltaNet layer's stacked qkvz: gdn_conv and its state update in the epilogue (-DGDN_CONV)
 };
 // 2-8 rows' GEMV (gemv_mt / gemv_mt_v)
@@ -151,6 +154,24 @@ struct F32Params {
   int rt = 1, tt = 1;  // gemv_bf16: rows and tokens a sub-group (-DRT, -DTT)
   int rows = 16;       // hc_gemm_f32: rows a work-group (-DHCF_ROWS, ARC_HCF_ROWS)
   int nb = 1;          // hc_gemm_f32: output columns a work-item (-DHCF_NB, ARC_HCF_NB)
+};
+
+// The f16 strategy's product (design 3.3 `f16_encoder`; zero/gemm/strategies/f16.h), the vision and audio encoders':
+// C[m][c_off + n] (+)= A[m][0..K) . w[n] for the n valid of M padded rows, f32 in and out, the file's f16 weights
+struct F16In {
+  cl_mem A = nullptr;  // the f32 input rows and their stride
+  int lda = 0;
+  cl_mem w = nullptr;  // the f16 rows [N][K]
+  int K = 0, N = 0;
+  cl_mem C = nullptr;  // the output, its row stride and the first column written
+  int ldc = 0, c_off = 0;
+  bool acc = false;    // added to C
+  int M = 0, n = 0;    // the padded rows (a multiple of 16) and the valid ones
+};
+struct F16Params {
+  int lanes = 0;        // 0 vit_gemm_f16; 16 / 8 vit_gemm_x with sub-groups of that many lanes
+  int rows = 16;        // rows a sub-group
+  int wgy = 8;          // row tiles a work-group, halved until it divides theirs
 };
 
 // A MoE layer's experts over one chunk (design-qwen4 item 3, ExpertTiles; zero/gemm/strategies/expert.h): the
@@ -208,6 +229,7 @@ struct Plan {
   GemvMtParams mt;
   TileParams tile;
   F32Params f32;
+  F16Params f16;
   ExpertParams ex;
 };
 
@@ -255,6 +277,7 @@ struct GemmOp {
   void (*body)(void*) = nullptr; // Experts / F32 / F16: today's code for the product, unchanged (Phase 1)
   void* ctx = nullptr;           // its captures
   const F32In* f32 = nullptr;    // F32 on the f32 strategy (no body): its operands
+  const F16In* f16 = nullptr;    // F16 (the f16 strategy): its operands
   const Plan* plan = nullptr;    // Experts: the layer's plan (plan_experts), for the check mode's line
   const std::source_location* from = nullptr;  // the model file's line (ARC_GEMM_PLAN)
 };

@@ -105,6 +105,12 @@ Set now, before any result, against precise mode, for levels 1 and 2 together:
 
 "Flip" is 10 % here as a guess; the control run gives the real number, and the task counts follow from it.
 
+**Measured (2026-12-15, a Pro B60, the first 60 tasks, Qwen4 Q2_K_XL): 23 %.** Precise mode against itself with
+`ARC_HC_W8=0` (the mixers in f32): 51 of 60 answers differ, 7 tasks lost and 7 won, 32 pass in both. (`--chunk 1024`,
+the first control, gave the same 60 answers word for word: no control.) The limits stay; the task counts grow to
+**570** (under 5 points) and **1,600** (under 3 points). Today's fast mode on these 60: 35 pass, 7 lost and 10 won, a
+first look only: a loss of up to ~6 points still fits.
+
 ### A6. The tools
 
 No Python (AGENTS.md). Three small programs, each with one job:

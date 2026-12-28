@@ -1112,7 +1112,8 @@ function Update-FitBar {
   $w8Off = "$(Get-Field 'budget')".Trim().ToLower() -in "off", "0"
   if ($w8Off -and $mm.w8_resident) { $w = [math]::Max([double]0, $w - [double]$mm.w8_resident / $gp) }
   $g = Sel-Group; $enc = $(if ($g -and -not $g.img) { 0 } else { [double]$mm.encoders })  # (Images off: no encoder)
-  $buf = [double]$mm.buffers + $mm.snapshots / $gp + $(if ($gp -gt 1) { 0 } else { [double]$mm.mtp + $enc })  # (a split runs without MTP and images)
+  # (a split: the image encoder whole on GPU 0, the MTP block not counted)
+  $buf = [double]$mm.buffers + $mm.snapshots / $gp + $(if ($gp -gt 1) { 0 } else { [double]$mm.mtp }) + $enc
   if ($g -and $g.draft -eq "dspark" -and $m.dspark -and (Test-Path -LiteralPath $m.dspark)) { $buf += [double](Get-Item -LiteralPath $m.dspark).Length }  # (Inkling 2's DSpark drafter, as zero-server's estimate)
   $wh = Get-Field "whisper"; $as = Get-Field "asr"
   $speech = if ($wh -notin "", "off") { 8GB } elseif ($script:over.ContainsKey("asr") -and $as -notin "", "off") { 3.7GB } else { 0 }

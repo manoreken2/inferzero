@@ -455,7 +455,7 @@
   // (attn_x8, the same flash attention on 8-lane XMX (ARC_ATTN_X8, _WG, _PSH, _LAZY; zero/kernels/attn_x8.cl), was
   //  removed on 2026-11-23: slower on both 8-lane GPUs, the A770 1.4-1.6x, PascalSoftwares' 140T 395 -> 382 tok/s at
   //  4K (#5). 8-lane GPUs keep attn_q8)
-  std::string attnfx_src_, attnfx16_src_;
+  std::string attnfx_src_, attnfxq_src_, attnfx16_src_, vitx_src_;
   cl_kernel k_attn_fx_ = nullptr;
   int fx_nt_ = 0, fx_nh_ = 0;
   bool attnfx_wanted() const {
@@ -533,10 +533,46 @@
     gws[0] = (size_t)(T + tq - 1) / tq * lsz, gws[1] = (size_t)nkv * (hpg / fx_nh_);
     lws[0] = (size_t)lsz, lws[1] = 1;
   }
+  // ---- attn_fxq (2026-12-16; zero/kernels/attn_fxq.cl): attn_fx with QSA's masks, for the prompt chunks of Qwen4 /
+  // Flash Next's fast mode in place of attn_q8 -DQSA. On 16-lane XMX, ARC_ATTN_PLAN=qfx=1 / 0, the default on the
+  // B-series for Qwen4 (ARC_ATTN_XEMU=1: the DPAS emulated on any GPU, tests); not bit-identical, KL-checked on
+  // Qwen4. One layer on a Pro B60 (bench/pp_kit attn, #121): 4K 7.40 -> 3.28 ms, 8K 25.5 -> 12.4. Checked once per
+  // device and form at first use against attn_q8
+  // -DQSA. Returns its kernel for blocks of qr keys, or nullptr: attn_q8
+  cl_kernel attnfxq_kernel(int qr) {
+    const gemm::AttnPlan& ap = attn_plan();
+    if (!ap.qfx || !((cl_.xmx && !cl_.sg8) || attn_xemu()) || hp.head_dim != 256 || (qr != 2 && qr != 4 && qr != 8))
+      return nullptr;
+    fx_nt_ = ap.fx_nt, fx_nh_ = ap.fx_nh;
+    const std::string defs = attnfxq_defs(qr);
+    static std::mutex mu;
+    static std::map<std::string, double> known;  // (-1: failed)
+    {
+      std::lock_guard<std::mutex> g(mu);
+      auto it = known.find(cl_.device_id + "|" + defs);
+      if (it == known.end()) {
+        const double d = attnfx_check(qr);
+        it = known.emplace(cl_.device_id + "|" + defs, d).first;
+        if (d >= 0)
+          zlog::eprintf("inferzero: sparse prompt attention as flash attention on XMX%s (attn_fxq, %d x 8 tokens x %d "
+                        "heads a work-group; against attn_q8: max difference %.1e of the output range)\n",
+                        attn_xemu() ? " (DPAS emulated: tests)" : "", fx_nt_, fx_nh_, d);
+      }
+      if (it->second < 0) return nullptr;
+    }
+    return kernel("attnfxq", defs, "attn_fxq");
+  }
+  std::string attnfxq_defs(int qr) const {
+    return attnfx_defs() + " -DQR=" + std::to_string(qr) + (attn_xemu() ? " -DATTN_XMX_EMU" : "");
+  }
   // attn_fx against the current attn_q8 (attn_x or the DP4a form: bit-identical to each other) on random data: one KV
   // head and its q heads, two cases (40 tokens at 0 over a 48-slot cache; 45 tokens at 27 over 80 slots: a partial span,
-  // the causal edge inside a span, earlier keys). Returns the largest difference over the largest output value, or -1
-  double attnfx_check() {
+  // the causal edge inside a span, earlier keys). Returns the largest difference over the largest output value, or -1.
+  // qr > 0: attn_fxq against attn_q8 -DQSA, random masks of blocks of qr keys, and a third case over several mask words
+  // (a chunk inside a longer prompt); the words past a row's last whole block hold ones, which neither may read as keys
+  double attnfx_check(int qr = 0) {
+    zrt::LaunchReal real_;  // (run for real under runz --spill-dry: attn_fxq's check comes at its first use)
+    const char* name = qr ? "attn_fxq" : attnfx_name();
     const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
     const double tol = 2e-2;
     uint32_t seed = 4247;
@@ -547,8 +583,8 @@
     cl_.soft_fail = true;
     double worst = 0;
     try {
-      const struct { int M, p0, cap; } cases[2] = {{40, 0, 48}, {45, 27, 80}};
-      for (int ci = 0; ci < 2; ++ci) {
+      const struct { int M, p0, cap; } cases[3] = {{40, 0, 48}, {45, 27, 80}, {45, 537, 640}};
+      for (int ci = 0; ci < (qr ? 3 : 2); ++ci) {
         const auto& c = cases[ci];
         const int nbc = c.cap / 16, blk_u = 4 * hd;
         std::vector<uint32_t> qi((size_t)c.M * nh * hd / 4), kq((size_t)nbc * blk_u), vq((size_t)nbc * blk_u);
@@ -561,12 +597,27 @@
         for (auto& v : vsc) v = 1e-3f * (1 + rnd() % 100);
         const cl_mem bq = mk(qi.data(), qi.size() * 4), bqs = mk(qsc.data(), qsc.size() * 4), bk = mk(kq.data(), kq.size() * 4),
                      bks = mk(ksc.data(), ksc.size() * 4), bv = mk(vq.data(), vq.size() * 4), bvs = mk(vsc.data(), vsc.size() * 4);
+        const int qmw = qr ? c.cap / (32 * qr) + 1 : 0;
+        cl_mem bm = nullptr;
+        if (qr) {  // (a row in five sees its last, incomplete block alone)
+          std::vector<uint32_t> mask((size_t)c.M * qmw);
+          for (int m = 0; m < c.M; ++m)
+            for (int w = 0; w < qmw; ++w)
+              mask[(size_t)m * qmw + w] = w > (c.p0 + m + 1) / qr / 32 ? ~0u : m % 5 ? rnd() & rnd() : 0u;
+          bm = mk(mask.data(), mask.size() * 4);
+        }
         std::vector<float> res[2];
         for (int x = 0; x < 2; ++x) {
           const cl_mem bo = mk(out.data(), out.size() * 4);
-          cl_kernel k = x == 0 ? k_attn_q8_ : kernel(attnfx_which(), attnfx_defs(), attnfx_name());
+          cl_kernel k = x == 0 ? (qr ? qsa_q8_kernel(qr) : k_attn_q8_)
+                        : qr ? kernel("attnfxq", attnfxq_defs(qr), name) : kernel(attnfx_which(), attnfx_defs(), name);
           int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = 0, nlo = -1, nhi = -1;
-          set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, win, nlo, nhi);
+          if (qr && x == 1) {
+            set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, bm, qmw);
+          } else {
+            set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, win, nlo, nhi);
+            if (qr) set_args(k, 14, bm, qmw);
+          }
           size_t gws[2] = {(size_t)(c.M + tpw - 1) / tpw * lsz, 1}, lws[2] = {(size_t)lsz, 1};
           if (x == 1) attnfx_grid(c.M, 1, gws, lws);
           run("attnfx_check", k, 2, gws, lws);
@@ -583,14 +634,14 @@
       }
       if (worst > tol) {
         zlog::eprintf("inferzero: %s differs from attn_q8 by %.2e of the output range (more than %.0e): attn_q8 "
-                      "(please report)\n", attnfx_name(), worst, tol);
+                      "(please report)\n", name, worst, tol);
         worst = -1;
       }
     } catch (const zrt::GpuWaitError&) {
       for (cl_mem& m : bufs) free_buf(m);
       throw;
     } catch (const std::exception& e) {
-      zlog::eprintf("inferzero: %s does not build here (%s): attn_q8\n", attnfx_name(), e.what());
+      zlog::eprintf("inferzero: %s does not build here (%s): attn_q8\n", name, e.what());
       worst = -1;
     }
     for (cl_mem& m : bufs) free_buf(m);
@@ -628,7 +679,86 @@
     }
     gdnx_ = it->second;
   }
-  bool gdnx_check() {
+  // ---- the DeltaNet of a prompt chunk with its small products made ahead (ARC_GDN_AHEAD, zero/kernels/gdn_ahead.cl;
+  // 16-lane XMX, ARC_GDN_XEMU emulates it): three launches for each piece of so many tokens, 1 = 2,048 (a Pro B60, one
+  // layer of 8,192 tokens by bench/pp_kit: gdn_recur 9.31 ms, pieces of 2,048 6.98, 1,024 7.08, 8,192 7.35; #121).
+  // The kind's default (gemm::KindEntry::gdn_ahead, the B-series since 2026-12-16), =0 off: not bit for bit gdn_recur's
+  // (the sums in another order), KL-checked. Checked at start as gdnx_
+  static constexpr int kGdnAheadMin = 256;
+  static constexpr size_t kGdnaKq = 12288 * 4, kGdnaAb = 2176 * 4;  // (bytes a block of 32 tokens: KQ_REC, AB_REC)
+  std::string gdna_src_;
+  bool gdna_ = false;
+  // (ARC_GDN_AHEAD: the piece's tokens, 0 off, -1 not set)
+  static int gdn_ahead_env() {
+    static const int n = [] {
+      if (!getenv("ARC_GDN_AHEAD")) return -1;
+      const int v = atoi(getenv("ARC_GDN_AHEAD"));
+      if (v == 0 || (v >= 64 && v % 32 == 0)) return v;
+      if (v != 1) zlog::eprintf("inferzero: ARC_GDN_AHEAD=%d: not a multiple of 32 from 64 up: 2048\n", v);
+      return 2048;
+    }();
+    return n;
+  }
+  // The default is for the models whose KL was checked with it: the Qwen3.5 / 3.6 / 3.8 family and Qwen4. Flash Next,
+  // and any DeltaNet model added later, keeps gdn_recur until its KL is run. Not where ARC_GDN_CHUNK asks for another
+  int gdn_ahead() const {
+    const int env = gdn_ahead_env();
+    if (env >= 0) return env;
+    const bool checked = hp.arch == "qwen35" || hp.arch == "qwen35moe" || hp.qwen4;
+    return checked && !gdn_chunk_on() ? gemm_defaults().gdn_ahead : 0;
+  }
+  std::string gdna_defs() const {
+    return std::string("-cl-intel-256-GRF-per-thread") + (gdn_xemu() ? " -DGDN_XMX_EMU" : "");
+  }
+  // x, ab (the raw projections), S, o as gdn_recur -DFUSE_GATES; work: the operands' room, the piece cut to fit it
+  void gdna_run(cl_mem x, int C, cl_mem ab, int nk, int nv, cl_mem S, int T, cl_mem o, cl_mem dtb, cl_mem ssa,
+                cl_mem work, int piece) {
+    const size_t block = nk * kGdnaKq + nv * kGdnaAb;
+    const int seg = (int)std::min<size_t>(piece / 32, work->size / block) * 32;
+    if (seg <= 0) throw std::logic_error("gdna_run: no room for a block");
+    cl_kernel kq = kernel("gdna", gdna_defs(), "gdn_kq"), kt = kernel("gdna", gdna_defs(), "gdn_abt"),
+              ks = kernel("gdna", gdna_defs(), "gdn_state");
+    for (int c0 = 0; c0 < T; c0 += seg) {
+      const int t = std::min(seg, T - c0), nb = (t + 31) / 32;
+      const cl_mem abt = from(work, (size_t)nk * (seg / 32) * kGdnaKq);
+      const uint64_t kb = (uint64_t)nk * nb * kGdnaKq, tb = (uint64_t)nv * nb * kGdnaAb;
+      const size_t one = 16, wg = 256, gq = (size_t)nk * nb * 16, gt = (size_t)nv * nb * 16, gs = (size_t)nv * 256;
+      set_args(kq, 0, x, C, nk, c0, t, nb, work);
+      launch_bytes(kb + (uint64_t)t * 2 * nk * 512);
+      run("gdn_kq", kq, 1, &gq, &one);
+      set_args(kt, 0, x, C, nk, nv, c0, t, nb, work, ab, dtb, ssa, abt);
+      launch_bytes(kb + tb + (uint64_t)t * (2 * nk * 512 + 2 * nv * 4));
+      run("gdn_abt", kt, 1, &gt, &one);
+      set_args(ks, 0, x, C, nk, nv, c0, t, nb, work, abt, S, o);
+      launch_bytes(kb + tb + 2ull * S->size + (uint64_t)t * 2 * nv * 512);
+      run("gdn_state", ks, 1, &gs, &wg);
+    }
+  }
+  void gdna_init() {
+    if (!gdn_ahead()) return;
+    if (!(gdn_xemu() || (cl_.xmx && !cl_.sg8))) {
+      static std::once_flag said;  // (said where asked for; the default is only not taken)
+      if (gdn_ahead_env() > 0)
+        std::call_once(said, [] { zlog::eprintf("inferzero: ARC_GDN_AHEAD needs 16-lane XMX: gdn_recur\n"); });
+      return;
+    }
+    static std::mutex mu;
+    static std::map<std::string, bool> known;
+    std::lock_guard<std::mutex> g(mu);
+    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "");
+    auto it = known.find(key);
+    if (it == known.end()) {
+      it = known.emplace(key, gdnx_check(true)).first;
+      if (it->second)
+        zlog::eprintf("inferzero: DeltaNet with its products made ahead (ARC_GDN_AHEAD), pieces of %d tokens%s: "
+                      "checked against gdn_chunk\n", gdn_ahead(), gdn_xemu() ? ", DPAS emulated" : "");
+    }
+    gdna_ = it->second;
+  }
+  // (ahead: gdna_run in place of gdn_chunk_x, in pieces of 64 tokens; it takes the raw projections only)
+  bool gdnx_check(bool ahead = false) {
+    const char* what = ahead ? "the DeltaNet with its products made ahead" : "the chunked DeltaNet on XMX";
+    const char* other = ahead ? "gdn_recur" : "gdn_chunk";
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     const int nk = 1, nv = 2, M = 100, C = 2 * nk * 128 + nv * 128;
     uint32_t seed = 977;
@@ -663,18 +793,24 @@
     double worst = 0.0;
     try {
       const cl_mem bx = mk(xh), bdt = mk(dtb), bsa = mk(ssa);
-      for (int fuse = 0; fuse < 2 && ok; ++fuse) {
+      for (int fuse = ahead ? 1 : 0; fuse < 2 && ok; ++fuse) {
         const cl_mem bab = mk(fuse ? raw : gated);
         std::vector<float> out[2], st[2];
         for (int x = 0; x < 2; ++x) {
           const cl_mem bS = mk(s0), bo = mk(std::vector<float>((size_t)M * nv * 128, 0.0f));
-          cl_kernel k = x == 0 ? kernel("ops", std::string("-cl-intel-256-GRF-per-thread") + (fuse ? " -DFUSE_GATES" : ""), "gdn_chunk")
-                               : kernel("gdnx", gdnx_defs(fuse != 0), gdnx_name());
-          int Ci = C, nki = nk, nvi = nv, Mi = M;
-          set_args(k, 0, bx, Ci, bab, nki, nvi, bS, Mi, bo, bS);
-          if (fuse) set_args(k, 9, bdt, bsa);
-          size_t g1 = x == 0 ? (size_t)nv * 2 * 256 : (size_t)nv * gdnx_wg(), l1 = x == 0 ? 256 : gdnx_wg();
-          run("gdnx_check", k, 1, &g1, &l1);
+          if (x == 1 && ahead) {
+            const size_t room = 2 * (nk * kGdnaKq + nv * kGdnaAb);
+            const cl_mem bk = mk(std::vector<float>(room / 4, 0.0f));
+            gdna_run(bx, C, bab, nk, nv, bS, M, bo, bdt, bsa, bk, 64);
+          } else {
+            const std::string d0 = std::string("-cl-intel-256-GRF-per-thread") + (fuse ? " -DFUSE_GATES" : "");
+            cl_kernel k = x == 0 ? kernel("ops", d0, "gdn_chunk") : kernel("gdnx", gdnx_defs(fuse != 0), gdnx_name());
+            int Ci = C, nki = nk, nvi = nv, Mi = M;
+            set_args(k, 0, bx, Ci, bab, nki, nvi, bS, Mi, bo, bS);
+            if (fuse) set_args(k, 9, bdt, bsa);
+            size_t g1 = x == 0 ? (size_t)nv * 2 * 256 : (size_t)nv * gdnx_wg(), l1 = x == 0 ? 256 : gdnx_wg();
+            run("gdnx_check", k, 1, &g1, &l1);
+          }
           out[x].resize((size_t)M * nv * 128);
           st[x].resize(s0.size());
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, bo, CL_TRUE, 0, out[x].size() * 4, out[x].data(), 0, nullptr, nullptr));
@@ -697,16 +833,16 @@
       for (cl_mem& m : bufs) free_buf(m);
       throw;  // (a GPU that hangs: not a verdict on the kernel)
     } catch (const std::exception& e) {
-      zlog::eprintf("inferzero: the chunked DeltaNet on XMX does not build here (%s): gdn_chunk instead\n", e.what());
+      zlog::eprintf("inferzero: %s does not build here (%s): %s instead\n", what, e.what(), other);
       ok = false;
       worst = -1.0;
     }
     for (cl_mem& m : bufs) free_buf(m);
     if (!ok && worst >= 0.0)
-      zlog::eprintf("inferzero: the chunked DeltaNet on XMX differs from gdn_chunk (%.2e of the result): gdn_chunk "
-                      "instead (please report)\n", worst);
+      zlog::eprintf("inferzero: %s differs from gdn_chunk (%.2e of the result): %s instead (please report)\n", what,
+                    worst, other);
     else if (ok && gdn_xemu())
-      zlog::eprintf("inferzero: chunked DeltaNet XMX check: largest difference %.2e of the result\n", worst);
+      zlog::eprintf("inferzero: %s: largest difference %.2e of the result\n", what, worst);
     return ok;
   }
 

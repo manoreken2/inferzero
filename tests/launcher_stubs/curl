@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# A stand-in for curl in tests/test_launcher_run.sh, put first in PATH: nothing reaches the network.
+# A header request (-I, the launcher's hf_head) answers as STUB_CURL says:
+#   401     Hugging Face's answer for a gated repository without a token
+#   down    no answer at all (curl's exit 6, the host not resolved)
+#   big     a file of 1 PB, larger than any test machine's free space
+# Any other request (a download, the launcher's /health poll) is written to $STUB_DIR/curl.get and fails as a refused
+# connection (exit 7), so a test can tell that no download started.
+head=0
+for a in "$@"; do [ "$a" = -I ] && head=1; done
+if [ "$head" = 0 ]; then printf '%s\n' "$*" >> "$STUB_DIR/curl.get"; exit 7; fi
+case "${STUB_CURL:-down}" in
+  401) printf 'HTTP/1.1 401 Unauthorized\r\ncontent-type: text/plain\r\n\r\n';;
+  big)
+    printf 'HTTP/1.1 302 Found\r\nx-repo-commit: 0123456789abcdef0123456789abcdef01234567\r\n'
+    printf 'x-linked-size: 1000000000000000\r\nx-linked-etag: "%064d"\r\ncontent-length: 0\r\n\r\n' 0;;
+  *) exit 6;;
+esac

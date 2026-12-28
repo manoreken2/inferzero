@@ -351,7 +351,10 @@ class VisionGemma4V : public GemmaImageEncoder {
   void gemm(cl_mem A, int lda, const FW& w, cl_mem C, int ldc, int c_off, bool acc, int M, int n) {
     if (!path_said_) {  // (E0, 2026-11-21: what this encoder's GEMMs run on, said once)
       path_said_ = true;
-      zlog::eprintf("inferzero: the vision encoder (Gemma 4): %s\n", w.q8.raw ? (std::string("int8 GEMMs on the prompt GEMM (") + e_.gemm_path_name(w.q8.gemm_qtype) + ")").c_str() : "f16 GEMMs (vit_gemm_f16, no XMX)");
+      const std::string path =
+          w.q8.raw ? std::string("int8 GEMMs on the prompt GEMM (") + e_.gemm_path_name(w.q8.gemm_qtype) + ")"
+                   : e_.f16_path_name();
+      zlog::eprintf("inferzero: the vision encoder (Gemma 4): %s\n", path.c_str());
     }
     if (w.q8.raw) {  // the engine's int8 GEMM, rows in equal chunks of at most its chunk size (its activation buffers)
       const int nch = (n + e_.max_chunk - 1) / e_.max_chunk, rows = ((n + nch - 1) / nch + 127) / 128 * 128;
@@ -369,16 +372,10 @@ class VisionGemma4V : public GemmaImageEncoder {
       e_.cur_T_ = saved;
       return;
     }
-    e_.gemm_body(gemm::OpKind::F16, "vit_gemm", gemm::Route::VitF16, [&] {  // (the shared layer, zero/gemm/layer.h)
-      cl_kernel k = kern("vit_gemm_f16", "-cl-intel-256-GRF-per-thread");
-      int ld = lda, K = w.K, lc = ldc, co = c_off, ac = acc ? 1 : 0, mv = n;
-      set_args(k, 0, A, ld, w.w, K, C, lc, co, ac, mv);
-      const int tiles = M / 16;
-      int wgy = 8;
-      while (tiles % wgy) wgy /= 2;
-      size_t g[2] = {(size_t)w.N, (size_t)tiles}, lw[2] = {16, (size_t)wgy};
-      e_.run("vit_gemm", k, 2, g, lw);
-    });
+    gemm::F16In a;
+    a.A = A, a.lda = lda, a.w = w.w, a.K = w.K, a.N = w.N, a.C = C, a.ldc = ldc, a.c_off = c_off;
+    a.acc = acc, a.M = M, a.n = n;
+    e_.linear_f16("vit_gemm", a);  // (the shared layer's f16 strategy, zero/gemm/strategies/f16.h)
   }
   void norm(cl_mem x, int ldx, cl_mem w, float lo, float hi, cl_mem out, int ldo, int n) {
     cl_kernel k = kern("g4v_norm", "");

@@ -1,7 +1,236 @@
 # Changelog
 
-## 2026-12-14, after 2026.12.14.02 (unreleased)
+## Unreleased
 
+- **The image and audio encoders can use a card's XMX units, a switch to measure: `ARC_VIT_XMX=1`** (off by default).
+  It concerns the encoders whose weights stay in f16: Qwen4, the Qwen3.6 35B, Flash Next and Gemma 4. The dense Qwen
+  models' image encoder already runs on XMX. The switch works on the B-series, the iGPUs with XMX and Alchemist.
+  - It has not run on a real XMX unit yet, only with the units' arithmetic emulated on a Core Ultra 5 125H.
+  - The output is not bit for bit the same. The engine compares the new form with the old one before its first use and
+    keeps the old one if they differ.
+  - Without the switch, and on GPUs without XMX, nothing changes.
+- `ARC_VGDEFS`, `ARC_VCG` and `ARC_VWGY`, old test switches of the Qwen image encoder, are gone.
+
+## 2026-12-16: released as 2026.12.16.05
+
+- **DeepSeek-V4.1 chats in its own format.** Until now the server wrote its prompts with Qwen's chat markers, which the
+  model does not know. Now messages, tools, tool results and thinking go in as DeepSeek's own encoding writes them, and
+  its answers are split into reasoning, text and tool calls.
+  - `reasoning_effort` takes `low`, `medium`, `high` (the default), `max`, or a number from 1 to 100. Thinking off works
+    as for the other models.
+  - Not yet: pictures (refused with a message), several conversations at once (`--slots`), and holding a tool call to
+    its schema while it is written.
+  - Experimental, and marked so in the model list: the format has only run on a tiny test model so far.
+- **Inkling 2 reads prompts faster on Meteor Lake, and on Arrow Lake without XMX units**: on a Core Ultra 5 125H, a
+  2,048-token prompt goes from 245-276 to 290-300 tok/s. Two small steps of every layer now use the GPU's registers better. The
+  output is the same bit for bit.
+  - `ARC_INK_SG=0` brings the old form back. On other GPUs it is off until somebody has timed it there:
+    `ARC_INK_SG=3` turns it on.
+- **`ARC_XPLACE=3` also checks after the generation (#125)**: `runz` rates every large buffer and every piece of the expert
+  cache again at the end of the run, and prints Windows' memory budget and use beside what they were after the load. On a
+  discrete card this shows weights that Windows moved to system memory during the run. Off unless set, as before.
+
+## 2026-12-16: released as 2026.12.16.04
+
+- **Qwen4 in fast mode reads long prompts a little faster on the B-series**: the sparse attention on the XMX units
+  (`ARC_ATTN_PLAN=qfx=1`, new in 2026.12.16.03) is now the default there. A Pro B60 gained 2.1 % at 4K and 6.3 % at
+  16K, a Pro B70 2.5 % (3,948 tok/s) and 5.3 % (3,728 tok/s).
+  - **The output changes slightly on these cards**, so the same prompt can get another answer than in the last release.
+    Measured against the exact model on long texts, it is as accurate as before.
+  - `ARC_ATTN_PLAN=qfx=0` brings the old form back. Precise mode, Flash Next, other models and other GPUs keep it.
+- **Fixed: the token count of a chat** (`/v1/messages/count_tokens`, which Claude Code and other Anthropic clients ask).
+  - For Inkling 2 it counted the chat as Qwen's format writes it. It now counts the prompt the model really gets.
+  - A request's thinking settings inside `chat_template_kwargs` and its `reasoning_effort` count too, for every model.
+- **DeepSeek-V4.1: the server says at the start that it does not write this model's chat format yet.** Chats go in with
+  Qwen's markers, so expect poor answers; `/v1/completions` with a prompt of your own is not affected.
+- **Inkling 2 reads long prompts much faster on the B-series with files whose experts are IQ4_NL, Q8_0 or Q5_0**: on a
+  Pro B70 under Windows, a 4,096-token prompt goes from 1,290 to 2,050 tok/s (#122). With the GSQ-RCO IQ3_S file a Pro
+  B60 under Linux goes from 1,317 to about 1,359 (#121). Both were timed with `ARC_MOE_GRF=128`; the new default uses
+  that setting wherever it was faster.
+  - The expert kernels now choose their registers per thread by the form of the weights, also where the driver then
+    reports a "spill". That line in the log is information, not a fault.
+  - The output is the same bit for bit. Other models and other GPUs do not change. `ARC_MOE_GRF=256` gives 256
+    everywhere.
+- **`pp_kit ink`: Inkling 2's experts timed without the model**, for owners of B-series cards and the B390
+  (`bin\pp_kit.exe ink`). Each weight form its files use, with 128 and 256 registers, and what the activation of the up
+  projection costs. Nothing in the engine changes.
+- **`--prof` and `--prof-gen` list a MoE model's experts by weight type and matrix** after the kernel table, because a
+  file mixes types whose kernels run at very different rates.
+- **Fixed: `pp_kit` could take an NVIDIA card in a PC that also has an Arc card**, and then ignored `ZE_AFFINITY_MASK`.
+  It now takes an Intel GPU first, as `runz` does, and the mask chooses among several. Not yet tested on a PC that has
+  both.
+
+## 2026-12-16: released as 2026.12.16.03
+
+- **Long prompts are a little faster on the B-series: `ARC_GDN_AHEAD` is on by default** for the Qwen3.5 / 3.6 / 3.8
+  models and Qwen4. On a Pro B60, Qwen4's prompt in fast mode goes from 2,425 to 2,529 tok/s at 4K (+4.3 %) and from
+  2,191 to 2,225 at 16K (+1.6 %, with runs that swing about as much).
+  - **The output's last bits change on the B-series.** With the same prompt and settings, a long answer may take another
+    turn than in the last release. It is as accurate as before: checked against the exact model on Qwen4, the Qwen3.8
+    27B, the Qwen3.6 35B and the Qwen3.5 4B. `ARC_GDN_AHEAD=0` brings the old form and its output back.
+  - Flash Next keeps the old form: its accuracy was not checked with the new one. `ARC_GDN_AHEAD=1` turns it on there.
+  - Other GPUs: nothing changes.
+- **A faster attention for Qwen4's fast mode, a switch to measure: `ARC_ATTN_PLAN=qfx=1`** (off by default), on the
+  B-series and the iGPUs with 16-lane XMX (Arc B390). It runs the sparse attention of long prompts on the GPU's XMX
+  units and still skips the keys the model skips. Timed alone on a Pro B60 that step took 43-56 % less time; a whole
+  prompt has not been timed yet.
+  - The output is not bit for bit the same. Its distance from the exact model (KL) is: 0.0225 against 0.0228 on five
+    texts, 0.0154 against 0.0156 at the end of 4,096-token prompts. There the most likely token agreed with the exact
+    model's a little less often, 95.6 against 96.5 %, which is still to be looked into.
+  - The engine checks the new form at the start and keeps the old one if the results differ. It takes no extra VRAM.
+  - Flash Next's fast mode reads the switch too, but its accuracy was not checked. Precise mode does not change.
+- **`pp_kit gdn` no longer times the form with 16 rows at a time**, which was slower on a Pro B60.
+- **Fixed: `pp_kit attn` stopped on B-series cards and the B390** with
+  "required subgroup size 8 ... unsupported" and OpenCL error -11, before it timed anything (skipzx-lab, #121).
+  `pp_kit gdn` and `moe` were not affected.
+- **Inkling 2's reasoning ends more often instead of going round in circles** (skipzx-lab, #210): `serverz` now gives it
+  `presence_penalty` 1.5 while it thinks, as it already does for Qwen, unless the request sets a value. One question on a
+  30,500-token document, on an A770: 3 of 4 runs never stopped thinking before, none of 4 after. On a Pro B60 1 of 4
+  still did. Answers and tool calls keep the request's value, but the same question can get another answer than before.
+  `"presence_penalty": 0` in the request brings the old behaviour back.
+- **Inkling 2 no longer reads a whole long prompt again when only its end changed** (skipzx-lab, #209): another question
+  about the same document, or an agent's message that grows. The server keeps checkpoints of the model's state in RAM
+  while it reads a long prompt, as it already does for Qwen4, and goes on from the last one before the change. With
+  28,684 of a 30,500-token prompt unchanged, the first token came after 2.9 s instead of 33.4 s on a Pro B60, and after
+  2.6 s instead of 36.0 s on an A770. The answers are the same. One GPU, in `serverz`.
+  - It takes up to 1 GiB of RAM (`ARC_PROMPT_CKPT_GB`; 0 turns it off), which an automatically sized RAM tier for the
+    experts then leaves free.
+
+## 2026-12-16: released as 2026.12.16.02
+
+- **MTP drafting for Flash Next on a tensor split** (`--gpus N --mtp`, off by default; catduckgnaf, #199): on four Pro
+  B50s in precise mode, code goes from 37.2 to 50.6 tok/s (+36 %) and prose from 37.2 to 39.7 (+6.6 %). On four cards
+  the text can turn at a near tie between two words, as one-row and several-row passes round differently.
+- **More room on the GPUs that skip the attention** (`ARC_TP_ATT_KVSPLIT=1`, for MoE models on three or more GPUs;
+  catduckgnaf, #206): they no longer hold its weights or a KV cache, the same output bit for bit. A 122B MoE on four Pro
+  B50s at 262,144 tokens and 4 slots: the two such GPUs go from 11.30 to 4.70 GiB, and from 40 to 100 % of their experts
+  on the card.
+- **Qwen4's prompt is 25 % faster on an Arc B390** (Panther Lake) in fast mode and about 7 % in precise mode, at 4K,
+  with the same output bit for bit: the two mixer steps of 2026.12.15.01 (`ARC_HC_UPMIX`, `ARC_HC_CNORM`) are now on
+  by default there too.
+- **Qwen4's precise mode gets another 20 % on an Arc B390** for a 4K prompt (514 to 616 tok/s), with the same output bit
+  for bit: its experts now run on the GPU's XMX units, both passes in one go, as on the B-series (`ARC_MOE_RG_XMX`,
+  `ARC_MOE_RG_FOLD`; `=0` turns each off). Fast mode keeps its own path.
+- **Turning `--mtp` on or off with a MoE model split over GPUs no longer writes the expert file again** (15-18 GB for a
+  35B), or stops where the drive has no room for it. The file of a run without `--mtp`, or on one GPU, is now used as it
+  is: it holds everything the split needs and one layer more. A file first written by a split with `--mtp` lacks that
+  layer, so the first run that needs it still writes the file once.
+- **A register switch set to 128 now really keeps 128** (`ARC_GEMM_GRF=128`, `ARC_MOE_GRF=128` and the other kernel
+  families' switches). Where such a kernel spilled to memory, the engine quietly built it again with 256 registers, so a
+  test of 128 against 256 compared 256 with itself (seen on a Pro B50, #124). It now stays at 128 and the log names the
+  spill. Nothing changes where the switches are not set. The output is the same bit for bit.
+- **A faster DeltaNet step for long prompts on the B-series, a switch to measure: `ARC_GDN_AHEAD=1`** (off by default),
+  for the Qwen3.5 / 3.6 / 3.8 and Qwen4 models. It works out small matrix products ahead of the step that has to run in
+  order. On a Pro B60, Qwen4's prompt in fast mode goes from 2,425 to 2,529 tok/s at 4K (+4.3 %) and from 2,191 to
+  2,225 at 16K (+1.6 %, with runs that swing about as much). The output is as accurate as before but
+  not bit for bit, and it takes no extra VRAM. The engine checks it at the start and keeps the old form if the results
+  differ.
+- **`pp_kit` times a third form of the DeltaNet** for B-series owners: the step that runs in order with 16 rows of the
+  state at a time instead of 8, so each value read from memory is used twice. On a Pro B60 it is slower
+  than the 8-row form, 9.30 ms against 6.97, so the engine does not use it.
+- **`pp_kit attn`: the fast mode's sparse attention in new forms to time**, for owners of B-series cards and the
+  B390 (`bin\pp_kit.exe attn`, no model needed). It times today's kernel, the same kernel with its sums on the GPU's
+  XMX units (the same output bit for bit), and the XMX attention of the other models taught to skip the keys a token
+  does not look at; and the step that scores the keys, 16 tokens at a time instead of 8 (`ARC_QSA_RT=16`). The tool
+  checks every form first. The engine uses none of them by default. It also times the XMX attention as it is against a
+  one-line change that may stop it spilling to memory with the Windows drivers (#117), the same output bit for bit.
+- **The fix for Qwen4's precise mode on the B-series is confirmed on a Pro B60 too**: the same output bit for bit, and a
+  4K prompt 2.9 % faster.
+
+## 2026-12-16: released as 2026.12.16.01
+
+- **MTP drafting on a model split by layers** (`--gpus N --split layer --mtp`; lact-lab, #203), off by default. On two
+  A770s the Qwen3.8 27B goes from 22.6 to 40.8 tok/s on code (+81 %) and to 28.3 on a story (+25 %), the Qwen3.5 9B
+  from 50.5 to 73.8 on code. A 35B MoE gains 12 % on code and loses 21 % on a story, and Qwen4 and Flash Next lose
+  speed, so try it on your own text. The server turns drafting off while it is slower, which kept the loss on stories
+  near 6 %. The text stays the same. Where the drafter does not fit in the VRAM, the run goes on without it and says so.
+- **Fixed: `ARC_TP_ATT_QSPLIT=1` together with `ARC_TP_WEIGHTS` stopped the load** (catduckgnaf, #205), on a model split
+  over unequal shares of three or more GPUs. The two work together now; without weights the output is the same bit for
+  bit.
+- **Qwen4 reads prompts faster on Arc B-series and Alchemist cards and on the Arc 140T, the same output bit for bit**:
+  the two steps that 2026.12.15.01 turned on for Core Ultra 1xx laptops are now on there by default too. Measured by
+  owners at 4K / 16K: a B580 +10.8 / +12.3 % and a Pro B60 +9.7 / +8.4 % in fast mode, one A770 +4.1 / +4.6 % in fast
+  and +2.1 / +1.9 % in precise mode, a second A770, whose runs swing more, +12.0 / +2.8 % and +2.9 / +1.7 %; an Arc 140T
+  at 4K +14.6 % in fast and +6.1 % in precise mode.
+  `ARC_HC_UPMIX=0 ARC_HC_CNORM=0` turns them off.
+- **Those two steps in precise mode on a B580 and a Pro B60**: the first one's results differed there in their last
+  bits, so the engine kept the old form, and the second alone cost up to 1 %. Fixed: a B580 now gives the same output
+  bit for bit with both steps, +6.2 % at 4K and +6.0 % at 16K. A subtraction the compiler rounded differently was the
+  reason. The second step now runs only where the first does. The B60 has not run the fix yet.
+- **Inkling 2's prompts on the B-series, a switch to measure: `ARC_INK_DOWN_RG=1`** (off by default, the same output).
+  It reads the experts' down weights straight from the file's format, once for 64 tokens instead of once per 16, and
+  leaves the experts' other two matrices on their fast path. Layers stored as NVFP4 keep the old path.
+- **`ARC_HC_CNORM` is on by default for Qwen4 only** (Core Ultra 1xx laptops). 2026.12.15.01 turned it on for Flash Next
+  there too, where nobody has run it yet; `ARC_HC_CNORM=1` still turns it on. Nothing changes for Qwen4.
+- **`pp_kit`, a short test for B-series owners** (`bench/pp_kit.cpp`): it times two possible speed-ups of long prompts
+  without a model and checks their results first. One is the DeltaNet with its small products made ahead, the other the
+  experts in tiles of 32 and 64 tokens instead of 16. The engine uses neither yet: the cards' numbers decide.
+
+## 2026-12-15: released as 2026.12.15.01
+
+- **Qwen4 reads prompts faster on Core Ultra 1xx laptops (Xe-LPG), the same output bit for bit**: two steps, +6.8 % and
+  then +12 % in fast mode on a 4K prompt on a Core Ultra 5 125H, and +3.9 % in precise mode. Values that went through
+  memory several times between small steps now stay on the chip, with no extra VRAM. Other GPUs keep the old forms
+  until a card measures the new ones: `ARC_HC_UPMIX=1` and `ARC_HC_CNORM=1`; `=0` turns each off.
+- **The web UI's model can download files.** With Web search on, the model can save a file of any type (archives,
+  installers, video, data; up to 4 GB) from a link into the chat, or into the project's folder in a project chat, and
+  then read it when it is a document, text or code. The chat shows the link, the name and the size, and nothing is
+  saved until you press Download. It is never opened or run; addresses on your own computer or home network stay
+  blocked, and 5 GB of disk stays free.
+- **`ARC_OUTCH=1`, off by default, for accuracy tests only**: Qwen3.5 / 3.6 / 3.8 dense models keep one unusually
+  large channel of their activations exact instead of rounding it with its neighbours. On the 27B it brings the
+  error against full precision down on four of five test texts, at a cost of 4-8 % of the prompt's speed on a
+  laptop (with `--attn-f32` also on, 20 %). One GPU, no drafting; the owners' coding task tests decide whether it
+  matters for answers.
+- **Inkling 2 reads prompts faster on the B-series, Alchemist and Meteor Lake**, by default: its prompt attention takes
+  16 keys at a time instead of one, and its router, sinks and loop controller run in faster forms. The attention alone
+  brings a Pro B60 +19 % at 4K and +31 % at 16K, an A770 +11 % and +21 %; the router and sinks about 3 % more (the two
+  cards' owner, skipzx-lab). The output is as accurate as before, not bit for bit. The old forms:
+  `ARC_ATTN_PLAN=tile=0`, `ARC_INK_F32SG=1`, `ARC_INK_CTRL_TILE=8x2`. Other GPU kinds keep them until a card measures
+  the new ones.
+- **Inkling 2 generates about 2 % faster on two discrete cards** (skipzx-lab, #197), the same output bit for bit: three
+  small products of one step now run side by side. An A770 45.5 -> 46.2 tok/s, a Pro B60 54.3 -> 55.4. On for every GPU;
+  a Core Ultra 5 125H laptop is not slower, with no clear gain.
+- **An option for MoE models split over several GPUs, `ARC_TP_SH_SPLIT=1`, off by default** (catduckgnaf, #184): the
+  GPUs divide the shared expert, the part every token uses, instead of each computing all of it. On three Pro B50s:
+  generation +4.7 % on a Qwen3.5-type 35B MoE (86.1 -> 90.1 tok/s) and +5.0 % on Qwen4 35B-A3B (53.9 -> 56.6); a
+  512-token prompt +3.2 % and +1.8 %. We measured no loss of accuracy on simulated splits. Flash Next is unchanged: its
+  shared expert has a width the split doesn't take.
+- **An option for MoE models that don't fit the card, `ARC_W8_RESIDENT=0`, off by default** (rwbautech-coder, #186):
+  more experts stay on the card, the same output. An A770 with Qwen4 35B-A3B in a session of 24 requests: 17 % fewer
+  expert reads, +3 % generation; the first answer after a start is 1.5-2 s slower. One GPU; not Gemma, DeepSeek-V4.1 or
+  Inkling 2.
+- **Inkling 2 on Alchemist: +0.7 % generation on an A770** (44.2 -> 44.6 tok/s, skipzx-lab, #196), the same output
+  bit for bit: a small convolution runs inside the step before it. `ARC_INK_O_CONV=1` / `0` sets it on any GPU.
+- **MoE models generate faster on Alchemist under Linux's `xe` driver, the same output** (skipzx-lab, #194): an A770
+  +17 % on Qwen4 35B-A3B (52 -> 61 tok/s) and on Qwen3.6 35B-A3B (70 -> 82), +2 % on Inkling 2 Mini. Their kernels now
+  go to the GPU one by one (`ARC_BATCH=0`) there. Dense models, the `i915` driver and Windows keep lists of 64.
+- **A switch for faster generation on discrete cards, `ARC_ZE_UNORDERED=1`, off by default** (skipzx-lab, #192):
+  small steps that don't depend on each other run side by side instead of one after another, the same output bit for
+  bit. Only Inkling 2 gains so far: +5.0 % on an A770 (44.3 -> 46.5 tok/s), +3.5 % on a Pro B60 (54.3 -> 56.2). It
+  turns `ARC_BATCH` off and has no effect on split models.
+- **Inkling 2 reads prompts faster, the same output bit for bit**: a Pro B60 +28 % on a 4K prompt (825 -> 1,054 tok/s)
+  and +42 % on a 16K one (567 -> 802); an A770 +7 % and +14 % (756 -> 863 at 16K), both measured by skipzx-lab; a Core
+  Ultra 5 125H +1.1 % at 4K. Three query heads now share each key / value load. On other GPUs it is off until a card
+  measures it: `ARC_ATTN_PLAN=gq=3`.
+- **Inkling 2 generates faster, the same output bit for bit** (skipzx-lab, #187): +4.7 % on an A770 (42.3 -> 44.3
+  tok/s), +3.7 % on a Pro B60 (52.4 -> 54.3), +1.5 % on a Core Ultra 5 125H laptop (13.2 -> 13.4). Small steps of a
+  token that ran one after another now run side by side. `ARC_INK_FUSE=0` turns it off with the other Inkling fusions.
+- **Images on a model split over several GPUs (`--gpus N`, also with `--split layer`): Qwen4, Qwen3.5 / 3.6 / 3.8 and
+  Flash Next** (asked for in #103). Until now a split left the `mmproj` out and read text only. The image encoder loads
+  on GPU 0, so that card has a little less room: `--ctx auto` counts it, and `--mmproj -` leaves it out. Checked with
+  Qwen4, the Qwen3.6 35B and the Qwen3.5 4B on 2 and 3 simulated GPUs against one; not yet on real cards. DeepSeek-V4.1
+  and Gemma 4 do not read images on a split yet.
+- **Fixed: Qwen4 read no images unless `--mmproj` named the file**, when the model came from Unsloth's repository: the
+  model's parts lie in a folder of their own (`UD-IQ4_XS`) and the image encoder (`mmproj-BF16.gguf`) one level above,
+  where the server did not look. It does now, for every model downloaded from Hugging Face this way. The encoder takes
+  room on the GPU (Qwen4: less for the expert cache); `--mmproj -` leaves it out.
+- **The start check on cards with XMX now covers Inkling 2's own expert tiles** (the fused gate and up with its
+  activation). Until now it checked the other models' form only, and Inkling's ran on XMX unchecked; no wrong output
+  was seen. A difference now keeps DP4a for these tiles alone, with a line in the log.
+- **Fixed: a model loaded later in the same server forgot the start check's results for the expert tiles.** Switching
+  models and back left the Q8_0 tiles on DP4a where XMX had passed, and the opt-in 8-lane tiles (`ARC_MOE_X8=1`) on XMX
+  where they had failed. Every load now takes the first check's results.
 - **Web UI: the Files panel has a download button for every file.** Until now a file had to be opened first.
 - **Web UI: the window that saves several files' OCR text remembers "One Markdown file per file"** (or one merged file),
   the choice of the last save, in this browser.
@@ -18,6 +247,11 @@
   defence, and streamed tool-call arguments keep the same rule. Measured on the model at four GPUs: 0 events end
   mid-character (a strict decoder over the raw stream), and the streamed answer equals the non-streamed one byte for
   byte at temperature 0. Answers that are not streamed were right.
+- **Fixed: `zero-launcher.sh --help` left out its last line** (catduckgnaf, #190), with a test of the launcher's arguments
+  that needs no GPU (`tests/test_launcher_args.sh`).
+- **The server log's `options:` line also names these flags**: `--attn-f32`, `--act256`, `--chunk`, `--npu`,
+  `--kernels`, `--preserve-thinking` and the image token limits were left out, so a run with `--attn-f32` said
+  "none (the defaults)" (#121). The flags themselves worked.
 
 ## 2026-12-14: released as 2026.12.14.02
 
@@ -117,26 +351,9 @@
 
 ## 2026-12-11 (unreleased)
 
-- **DeepSeek-V4.1 got its chat template: `src/chat_deepseek.h`** (the GGUF template rendered line by line, like
-  `src/chat.h` does for Qwen and `src/chat_inkling.h` for Inkling 2; the template itself is kept as
-  `tests/data/ds41_template.jinja`). Before, the server rendered its prompts with the Qwen ChatML template, which the
-  model does not speak: turns were wrapped in tokens that are not role tokens of its vocabulary, so answers stopped
-  early or wrote a role token as text, and its own format (the reasoning-effort system header with a 1-100 budget,
-  tool calls as DSML blocks, tool results merged into user turns and reordered to the call order, `drop_thinking`
-  keeping the reasoning of the last turn only, task tokens) was missing. Now: `serverz` picks the template by
-  architecture, `Engine::forward` sees nothing of it, and the answer's DSML calls parse back into OpenAI tool calls
-  (`finish_reason: tool_calls`). `chat_template_kwargs`: `thinking_mode`, `drop_thinking`, `reasoning_effort` (a
-  word or 1-100), `response_format`; `thinking_token_budget` closes the thought with its own think token. Checked:
-  twelve golden renderings against the template read line by line (`tests/test_chat_golden.ps1`, suite `ds`; minja
-  cannot run it: macros, `dict()`, `sort(attribute=)`), and on the model: a thinking answer and a no-thinking one
-  with nothing special left in the text, a tool round that ends `tool_calls` with `{"city":"Paris"}`, and the image
-  request of the 2026-12-08 entry answering the same through the new prompt.
-  - Found on the web UI the same day: its effort menu offered the Qwen3.8 words, because the model's template text
-    says `reasoning_effort` and the check for Qwen3.8 read that. The web UI's kept choice then failed the answer
-    with "Invalid reasoning effort: xhigh" (the ChatML fallback before had swallowed the word, which is why an
-    older build "worked"). `/props` now offers DeepSeek-V4.1 its own words (low / high / max), and the general
-    OpenAI ones map: `medium` to high, `xhigh` to max; a `reasoning_effort` set in `chat_template_kwargs` stays as
-    sent, as does a wrong one there.
+- **DeepSeek-V4.1's effort menu in `/props`** (`tools/server.cpp`): `/props` offers the model its own words
+  (`low`, `high`, `max`) instead of Qwen3.8's, so the web UI's effort choice is accepted by its renderer (the model is
+  not treated as Qwen3.8). A `reasoning_effort` in `chat_template_kwargs` stays as sent, as does a wrong one there.
 - **DeepSeek-V4.1 reads images on a split model too** (issue #103, `tools/server_load.h`, `zero/engine.h`): with
   `--gpus N` (the tensor split), `--mmproj` or an `mmproj-*.gguf` next to the model is now loaded and used. The
   encoder runs on GPU 0 - it is shard 0's, and shard 0 is the engine the server drives - and an image's rows reach

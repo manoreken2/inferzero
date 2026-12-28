@@ -24,7 +24,7 @@
 // per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller blocks (tests).
 
   bool h8_ = false;
-  std::string h8_src_, x8_src_, rot_src_, mxw8_src_;  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8)
+  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, hcx_src_;  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8)
   cl_mem h8_aq_ = nullptr, h8_asc_ = nullptr;   // (one GEMM input rotated: int8 [M][K], per-256 scales [K / 256][M])
   cl_mem stage_hh_[kRoles] = {};                // (the H8 scales of the weight staged per role)
   bool stage_h8_[kRoles] = {};                  // (the staged weight is in its rotated H8 form, not W8: the 140T preset mixes both)
@@ -348,7 +348,8 @@
     const PlanFrom plan_from(this, plan_loc);  // (ARC_GEMM_PLAN=1: the model file's line, zero/gemm_plan.h)
     XwRole xr(this, next.role);  // (the input in the order of the GEMM that reads it)
     const int hb = h8_block(K);
-    if (!h8_norm_env(hb) || h8_q2() || !h8_share_ || !h8_row() || h8f_defs_.empty() || wide_rows(T) || !h8_takes(next, Mp) ||
+    if (outch_ >= 0 || !h8_norm_env(hb) || h8_q2() || !h8_share_ || !h8_row() || h8f_defs_.empty() || wide_rows(T) ||
+        !h8_takes(next, Mp) ||
         next.K != K || K % 256 || K % hb || K / hb > 16 || (size_t)K * 4 + 64 > 60 * 1024) {  // (the row in local memory)
       rmsnorm_quant(x, row_off, w, K, Mp, T, act32);
       return;

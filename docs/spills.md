@@ -94,9 +94,10 @@ lines, 50 kernel and GPU pairs. What it shows:
 - **The XMX prompt GEMM at 128 on the 64-byte-register kinds (B50 #124: 4,160 bytes; B60 / B580 #121 / #123:
   768-4,288). Fixed 2026-12-09** (fix/grf-fits128): the forms that spill at 128 (QTYPE 102 with and without `-DACT32`,
   14, 100, the expert tiles 14 / 100) build at 256; the table and its counts in
-  [kernel-limits.md](kernel-limits.md#the-16-lane-xmx-prompt-gemm-which-forms-fit-128-2026-12-09). **The B-series'
-  Q8_0 expert tiles too since 2026-12-10:** a Pro B60 on Windows (#121, .10.01) spilled `-DACT32 -DMOE_TILES
-  -DQTYPE=8 -DXMX -DTP=8` 4,544 bytes a thread at 128; ocloc 26.40 bmg-g21 gives 0, so this driver's compiler alone.
+  [kernel-limits.md](kernel-limits.md#the-16-lane-xmx-prompt-gemm-which-forms-fit-128-2026-12-09). **Inkling 2's
+  expert tiles of layout 8, and of 100 in gate / up, are at 128 on the B-series since 2026-12-16 although they spill**
+  (8: 4,544 bytes a thread with Windows drivers; 100: 896 / 1,152): timed faster there on a B70 (#122) and a B60 (#121). The
+  rebuild on spill leaves them (`zrt::grf128_measured`).
 - **The fused two-pass one-token GEMV at 2 rows on 8-lane GPUs (the 140T #127: `gemv -DQT=13 -DGROWS=2 -DQ2F` 64
   bytes a thread). Fixed 2026-12-09:** ocloc 26.40 at 128, gemv Q5_K mtl-h 25, arl-h / dg2-g10 3; Q4_K mtl-h 20; gemv_v
   Q6_K mtl-h 2. Those three take 256 at 2 rows (4 rows did already); none spills at 256.
@@ -147,23 +148,26 @@ even though it spills", "it applies for all cards"). It replaces the rule of 202
 - **Collected, not hunted:** every log the kit gathers carries the lines, and this table is regenerated from the issues
   before each step that fits kernels.
 - **The safety net at run time (2026-12-09, `ARC_SPILL_REBUILD`, on by default):** which forms spill depends on the
-  driver's compiler. For example, the 140T's `moe_down_q -DQT=14 -DGROWS=4 -DTM=1 -DXCACHE -DGU_TWO` spilled 96
-  bytes with 26.05 and nothing with ocloc 26.40. So when the driver says a kernel built at 128 registers spills, the
-  engine builds that kernel's program again at 256 and uses the result, if it spills less. The answers are the same
-  bit for bit. The log says it once per kernel and options: `kernel X spills N bytes per thread at 128 registers with
-  this driver: rebuilt at 256`. A launch whose work-group is too large for the 256 build goes back to the 128 build,
-  and says so. Not on Xe-LP (no 256-register mode), not under `runz --spill-scan` (it reports the forms as the engine
-  asks them), and not for a kernel `ARC_GRF` decides. The rebuild doesn't replace fitting: a rebuilt form has half the
-  threads a core, so its line in a log is a lead for the table above. A kernel that still spills after that, or was
-  built at 256 already, takes its **narrower form** where `zrt::narrow_form` (`zero/clrt.h`) lists one: a few defines that keep fewer values live and change no sum's
-  terms or order, each checked with ocloc 26.40 and on the laptop. The first: `gemm` QTYPE 101 without `-DACT32` on
-  DP4a, `-DTP=8` (8 tokens a step instead of 16), 15 scratch messages -> 0 on mtl-h / arl-h / dg2-g10 (a 140T's
+  driver's compiler. For example, the 140T's `moe_down_q -DQT=14 -DGROWS=4 -DTM=1 -DXCACHE -DGU_TWO` spilled 96 bytes
+  with 26.05 and nothing with ocloc 26.40. So when the driver says a kernel built at 128 registers spills, the engine
+  builds that kernel's program again at 256 and uses the result, if it spills less. The answers are the same bit for
+  bit. The log says it once per kernel and options: `kernel X spills N bytes per thread at 128 registers with this
+  driver: rebuilt at 256`. A launch whose work-group is too large for the 256 build goes back to the 128 build, and
+  says so. Not on Xe-LP (no 256-register mode), not under `runz --spill-scan` (it reports the forms as the engine asks
+  them), not for a kernel `ARC_GRF` decides, and since 2026-12-16 not for one whose family's switch is set to 128 by
+  hand (`ARC_GEMM_GRF`, `ARC_MOE_GRF`, `ARC_GEMV_GRF`, `ARC_GEMV_MT_GRF`, `ARC_H8_GRF`, `ARC_GEMM_XW_GRF`,
+  `ARC_X16_GRF`, `ARC_ATTN_FX_GRF`, `ARC_ATTN_DEC_GRF`, `ARC_MOE_RG_GRF`): it stays at 128 and the log names its
+  spill. The rebuild doesn't replace fitting: a rebuilt form has half the threads a core, so its line in a log is a
+  lead for the table above. A kernel that still spills after that, or was built at 256 already, takes its **narrower
+  form** where `zrt::narrow_form` (`zero/clrt.h`) lists one: a few defines that keep fewer values live and change no
+  sum's terms or order, each checked with ocloc 26.40 and on the laptop. The first: `gemm` QTYPE 101 without `-DACT32`
+  on DP4a, `-DTP=8` (8 tokens a step instead of 16), 15 scratch messages -> 0 on mtl-h / arl-h / dg2-g10 (a 140T's
   26.44: 288 bytes a thread). On the laptop, whose driver spills neither, TP 8 was faster too (the 27B `--act256`
   pp4096 111.5 -> 127-138 tok/s). The second (2026-12-10): `moe_rg`'s DP4a form, its 16-slot tile in two halves
   (`-DRG_TH=8`, the form `ARC_MOE_RG_TH=8` asks for), for zchef2k's A770 on Linux, whose compiler (IGC 2.28.4) spilled
   the whole tile at 256 registers (Q4_K 896 bytes a thread, Q5_K 288; ocloc 26.40 dg2-g10: neither form spills).
-  `ARC_SPILL_REBUILD=0` turns both off; `=2` is a test that takes every kernel as spilling and runs
-  both steps where they build (the logits must equal `=0`'s).
+  `ARC_SPILL_REBUILD=0` turns both off; `=2` is a test that takes every kernel as spilling and runs both steps where
+  they build (the logits must equal `=0`'s).
 
 ## The spill scan
 

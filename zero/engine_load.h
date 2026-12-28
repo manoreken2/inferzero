@@ -45,7 +45,10 @@
     // (Xe-LPG with the float copy: 256 registers. ocloc 26.40 mtl spills its -DH8F form, one register written to
     //  scratch and read back (2 scratch messages; 0 without H8F, 0 with 256 registers); the same arithmetic, 2026-11-26)
     const bool rq256 = !h8f_defs_.empty() && zrt::integrated() && zrt::xe_lpg() && !cl_.xmx;
-    k_rmsnorm_ = kernel("ops", (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_, "rmsnorm_quant");
+    if (outch_ < 0) outch_find();  // (ARC_OUTCH=1, zero/engine_outch.h)
+    const std::string oc = outch_ < 0 ? std::string() : " -DOUTCH=" + std::to_string(outch_);
+    k_rmsnorm_ = kernel("ops", (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_ + oc,
+                        "rmsnorm_quant");
     if (hp.inkling) {  // (Inkling 2: its own kernels, built as used, zero/engine_inkling.h; quant_rows' k_swiglu_)
       k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
       auto tabs = build_iq_tables();
@@ -715,7 +718,7 @@
   // A matrix with its rows padded to Np rows of zeros and, for a type of small blocks (32 / 64: Q8_0, IQ4_NL, Q2_0)
   // whose K is not whole superblocks, its columns to padded_k(K) (zero blocks): Flash Next's 640-wide shared expert as 768 (the extra outputs are 0).
   GpuWeight load_w_pad(const std::string& name, int Np) {
-    const GgufTensor& t = mat(f_.get(name));
+    const GgufTensor& t = mat(T(name));
     const int K = (int)t.dims[0], N = (int)t.dims[1];
     // (more rows than the model's dimension: the padded copy below has room for Np rows only)
     if (N > Np) throw std::runtime_error("unexpected tensor shape: " + name + " has " + std::to_string(N) + " rows, the model " + std::to_string(Np));
@@ -999,6 +1002,9 @@
   // them as the model's own; its output / token_embd are not taken (the model's are used: drafts are verified anyway).
   // Runs before load_hparams (no pointer into f_'s tensor list is kept yet). Without --mtp: nothing.
   void adopt_mtp_file() {
+    // (runs before load_hparams(), where hp.n_layer is still 0, so pp_last() cannot be used here;
+    //  PpEngine::stage_options() clears mtp_block on earlier stages)
+    if (opt.pp_size > 1 && !opt.mtp_block) return;
     const std::string a = f_.get_str("general.architecture");
     // (--draft dflash without a DFlash2 folder still drafts with the block, as init() decides after this)
     // (qwen35: a fine-tune shipped without its nextn block takes its base model's, e.g. the Qwen3.8 27B
@@ -1133,12 +1139,17 @@
           L.xin = buf(rows * hp.conv_dim() * 4);
           L.qkvin = buf(rows * hp.conv_dim() * 4);
           L.abin = buf(rows * 2 * hp.ssm_nv * 4);
-          mem_mtp_ += gpu_bytes - g0;  // (the state of a verification pass, for rejected drafts)
+          const size_t rb = gpu_bytes - g0;
+          mem_mtp_ += rb;  // (the state of a verification pass, for rejected drafts)
+          mem_mtp_rb_ += rb;
         }
-      } else {
-        // ARC_TP_ATT_KVSPLIT: idle shards still load their one kv-head's weights and KV cache; attention compute is skipped.
+      } else if (!tp_att_idle_) {
         load_attn(L, p);
       }
+      // (ARC_TP_ATT_KVSPLIT: a shard past the kv-heads (tp_att_idle_) skips the attention, tp_attn_idle, so it loads
+      //  neither the layer's attention weights nor its KV cache; ctx_bytes counts none, and the expert cache and
+      //  --ctx auto get the room. hp.n_head_kv stays 1 there, so no kernel changes. The KV walkers (kv_layers,
+      //  zero_context, the slots' roles) skip the layers without buffers, as every shard still takes part. #202)
       if (hp.moe) {
         load_moe(L, p);
       } else if ((hp.qwen3 || (float_type(f_.get(p + "ffn_gate.weight").type) && !getenv("ARC_NO_GU_FLT"))) &&

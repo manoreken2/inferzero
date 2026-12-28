@@ -134,7 +134,8 @@ try {
     } else { "" }
     $tok = if ($o1 -match 'launches: (\d+) per token') { [int]$matches[1] } else { -1 }
     $chunk = 0
-    foreach ($mm in [regex]::Matches($o2, '\((\d+) launches\)')) { $chunk += [int]$mm.Groups[1].Value }
+    # (the kernel table's rows only: a row with a '|' after its name lists launches of that table again, by weight type)
+    foreach ($mm in [regex]::Matches($o2, '(?m)^[^|\r\n]*\((\d+) launches\)')) { $chunk += [int]$mm.Groups[1].Value }
     $abtok = if ($o1 -match 'activation bytes: (\d+) per token') { [double]$matches[1] } else { -1 }
     $abchunk = if ($o1 -match 'activation bytes: (\d+) a 512-row prompt') { [double]$matches[1] } else { -1 }
     $hostus = Get-HostUs $o1

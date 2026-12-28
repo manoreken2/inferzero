@@ -6,16 +6,19 @@ Help of two kinds moves it most: **measurements from your hardware** and **code*
 
 ## Where the speed is still missing
 
-Measured, not guessed (details in [docs/xe2-tuning.md](docs/xe2-tuning.md) and [docs/before-after.md](docs/before-after.md)):
+From owners' runs (details in [docs/xe2-tuning.md](docs/xe2-tuning.md) and
+[docs/before-after.md](docs/before-after.md)):
 
-| Hardware | What is measured | Where it could be |
+| Hardware | Where it stands (December 2026) | What helps most |
 |---|---|---|
-| Arc 140T (Arrow Lake-H iGPU) | the prompt GEMM at ~33 % of the XMX int8 peak | ~85 % with its operands in L1 (`bin\xw_peak --probe`) |
-| Arc Pro B70 | the prompt GEMMs at ~62 % of the int8 peak; generation at ~62 % of the memory bandwidth | int8 GEMMs at 80 %+ are known on this card; int4 GEMVs reach 89-97 % of bandwidth |
-| Arc B580 (12 GB) | generation at 61-70 % of bandwidth on the 4B / 9B; Flash Next limited by PCIe copies of its experts | more of the bandwidth; a smaller expert cache waste; fewer copies |
-| Several GPUs | on Windows the sums go through host memory; a slow link (PCIe x4) halves a split model's prompt speed | GPU-to-GPU sums where the driver allows them (done on Linux); a layer split for slow links |
-| Arc A770 / A750 / A580 (Alchemist) | first runs only (issue #35) | almost everything is untuned |
-| Core Ultra iGPUs (Meteor Lake, Lunar Lake, Panther Lake) | tuned on one 125H laptop; the B390 measured by one user | every other laptop |
+| Arc Pro B70 | Qwen4 35B-A3B writes code at 142 tok/s (fast mode, MTP); the goal is 200 | runs of new releases, with and without a drafter |
+| Arc Pro B60 | measured often; the goals for Qwen4 are a 4,000 tok/s prompt (fast mode) and 105 tok/s without a drafter | runs with a switch and without it, in turns |
+| Arc B580 / B570 / Pro B50 | mixture-of-experts models larger than the card wait for copies of their experts | runs with such models, on PCIe 3, 4 and 5 |
+| Arc A770 / A750 / A580 / A380 | an A770 reads a 4K prompt on the 27B at about 2,050 tok/s; the goal is 2,200 | the A750, A580 and A380, and Windows against Linux |
+| Core Ultra iGPUs with XMX (140T, 140V, B390) | tuned from a few owners' runs | every laptop: power limits and memory differ |
+| Core Ultra iGPUs without XMX (Meteor Lake, Arrow Lake-S) | tuned on one Core Ultra 5 125H | other processors with more or fewer cores |
+| Iris Xe / UHD (11th-13th gen Core) | the prompt is behind llama.cpp's Vulkan on the one laptop compared | kernel work: these GPUs have small registers and no XMX |
+| Several GPUs | the tensor split wants cards of one kind; drafting on a split is partly done; on Windows the sums go through host memory | runs on 2, 3 and 4 cards, and on slow PCIe slots |
 
 The open work, in order, is in [QUEUE.md](QUEUE.md) ("Open now" at the top) and
 [docs/plan-2026-11-30.md](docs/plan-2026-11-30.md).
@@ -52,6 +55,9 @@ This is the most useful thing most people can do: we can only tune for a card so
    [#130](https://github.com/rizagp/inferzero/issues/130) Iris Xe / UHD, [#131](https://github.com/rizagp/inferzero/issues/131)
    several cards (step 3). Bugs and crashes go in an issue of their own.
 
+**Accuracy on real work:** the coding task tests show whether a faster mode still solves the task. Your card writes the
+answers, we build and test them: [docs/task-tests.md](docs/task-tests.md).
+
 Don't set `ARC_GEMM_SHARED` or use the kit's `-Shared` unless a test ask says so. When a switch is asked for in a
 thread, a run with it and one without, alternated, is worth more than a single number.
 
@@ -67,20 +73,25 @@ the engine or the kernels.
 
 **The rules a change is held to:**
 - **Accuracy.** Every model's next-token KL against the f32 reference (`tools/ref_forward.cpp`, `runz --kl-ref`) stays
-  at or below 0.015. A change meant to give the same results is checked bit for bit: `runz --dump-logits` before and
-  after, the files identical.
-- **Discrete-card code** goes in `zero/xe2/` and kernel files of its own; multi-GPU code in `zero/mgpu/`. The iGPU
-  path must stay bit-identical.
+  at or below 0.015 (speech models below 0.01). The opt-in fast mode of Flash Next and Qwen4 (`--fast`) may reach
+  about 0.05 on markdown and code. A change meant to give the same results is checked bit for bit: `runz --dump-logits`
+  before and after, the files identical.
+- **The shared design comes first** ([docs/design-shared-gemm.md](docs/design-shared-gemm.md)). Matrix products,
+  experts and attention are moving into one shared layer, `zero/gemm/`, so a gain reaches every model that uses it:
+  - how a product or an attention runs (its route, rows, tile, registers) is chosen by the planner and its strategy in
+    `zero/gemm/strategies/` and by the attention plan, not in a model's file;
+  - a GPU kind's measured defaults go in its entry, `zero/gemm/kind_defaults.h`.
+- **Other code has its place:** multi-GPU code in `zero/mgpu/`, the CPU's shares in `zero/cpu/`, XMX code in
+  `zero/xe2/` and kernel files of its own. The other GPU kinds must stay bit-identical.
 - **Every speed or accuracy change** gets a row in [docs/before-after.md](docs/before-after.md) (measured the same way
   before and after) and a CHANGELOG entry. A new switch starts opt-in until a card measures it faster.
 - **Memory:** extra VRAM or RAM only opt-in or from the room left free at load, and the load log says what it took.
-- **Nothing a user runs may need Python.**
+- **No Python in the repository:** tools are C++, PowerShell or bash.
 
 **Good places to start:**
-- the issues labelled [good first issue](https://github.com/rizagp/inferzero/labels/good%20first%20issue) and
-  [help wanted](https://github.com/rizagp/inferzero/labels/help%20wanted);
-- a kernel on a card you own: `bench/` has micro-benchmarks for the GEMMs (`xw_peak`; `gpu_sweep.ps1` / `.sh` sweeps every setting and tile with a model), the GEMVs
-  (`gemv_bench`), attention (`attn_bench`) and memory (`bw_bench`);
+- the issues labelled [help wanted](https://github.com/rizagp/inferzero/labels/help%20wanted);
+- a kernel on a card you own: `bench/` has micro-benchmarks for the GEMMs (`xw_peak`), the GEMVs (`gemv_bench`),
+  attention (`attn_bench`) and memory (`bw_bench`); `gpu_sweep.ps1` / `.sh` sweeps every setting and tile with a model;
 - Linux: the port works headless (`serverz`); packaging for more distributions, and the Docker / Kubernetes files in
   the repository, are untested by us;
 - the web UI (`webui/index.html`, one file) and the launchers (`scripts/`).
@@ -116,6 +127,8 @@ saves a round trip; most items take a minute on a small change.
   - **no state left behind:** a start-up check or a test switch leaves the engine exactly as it found it.
 - **Switches and defaults:**
   - a new switch is off by default until a card measures it faster, and on or off where the docs say;
+  - a new switch is in the lists: run `scripts\gen-switch-list.ps1` and `scripts\gen-switch-registry.ps1`, then
+    `tests\test_switch_list.ps1` and `tests\test_switch_registry.ps1` pass;
   - its start line shows when it is in use, and the log says when it is set but left out (for example when a load-time
     check takes another path);
   - every caller of a changed default is checked, and the other GPUs and models stay unchanged;
@@ -124,6 +137,7 @@ saves a round trip; most items take a minute on a small change.
   - a kernel launched without a local size (`run(..., nullptr)`) must not depend on `get_local_size()` beyond
     size-agnostic loops;
   - no barriers in divergent control flow;
+  - a new kernel has its row in [docs/routes.md](docs/routes.md) (`tests/test_route_table.ps1`);
   - local memory sized for an explicit work-group size;
   - register spills counted (ocloc 26.40, `tools/kernel_isa.sh`, for DG2 and BMG) and named in the description; a form
     that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
@@ -142,7 +156,8 @@ saves a round trip; most items take a minute on a small change.
 **Pull requests.** [docs/pull-requests.md](docs/pull-requests.md) says how a change gets in:
 - an issue first for anything beyond a small fix;
 - one topic per pull request, rebased on `main`;
-- what the description must hold (the template asks for it): accuracy, speed measured A B B A, the start lines, spills, what wasn't tested;
+- what the description must hold (the template asks for it): accuracy, speed measured A B B A, the start lines, spills,
+  what wasn't tested;
 - how it's reviewed, and what doesn't merge.
 
 We merge after checking the results on the hardware we have, and rewrite the CHANGELOG and docs text in the project's
@@ -166,7 +181,9 @@ Open an issue, not a pull request. In it:
   wasn't taken;
 - **its graph's source:** where the forward pass is defined (for example llama.cpp's `src/models/<name>.cpp`), and
   the GGUF files people use (the quantizations, the uploaders);
-- **what is new in it** against the models here: a layer type, an attention form, an activation, routing.
+- **what is new in it** against the models here: a layer type, an attention form, an activation, routing;
+- **who will test it, and on which cards.** We develop on one laptop with an integrated GPU, so much of a new model's
+  testing rests on you and other owners. A model too large for that laptop can't be checked here at all.
 
 Wait for a yes on the issue. A model that differs only in sizes from one inferzero runs (a new Qwen3.5 dense size)
 may need no engine code at all: say so in the issue.
@@ -186,7 +203,7 @@ Every type the engine reads today (`src/quants.h`, `is_w8_type`), on every matri
 - **packed formats:** the GSQ 2-bit experts;
 - **plain floats:** BF16, F16 and F32 matrices, which go through Q8_0 or stay f32 where the engine keeps them.
 
-Through the engine's matrix calls, these come for free: a model that calls `matmul` / `matmul1` gets every type and
+Through the engine's matrix calls, these come for free: a model that calls `linear` gets every type and
 every GPU path below. What has to be checked is the model's own steps around them, on the files people actually use.
 Test at least the uploaders' common mixes (unsloth's UD-Q4_K_XL / UD-Q8_K_XL, bartowski's or ggml-org's Q4_K_M /
 IQ4_XS / Q8_0), and one file per type family the model's own kernels touch.
@@ -275,17 +292,21 @@ support:
 
 #### Switches
 
-There are over 300 `ARC_*` switches. A model must work with every switch that applies to the layer types it uses,
-or the engine must refuse that switch for it at load, with a message naming the switch. "Works" means correct output:
-the same as without the switch where the switch promises bit-identical results, within the KL limits otherwise.
-`bench/gpu_sweep.ps1` / `.sh` runs the switches with a model; its runs on the model are part of the review. A
-registry of the switches with the layers and GPUs each applies to is planned
-([docs/plan-2026-11-30.md](docs/plan-2026-11-30.md) section 6). When it exists, the model's row in it replaces this
-paragraph.
+There are over 400 `ARC_*` switches (`scripts/switches.tsv` lists them all). A model must work with every switch that
+applies to the layer types it uses, or the engine must refuse that switch for it at load, with a message naming the
+switch. "Works" means correct output: the same as without the switch where the switch promises bit-identical results,
+within the KL limits otherwise. `bench/gpu_sweep.ps1` / `.sh` runs the switches with a model; its runs on the model are
+part of the review.
 
 ### 3.3 Where the code goes
 
-Inkling 2 Mini is the most recent model added, and the example to follow (`zero/engine_inkling.h`).
+**A new model is built on the shared design** ([docs/design-shared-gemm.md](docs/design-shared-gemm.md)): the shared
+calls do the matrix products, the experts and the attention, and the model's file holds only what is the model's own.
+The older models are still moving to this design, so the code around it changes: rebase on `main` often. Where a
+shared part lacks something the model needs, ask on the issue before writing a separate version.
+
+Inkling 2 Mini is the most recent model added, and the example for the file's layout (`zero/engine_inkling.h`). Its
+attention kernels are its own; for a new model's attention, follow `zero/engine_qwen.h`.
 
 - **`zero/engine_<model>.h`:** the model's part of the Engine class, included inside the class body. Everything that
   is only this model's lives there: its hyperparameters (`load_hparams_<model>`), its weights, and its layer's forward
@@ -302,15 +323,20 @@ Inkling 2 Mini is the most recent model added, and the example to follow (`zero/
 - **Several GPUs:** the shard's tensors in `zero/mgpu/engine_tp_shard.h`, its server calls in `tp_mirror.h`, the
   layer split's stage boundaries where the model needs them.
 - **Kernels: reuse first.**
-  - **Matrix products** go through `matmul` / `matmul1`. They choose the GEMM / GEMV for each type and GPU, XMX and
-    H8 among them.
+  - **Matrix products** go through the shared GEMM layer (`zero/gemm/`): `linear`, `linear_f32`, and `layer_moe` for
+    the experts. It chooses the GEMM / GEMV for each type and GPU, XMX and H8 among them.
+  - **Attention** takes its route from the attention plan (`attn_route`, `attn_plan`, `attn_note` in
+    `zero/gemm/strategies/attn.h`), as `zero/engine_qwen.h` does.
+  - **Settings per GPU kind** go in `zero/gemm/kind_defaults.h`; the model's file has no `if` on a GPU kind.
+  - **To check it,** `ARC_GEMM_PLAN=1` prints the route of each product and attention. Each should have a catalog
+    entry.
   - **Norms, quantization, attention, DeltaNet, and the MoE routing and expert kernels** exist in `gemm.cl`,
     `decode.cl`, `ops*.cl` and `moe.cl`. Read them before writing one.
   - **Only steps no existing kernel covers** (a new activation, a norm of the model's own) go in a new part,
     `zero/kernels/ops_<model>.cl`, added last to `KernelParts::kOps` (`zero/clrt.h`): a part builds together with
     the parts before it.
-  - **Discrete-card or multi-GPU variants** of the model's own kernels go in `zero/xe2/` and `zero/mgpu/` with their
-    own files, as every such kernel does.
+  - **XMX or multi-GPU variants** of the model's own kernels: kernel files of their own, their host code in
+    `zero/xe2/` and `zero/mgpu/`.
 - **The f32 reference:** `tools/ref_forward.cpp` runs the model (a `tools/ref_<model>.h`, as `ref_inkling2.h`).
   Every accuracy check is measured against it, so a model without one doesn't merge.
 - **An encoder:**
@@ -339,7 +365,7 @@ Inkling 2 Mini is the most recent model added, and the example to follow (`zero/
 
 ### 3.5 Order of work and testing
 
-1. **Correctness on one GPU:** one conversation, the KL against the f32 reference within the limits of
+1. **Correctness on one GPU, on the shared calls:** one conversation, the KL against the f32 reference within the limits of
    section 2 (mean KL at or below 0.015, the max reported, the same top token at 98 % or more of
    positions outside the reference's near-ties), over a prompt and a generated answer of a few hundred tokens each.
 2. **Every weight type** of 3.2, file by file: load, KL, `--dump-logits` stable from run to run.
@@ -359,11 +385,6 @@ Inkling 2 Mini is the most recent model added, and the example to follow (`zero/
 
 Large work lands as a series of pull requests on the model's branch, each reviewed. The model is listed in the
 launchers and the README only when 3.2 holds.
-
-**A redesign is planned:** one shared GEMM layer, the steps around it fused per GPU, and fewer switches. It will
-change how `engine.h` calls the matrix products and how the kernel files are laid out. To keep the model's rebase
-small, keep everything model-specific in its own files behind the hooks, call `matmul` / `matmul1` and the engine's
-helpers rather than kernels directly, and rebase on `main` often ([docs/pull-requests.md](docs/pull-requests.md)).
 
 ## Talk
 

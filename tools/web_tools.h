@@ -43,6 +43,13 @@ struct Page {
   bool cut = false;                            // (the body stopped at max_bytes: there was more)
   bool too_big = false;                        // (whole or nothing, and its Content-Length was over the limit: not read)
   bool timed_out = false;                      // (the body stopped early: the deadline, a stall or a dropped connection)
+  int64_t length = -1;                         // (Content-Length; -1: not said, or of a compressed body)
+};
+// get()'s body handed on as it arrives instead of kept in Page::body (a download, tools/server_download.h). write:
+// false stops the transfer. stall_ms: the longest wait for the connection, the answer or the next bytes
+struct Stream {
+  std::function<bool(const char*, size_t)> write;
+  int stall_ms = 30000;
 };
 
 struct Result {
@@ -283,13 +290,16 @@ struct CurlHop {
   Page* p = nullptr;
   size_t max_bytes = 0;
   const std::function<size_t(const Page&, bool& whole)>* limit = nullptr;
-  bool head_done = false, decided = false, stopped = false, refused = false, has_len = false;
+  const Stream* stream = nullptr;
+  size_t total = 0;  // (of the body so far)
+  bool head_done = false, decided = false, stopped = false, refused = false, has_len = false, coded = false;
   uint64_t content_length = 0;
   std::string location;
   void decide() {  // (from the headers, before the body: once, as the WinHTTP path does after its response)
     if (decided) return;
     decided = true;
     bool whole = false;
+    if (has_len && (!coded || stream)) p->length = (int64_t)content_length;
     if (*limit) max_bytes = std::min(max_bytes, (*limit)(*p, whole));
     if (whole && has_len && content_length > max_bytes) p->too_big = true;  // (whole or nothing: nothing read)
   }
@@ -302,7 +312,7 @@ inline size_t curl_header(char* d, size_t sz, size_t n, void* user) {
     const size_t sp = line.find(' ');
     h.p->status = sp == std::string::npos ? 0 : atoi(line.c_str() + sp + 1);
     h.p->content_type.clear(), h.p->disposition.clear(), h.location.clear();
-    h.has_len = false, h.head_done = false;
+    h.has_len = false, h.coded = false, h.head_done = false;
     return sz * n;
   }
   if (line.empty()) {
@@ -317,6 +327,7 @@ inline size_t curl_header(char* d, size_t sz, size_t n, void* user) {
   if (k == "content-type") h.p->content_type = v;
   else if (k == "content-disposition") h.p->disposition = v;
   else if (k == "location") h.location = v;
+  else if (k == "content-encoding") h.coded = lower(v) != "identity";
   else if (k == "content-length") h.has_len = true, h.content_length = strtoull(v.c_str(), nullptr, 10);
   return sz * n;
 }
@@ -327,15 +338,16 @@ inline size_t curl_body(char* d, size_t sz, size_t n, void* user) {
   if (st >= 300 && st < 400) return k;  // (a redirect's body: not kept)
   h.decide();
   if (h.p->too_big || h.max_bytes == 0) { h.stopped = true; return 0; }  // (0: libcurl stops, CURLE_WRITE_ERROR)
-  std::string& b = h.p->body;
-  const size_t room = h.max_bytes - b.size();
+  const size_t room = h.max_bytes - h.total, take = std::min(k, room);
+  if (h.stream) {
+    if (take && !h.stream->write(d, take)) { h.stopped = true; return 0; }
+  } else h.p->body.append(d, take);
+  h.total += take;
   if (k > room) {  // (more than the limit: cut, the transfer stopped; exactly max_bytes long is not cut)
-    b.append(d, room);
     h.p->cut = true;
     h.stopped = true;
     return 0;
   }
-  b.append(d, k);
   return k;
 }
 inline int curl_open_socket(void* user, int /*purpose*/, curlm::curl_sockaddr* a) {
@@ -352,7 +364,7 @@ inline int curl_open_socket(void* user, int /*purpose*/, curlm::curl_sockaddr* a
   return (int)plat::sock_open(a->family, a->socktype, a->protocol);
 }
 inline Page get_curl(std::string url, size_t max_bytes, int timeout_ms, const std::string& accept_lang, const std::string& accept,
-                     const std::function<size_t(const Page&, bool& whole)>& limit) {
+                     const std::function<size_t(const Page&, bool& whole)>& limit, const Stream* stream) {
   Page p;
   const curlm::Api& c = curlm::api();
   if (!c.ok) {
@@ -390,6 +402,7 @@ inline Page get_curl(std::string url, size_t max_bytes, int timeout_ms, const st
     hs.p = &p;
     hs.max_bytes = max_bytes;
     hs.limit = &limit;
+    hs.stream = stream;
     curlm::CURL* e = ah.empty() ? nullptr : c.easy_init();
     if (!e) {
       p.error = "cannot connect to " + h8;
@@ -408,11 +421,17 @@ inline Page get_curl(std::string url, size_t max_bytes, int timeout_ms, const st
     c.easy_setopt(e, curlm::OPT_FOLLOWLOCATION, 0L);
     if (c.easy_setopt(e, curlm::OPT_PROTOCOLS_STR, "http,https") != curlm::E_OK)  // (curl < 7.85: the bit mask)
       c.easy_setopt(e, curlm::OPT_PROTOCOLS, (long)(curlm::PROTO_HTTP | curlm::PROTO_HTTPS));
-    c.easy_setopt(e, curlm::OPT_ACCEPT_ENCODING, "");  // (every coding this libcurl decodes)
+    // (every coding this libcurl decodes; a download as it is, so its size is known before and the bytes are its own)
+    if (!stream) c.easy_setopt(e, curlm::OPT_ACCEPT_ENCODING, "");
     c.easy_setopt(e, curlm::OPT_HTTP_VERSION, (long)curlm::HTTP_VERSION_2TLS);
     c.easy_setopt(e, curlm::OPT_NOSIGNAL, 1L);  // (no SIGALRM for the timeouts: the server has many threads)
     c.easy_setopt(e, curlm::OPT_TIMEOUT_MS, (long)std::max(1, ms));
-    c.easy_setopt(e, curlm::OPT_CONNECTTIMEOUT_MS, (long)std::max(1, 2 * ms / 3));  // (resolve and connect, as WinHTTP's thirds)
+    c.easy_setopt(e, curlm::OPT_CONNECTTIMEOUT_MS,  // (resolve and connect, as WinHTTP's thirds)
+                  (long)std::max(1, stream ? std::min(2 * ms / 3, stream->stall_ms) : 2 * ms / 3));
+    if (stream) {  // (under 1 byte a second for that long: stopped)
+      c.easy_setopt(e, curlm::OPT_LOW_SPEED_LIMIT, 1L);
+      c.easy_setopt(e, curlm::OPT_LOW_SPEED_TIME, (long)std::max(1, stream->stall_ms / 1000));
+    }
     c.easy_setopt(e, curlm::OPT_HEADERFUNCTION, (curlm::data_fn)curl_header);
     c.easy_setopt(e, curlm::OPT_HEADERDATA, &hs);
     c.easy_setopt(e, curlm::OPT_WRITEFUNCTION, (curlm::data_fn)curl_body);
@@ -469,9 +488,9 @@ inline Page get_curl(std::string url, size_t max_bytes, int timeout_ms, const st
 // whose limits it does not concern; Content-Length counts compressed bytes, the limit decompressed ones)
 inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 15000, const std::string& accept_lang = "en-US,en;q=0.9",
                 const std::string& accept = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
-                const std::function<size_t(const Page&, bool& whole)>& limit = {}) {
+                const std::function<size_t(const Page&, bool& whole)>& limit = {}, const Stream* stream = nullptr) {
 #ifndef _WIN32
-  return get_curl(std::move(url), max_bytes, timeout_ms, accept_lang, accept, limit);
+  return get_curl(std::move(url), max_bytes, timeout_ms, accept_lang, accept, limit, stream);
 #else
   Page p;
   const auto t0 = std::chrono::steady_clock::now();
@@ -481,7 +500,8 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
                               WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!ses) { p.error = "WinHttpOpen failed"; return p; }
   DWORD dec = WINHTTP_DECOMPRESSION_FLAG_ALL;
-  WinHttpSetOption(ses, WINHTTP_OPTION_DECOMPRESSION, &dec, sizeof dec);
+  // (a download as it is: its size is known before, and the bytes are the file's own)
+  if (!stream) WinHttpSetOption(ses, WINHTTP_OPTION_DECOMPRESSION, &dec, sizeof dec);
   DWORD h2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
   WinHttpSetOption(ses, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2, sizeof h2);
   WinHttpSetTimeouts(ses, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -492,7 +512,7 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
     return (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
   };
   auto receive_within = [&](HINTERNET rq) {
-    DWORD ms = (DWORD)std::max(1, left());
+    DWORD ms = (DWORD)std::max(1, stream ? std::min(left(), stream->stall_ms) : left());
     WinHttpSetOption(rq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
     WinHttpSetOption(rq, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms);
   };
@@ -536,7 +556,8 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
     DWORD noredir = WINHTTP_DISABLE_REDIRECTS;
     WinHttpSetOption(rq, WINHTTP_OPTION_DISABLE_FEATURE, &noredir, sizeof noredir);
     const std::wstring hdr = widen("Accept: " + accept + "\r\nAccept-Language: " + accept_lang + "\r\n");
-    const int third = std::max(1, ms / 3);  // (resolve, connect and send: a third of what is left each)
+    // (resolve, connect and send: a third of what is left each, a download's stall time at most)
+    const int third = std::max(1, stream ? std::min(ms / 3, stream->stall_ms) : ms / 3);
     WinHttpSetTimeouts(rq, third, third, third, std::max(1, ms));
     bool ok = WinHttpSendRequest(rq, hdr.c_str(), (DWORD)hdr.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
     if (ok) {
@@ -573,14 +594,16 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
         if (st != 304) p.error = "a redirect (HTTP " + std::to_string(st) + ") without a Location";  // (G9; a 304 is no redirect, R6)
       }
       bool whole = false;
+      // (as text: the number form stops at 4 GB. A body WinHTTP decompresses has no such header any more)
+      sz = sizeof buf;
+      if (WinHttpQueryHeaders(rq, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, buf, &sz,
+                              WINHTTP_NO_HEADER_INDEX))
+        p.length = (int64_t)wcstoll(buf, nullptr, 10);
       if (limit) max_bytes = std::min(max_bytes, limit(p, whole));
-      if (whole) {
-        DWORD cl = 0;  // (a whole-or-nothing file announcing more than its limit: nothing read)
-        sz = sizeof cl;
-        if (WinHttpQueryHeaders(rq, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &cl, &sz, WINHTTP_NO_HEADER_INDEX) &&
-            cl > max_bytes)
-          p.too_big = true;
-      }
+      // (a whole-or-nothing file announcing more than its limit: nothing read)
+      if (whole && p.length > 0 && (uint64_t)p.length > max_bytes) p.too_big = true;
+      size_t total = 0;  // (of the body so far)
+      std::string part;  // (a stream's bytes of one read)
       for (; !p.too_big && max_bytes > 0;) {
         if (left() <= 0) {  // (the deadline in the middle of the body: not whole)
           p.timed_out = true;
@@ -593,15 +616,17 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
         //  query of 0 bytes is the end)
         if (!WinHttpQueryDataAvailable(rq, &avail)) { p.timed_out = true; break; }
         if (!avail) break;
-        const size_t old = p.body.size();
-        avail = (DWORD)std::min<size_t>(avail, max_bytes - old);  // (old < max_bytes: the loop stops at max_bytes)
-        p.body.resize(old + avail);
+        std::string& b = stream ? part : p.body;
+        const size_t old = stream ? 0 : total;
+        avail = (DWORD)std::min<size_t>(avail, max_bytes - total);  // (total < max_bytes: the loop stops there)
+        b.resize(old + avail);
         DWORD got = 0;
-        if (!WinHttpReadData(rq, p.body.data() + old, avail, &got)) { p.body.resize(old); p.timed_out = true; break; }
-        p.body.resize(old + got);
+        if (!WinHttpReadData(rq, b.data() + old, avail, &got)) { b.resize(old); p.timed_out = true; break; }
+        b.resize(old + got);
         if (got == 0) break;  // (a read of nothing: the end, not a reason to ask again until the deadline, G6)
-        if (p.body.size() >= max_bytes) {
-          p.body.resize(max_bytes);
+        if (stream && !stream->write(b.data(), got)) break;  // (stopped by its reader, which knows why)
+        total += got;
+        if (total >= max_bytes) {
           DWORD more = 0;  // (exactly max_bytes long is not cut)
           p.cut = WinHttpQueryDataAvailable(rq, &more) && more > 0;
           break;

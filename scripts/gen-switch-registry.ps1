@@ -72,6 +72,7 @@ $docs = Get-Names (@(Get-ChildItem docs -Filter *.md | ForEach-Object { $_.FullN
 $rules = @(
   @('^(GPU_WAIT_S|GPU_FAULT_TEST|IGNORE_HANG|WAIT_STATS|ZE_WATCH|ZE_SYNC_EACH|TP_HANG|TP_TIMEOUT|XBUILD_STALL_S)$', 'the failsafe', 'no'),
   @('^(SELFTEST_|SELF_CHECK|TEST_DRIVER|FAKE_OOM|FAIL_PASS|XBUILD_TEST_|XBUILD_STALL_TEST|TP_SIM|TP_LINKS_SIM|TP_OOM|SPEECH_OOM|DSP_ORACLE|DSP_CHECK|DSP_CMP|EXPERTS_CHECK|PACK_CHECK|XCHECK|XVERIFY|XBUILD_VERIFY|GV_PROBE|GEMM_XW_DIAG|H8_E2E|ATTN_XEMU|GDN_XEMU|MOE_RG_XEMU|XMX_Q8_TEST|MOE_XW8_TEST|XFILL_OOM_TEST|PLE_CHECK|CHECK_ROUTES)', 'tests', 'no'),
+  @('^ZE_GROUP_CHECK$', 'tests', 'no'),
   @('^(VIS_LM|VIS_EMB|VIS_STATE|VIS_TEXT|VIS_CTX|AUDIO_)', 'tests', 'no'),  # (the test tools' own: vision_testz, the audio harness)
   @('^(DBG_|DEBUG_|DUMP_|INK_DUMP|DSP_DUMP|PROF|LAUNCH_STATS|GEMM_PLAN|XTRACE|XHIST|LOG_|BENCH_RUNS|KL_|KLIST|GC_)', 'logs, profiles and the KL tools', 'no'),
   @('^PP_MARKS$', 'logs, profiles and the KL tools', 'no'),
@@ -80,7 +81,9 @@ $rules = @(
   @('^(X16)', 'the f16 GEMM', 'yes'),
   @('^(H8)', 'H8 (rotated int8 prompt GEMMs)', 'yes'),
   @('^PROMPT_GRF$', 'the prompt GEMMs', 'yes'),
-  @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|WIDE_ROWS|TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$|VCG|VGDEFS|VWGY)', 'the prompt GEMMs', 'yes'),
+  @('^OUTCH$', 'the prompt GEMMs', 'no'),  # (the residual's outlier channel kept exact around every product)
+  @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
+  @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
   @('^(GEMV|GV|HEAD_Q)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
@@ -92,7 +95,8 @@ $rules = @(
   @('^(COPY_|DFL_|DSP_|MTP_|SELFTEST_DRAFT)', 'drafting', 'no'),
   @('^(NPU)', 'the NPU', 'yes'),
   @('^(HOST_CPU|HOST_GEMV)', 'the host CPU', 'yes'),
-  @('^(WH_GEMV|WH_Q2|WH_ARSG|WH_RB|WH_FT|VIT_F32|VIT_Q2|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
+  @('^(WH_GEMV|WH_Q2|WH_ARSG|WH_RB|WH_FT)', 'the encoders (vision, audio, speech)', 'yes'),
+  @('^(VIT_F32|VIT_Q2|VIT_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
   @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
   @('^(G4_)', 'a model''s own path: Gemma 4', 'yes'),
@@ -100,7 +104,7 @@ $rules = @(
   @('^(INK_)', 'a model''s own path: Inkling 2', 'yes'),
   @('^(Q3_)', 'a model''s own path: Qwen3', 'yes'),
   @('^(GPU_MEM_GB|HOST_KEEP_GB|HOST_WEIGHTS_GB|DRIVER_RESERVE_GB|FIT_PARTS|SLOT_BYTES|PROMPT_WARM|WDDM_BUDGET|IGPU_RAM_CHECK)', 'memory and the memory plan', 'no'),
-  @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL)', 'command submission', 'no'),
+  @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL|ZE_UNORDERED)', 'command submission', 'no'),
   @('^(NO_KCACHE|KCACHE_GB|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)', 'the kernels'' build and cache', 'no'),  # (GRF: the register-file sweep's test)  # (KCACHE_GB: the kernel cache on disk)
   @('^(DATA_DIR|MODEL_DIRS|JSON_PREFIX|JSON_FREE|JSON_FIRST|TOOL_CONSTRAINT)', 'the server and its files', 'no'),
   @('^(TOOL_PREFIX|HF_RATE|PROMPT_CKPT_GB|PROMPT_LAYERS)', 'the server and its files', 'no')  # (HF_RATE: downloads)
@@ -156,10 +160,10 @@ $overrides = @{
   MOE_G = $cat; FA_FS = $cat; FA_GR = $cat; FA_HL = $cat; FA_QB = $cat; HCF_ROWS = $cat
   GPREP_GRF = "catalog GRF setting, the switch retired"
   # (retired with their old kernels or as aliases)
-  ARDEFS = $ret; ARSG = $ret; VCG = $ret; VGDEFS = $ret; VWGY = $ret; CT = $ret; WH_GEMV = $ret; FA_GH = $ret
+  ARDEFS = $ret; ARSG = $ret; CT = $ret; WH_GEMV = $ret; FA_GH = $ret
   DS_ATTN_GH = $ret; DS_ATTN1 = $ret; DS_IX1 = $ret; DS_MIX1 = $ret; CONV_GRF = $ret; RG_IMUL = $ret; NVFP4_FOLD = $ret
   NO_GU_FLT = $ret; NO_QKV_FLT = $ret; NO_QZ_FLT = $ret; NO_QZAB16 = $ret; FN_Q2 = $ret
-  INK_F32SG = "retire (after the pilot)"; INK_STACK = "retire (after the pilot)"
+  INK_STACK = "retire (after the pilot)"
   QSA_DENSE = "retire (an alias of ARC_QSA=0)"; TP_LM = "retire (an alias of ARC_TP_OVERLAP)"
   # (what users set: never hidden or retired)
   NPU = $useropt; LOG_DIR = $useropt; LOG_LEVEL = $useropt; DATA_DIR = $useropt; MODEL_DIRS = $useropt; HF_RATE = $useropt
@@ -173,6 +177,11 @@ foreach ($k in @("MOE_GU2", "MOE_GU_MC")) { $overrides[$k] = $item7 }  # (fix/mo
 # (fix/moe-gateup-q-spill-r: ARC_MOE_GRF=256 reaches the down projection's prompt tiles too, not gate / up alone)
 $overrides["MOE_GRF"] = "catalog + tuner (since 2026-12-01 also the down projection's prompt tiles, TM 8 / 16)"
 foreach ($k in @("INK_DOWN_TILE")) { $overrides[$k] = $item7 }  # (fix/igpu-moe-down-tile-r)
+$overrides["VIT_XMX"] = "opt-in (GPUs with XMX): each kind to measure, then its default (KindEntry::vit_xmx)"
+$overrides["VIT_XMX_LANES"] = $hid  # (ARC_VIT_XMX=2's lanes, tests)
+$overrides["INK_SG"] =
+  "3 on Meteor Lake / Arrow Lake without XMX, else opt-in (bit for bit): the B60 / B70 / A770 to measure first"
+$overrides["INK_DOWN_RG"] = "opt-in (16-lane XMX): a B70 and a B60 to measure, then the default where it wins"
 foreach ($k in @("INK_MOE_GEMM", "INK_MOE_GEMM_MIN")) { $overrides[$k] = $item7 }  # (fix/ink-moe-gemm-r)
 foreach ($k in @("INK_ATTN_DEC", "INK_ATTN_DEC_CK", "INK_ATTN_DEC_PP")) { $overrides[$k] = $item7 }  # (fix/ink-attn-dec-r)
 foreach ($k in @("INK_ATTN_DEC_KB", "INK_ATTN_DEC_SG")) { $overrides[$k] = $item7 }  # (fix/ink-kv-heads, fix/ink-attn-sg32)
@@ -180,6 +189,10 @@ foreach ($k in @("INK_CHUNK_AUTO")) { $overrides[$k] = $item7 }  # (fix/ink-igpu
 # (the tests' own switches: a fallback's or a fill's out-of-memory forced, fix/xmx-check-q8, fix/xcache-fill-oom)
 foreach ($k in @("XMX_Q8_TEST", "XFILL_OOM_TEST", "MOE_XW8_TEST")) { $overrides[$k] = $hid }
 $overrides["INK_ATTN_OWN"] = $hid  # (fix/ink-buf-alias: the attention rows in buffers of their own again, an A/B)
+# (feat/gdn-ahead: the DeltaNet's small products made ahead, the B-series' default, opt-in elsewhere)
+$overrides["GDN_AHEAD"] = ("on by default on the B-series for Qwen3.5 / 3.6 / 3.8 and Qwen4, whose KL was checked; " +
+  "not for Flash Next, not KL-checked (a Pro B60, #121, Qwen4 fast: pp4096 +4.3 %, pp16384 +1.6 %); 0 off; " +
+  "opt-in elsewhere (16-lane XMX); not bit for bit")
 # (phase2/gdn-conv: the DeltaNet conv in the qkvz GEMV's epilogue, opt-in until measured per GPU kind)
 $overrides["GDN_CONV_EPI"] = "opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)"
 # (phase2/gdn-norm: gated_norm_quant in one token's gdn_recur, opt-in until measured per GPU kind)
@@ -187,7 +200,9 @@ $overrides["GDN_NORM_EPI"] = "opt-in everywhere: flat on Xe-LPG (2026-12-07); th
 # (feat/moe-rg-kq: Q4_K / Q5_K experts through moe_rg, with their mins; KL-checked, opt-in until measured)
 $overrides["MOE_RG_KQ"] = "the default on Xe-LPG, Alchemist, the B-series and Xe3-LPG since 2026-12-08, Lunar Lake and the 140T since 2026-12-09 (KL-checked; a 140T +57 %, the laptop +23 %, a B390 +66 %, a 140V +90 % precise pp4096), =0 off; opt-in elsewhere until measured"
 # (feat/rgx-kq: a two-pass model's moe_rg passes in one launch; bit for bit, opt-in: slower on Xe-LPG's DP4a)
-$overrides["MOE_RG_FOLD"] = "the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)"
+$overrides["MOE_RG_FOLD"] = (
+  "the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX) and the " +
+  "B390 since 2026-12-16 (+5 %), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)")
 $overrides["MOE_RG_TH"] = "opt-in (=8; bit for bit; removes the 32-byte-register kinds' spills with ocloc 26.40, but the laptop 18 % slower): the 140T / A770 owners to measure, then the default where it wins"
 $overrides["MTP_AUTO"] = "stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before"
 # (fix/rgx-tiles, item 7 step 1: moe_rg's XMX form in tiles of 32 / 64 slots; bit for bit, opt-in until measured)
@@ -209,12 +224,23 @@ $overrides["QSA_FX16_WG"] = "stays with ARC_QSA_FX16: its work-group (token grou
 # (feat/hc-w8: Flash Next's prompt mixers as two-pass int8 GEMMs; KL-checked, opt-in until measured)
 $overrides["HC_W8"] = "the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere"
 $overrides["MOE_Q2_GEMM"] = "on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (KL as moe_rg's; an A770 +12.6 % precise pp4096, +18.7 % with HC_W8, #125): Qwen4 precise mode's long chunks' gate / up through decode + GEMM, two passes on one decode; K-quant gate / up and every down stay on moe_rg; =0 off, =1 on other kinds"
-$overrides["MOE_RG_XMX"] = "the default on the B-series since 2026-12-08 where moe_rg runs anyway (bit for bit; a B60 +4.5 % precise pp4096), =0 off; in place of decode + GEMM only with =1 (a B70 slower so, 2026-11-17)"
+$overrides["MOE_RG_XMX"] = (
+  "the default on the B-series since 2026-12-08 and the B390 since 2026-12-16 where moe_rg runs anyway (bit " +
+  "for bit; precise pp4096: a B60 +4.5 %, a B390 +15 %), =0 off; in place of decode + GEMM only with =1 (a B70 " +
+  "slower so, 2026-11-17)")
 $overrides["HC_UPN"] = ("the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, " +
   "a B580 and a B390 faster); =0 off")
 $overrides["HC_RINV"] = ("the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a " +
   "B390 faster); =0 off")
 # (feat/b60-hc: the mixers' shape as constants and the attention combine inside the FFN mixer, opt-in until a B60 measures)
+$overrides["HC_UPMIX"] = "the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG " +
+  "since 2026-12-16 (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a B390 +25 %, " +
+  "a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; " +
+  "=1 elsewhere to try, then the default where it wins"
+$overrides["HC_CNORM"] = "the default for Qwen4 on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, " +
+  "on Xe3-LPG since 2026-12-16, where hc_upmix reads the streams (bit for bit; the laptop +12 % fast " +
+  "pp4096, +3.9 % precise), =0 off; " +
+  "=1 elsewhere to try, then the default where it wins"
 $overrides["HC_FLAT"] = "opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins"
 $overrides["HC_CFUSE"] = "the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off"
 $overrides["HC_LFUSE"] = "the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind"
@@ -226,6 +252,8 @@ $overrides["GV_WORDS"] = "opt-in (16-lane GPUs only, bit for bit): the B70 / B60
 # (phase2/gv-sgnmask: the codebook types' sign masks from a local table in gemv_v / gemv_mt_v, opt-in until measured)
 $overrides["GV_SGNMASK"] = "opt-in everywhere (bit for bit): the A770 / B70 / B60 to measure, then the default where it wins"
 # (feat/b60-gemv-forms: the B60's one-token GEMV forms, opt-in until its gemv_probe --shapes table and an A B decide)
+# (2026-12-15: the residual's outlier channel kept exact, zero/engine_outch.h; accuracy only, at a cost)
+$overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
 $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins"
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"
 # (phase2/attn-plan: the attention plan by hand, zero/gemm/attn_plan.h; the three switches it replaces are its aliases
@@ -244,7 +272,9 @@ $overrides["GEMM_SHARED"] = "retire at Phase 4 (the shared layer's gate, design 
 foreach ($k in @("INK_ATTN_PP", "INK_ATTN_PP_TT")) { $overrides[$k] = $item7 }  # (fix/ink-attn-pp-r)
 foreach ($k in @("INK_ATTN_PP", "INK_ATTN_PP_TT")) { $overrides[$k] = $item7 }  # (fix/ink-attn-pp-r)
 foreach ($k in @("INK_ATTN_PS", "INK_ATTN_QB", "INK_ATTN_QB_QPS", "INK_ATTN_QB_ROWS")) { $overrides[$k] = $item7 }  # (fix/ink-attn-split-r)
-foreach ($k in @("INK_CTRL_TILE")) { $overrides[$k] = $item7 }  # (fix/ink-ctrl-gemm-r)
+# (Inkling's prompt forms, each kind's default since 2026-12-15)
+$overrides["INK_CTRL_TILE"] = "catalog: the kind's (ink_ctrl_rt / ink_ctrl_re); the switch for sweeps"
+$overrides["INK_F32SG"] = "catalog: the kind's (ink_f32sg); retire with ink_mm_f32_sg's prompt form"
 # (design-step-waits step 1: ARC_XCPU's rows by the copy kernel, opt-in until a B60 / B70's hashes; the Researcher)
 $overrides["XCPU_KCOPY"] = "decide after the owners' check: the default once a B60 / B70 hashes it equal to =0"
 # (issue #133: the RAM tier as the GPU cache's complement, the default since 2026-12-04; =0 the old tier)
@@ -256,6 +286,10 @@ $overrides["XTIER_SCAN"] = "the default since 2026-12-09 with XTIER_COMP (#123: 
 $overrides["XPREDICT"] = "opt-in everywhere (qwen35moe only, an allow-list; =stats any standard-router MoE): a B580 / B60 with the RAM tier full to measure"
 $overrides["XPREDICT_MIN"] = "stays with ARC_XPREDICT: its engage threshold (misses a token over the last 8 tokens)"
 $overrides["XPREDICT_BATCH"] = "stays with ARC_XPREDICT: records a read-ahead batch (2)"
+$overrides["INK_O_CONV"] = "the default on Alchemist since 2026-12-15 (bit for bit, single tokens; an A770 +0.7 %), " +
+  "=0 off; =1 elsewhere to try (a Pro B60 flat)"
+$overrides["ZE_UNORDERED"] = "opt-in everywhere (bit for bit; Inkling 2 tg128 +5.0 % on an A770, +3.5 % on a " +
+  "Pro B60; ARC_BATCH off with it): the default once more models have launch groups"
 $rows = New-Object System.Collections.ArrayList
 $none = 0
 $guard = @()  # (a switch users set whose fate would drop it)

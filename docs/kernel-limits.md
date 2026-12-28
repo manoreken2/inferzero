@@ -122,8 +122,12 @@ Pro B60's and a B580's drivers (26.40) printed the same forms spilling, 768-4,28
 27B prompt went faster with the GEMMs at 256: pp4096 2,015 -> 2,064 (+2.4 %) and 1,995 -> 2,032 (+1.9 %), generation
 unchanged. So these forms now build at 256 (`xmx_fits128`, `zero/gemm/layer.h`; a layout not in the table takes 256 too);
 the rest keep 128. `ARC_GEMM_GRF=128` / `ARC_MOE_GRF=128`, or an `ARC_GRF` entry, still decide by hand.
-Since 2026-12-10 the B-series' tiles of 8 (Q8_0) build at 256 too: a Pro B60's Windows driver spilled
-`-DACT32 -DMOE_TILES -DQTYPE=8` 4,544 bytes a thread at 128 (#121), where ocloc 26.40 gives 0.
+
+A spill is not always slower. Since 2026-12-16 Inkling 2's expert tiles on the B-series take 128 where that was faster
+(`gemm::moe_tiles_spill_ok`, `zero/gemm/kind_defaults.h`), and the rebuild on spill leaves them there:
+- `QTYPE=8`: at 256 from 2026-12-10 to 12-16, because Windows drivers spill it 4,544 bytes a thread at 128 (ocloc 26.40
+  gives 0). A B70 that spills it runs it 2.4-2.7 times as fast at 128 (#122).
+- `QTYPE=100`, gate / up only: 12 % faster on a B60 with a spill of 896 / 1,152 bytes (#121).
 
 How the tables were made: every `GPU time by kernel` table in the logs attached to issues #121-#131 (212 tables), per
 card, model and phase (generation or prompt), the median over tables of each kernel's share of GPU time, % of

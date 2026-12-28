@@ -1165,8 +1165,8 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
 // are as before; not with Q2F, SPLITK or GU2 (their rows are final elsewhere)
 #ifdef HEAD_AMAX
 #pragma OPENCL EXTENSION cl_khr_int64_extended_atomics : enable
-#if defined(Q2F) || defined(SPLITK) || defined(GU2)
-#error "HEAD_AMAX: not with Q2F, SPLITK or GU2"
+#if defined(Q2F) || defined(SPLITK) || defined(GU2) || defined(G3)
+#error "HEAD_AMAX: not with Q2F, SPLITK, GU2 or G3"
 #endif
 #define HEAD_AMAX_ARG , __global ulong* amax, int am_slot
 inline ulong amax_key(float v, int n) {
@@ -1213,6 +1213,24 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #ifdef GU2
 #define GU2_ARG , __global const uchar* raw2
 #define GU2_SWITCH(r0) if ((r0) >= N) { raw = raw2; (r0) -= N; c_off += N; }
+#elif defined(G3)
+// -DG3 (gemv, gemv_v; one token, 2026-12-14): three matrices of N rows and K columns in one launch, each with its own
+// int8 input and output, as three launches would compute them: rows [N, 2N) of the grid read raw2 with aq2 / asc2 /
+// absum2 into C2, rows [2N, 3N) raw3 with aq3 / asc3 / absum3 into C3. Each row's sums are those of its own launch,
+// bit for bit (gemv_g3, zero/gemm/strategies/gemv.h: Inkling 2's three controllers' ctrl_down)
+#if defined(Q2F) || defined(SPLITK) || defined(IQ3T)
+#error "G3: the plain one-token GEMV only"
+#endif
+#define GU2_ARG                                                                                                        \
+  , __global const uchar *raw2, __global const uchar *raw3, __global const char *aq2, __global const float *asc2,     \
+      __global const ushort *absum2, __global const char *aq3, __global const float *asc3,                           \
+      __global const ushort *absum3, __global float *C2, __global float *C3
+#define GU2_SWITCH(r0)                                                                                                 \
+  if ((r0) >= 2 * N) {                                                                                                 \
+    raw = raw3, aq = aq3, asc = asc3, absum = absum3, C = C3, (r0) -= 2 * N;                                           \
+  } else if ((r0) >= N) {                                                                                              \
+    raw = raw2, aq = aq2, asc = asc2, absum = absum2, C = C2, (r0) -= N;                                               \
+  }
 #else
 #define GU2_ARG
 #define GU2_SWITCH(r0)
@@ -1232,7 +1250,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 // GEMV with this epilogue starts from 0 with no host write. The conv's values are gdn_conv's bit for bit: the same
 // inputs, the same function
 #ifdef GDN_CONV
-#if defined(SPLITK) || defined(GU2) || defined(HEAD_AMAX) || defined(SOFTCAP)
+#if defined(SPLITK) || defined(GU2) || defined(G3) || defined(HEAD_AMAX) || defined(SOFTCAP)
 #error "GDN_CONV: the plain one-token GEMV only (or its two-pass form, -DQ2F: the conv reads the stored sum)"
 #endif
 #if 128 % GROWS
@@ -1276,6 +1294,26 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #else
 #define GDN_ARG
 #define GDN_EPI
+#endif
+// (2026-12-14, Inkling 2: the attention output's conv in its one-token GEMV's epilogue, -DINK_CONV: each row's lane 0,
+//  and the row's lane r (r of the sub-group's rows), after the store, run ink_conv1's arithmetic on it (ink_conv1_c,
+//  kernels/ink_conv.h.cl, a part in front of this one) and its add: iout[n] = conv, iadd[n] +=
+//  iout[n] read back, as ink_conv1 with its add does. A row's conv reads only its own channel and state: no counter,
+//  no wait for other work-groups. Only the plain form)
+#ifdef INK_CONV
+#if defined(Q2F) || defined(SPLITK) || defined(HEAD_AMAX) || defined(GDN_CONV) || defined(GU2)
+#error "INK_CONV: the plain one-launch GEMV only"
+#endif
+#define INK_ARG , __global const float* icw, __global float* istate, __global float* iout, int iNC, float iscale, \
+                  __global float* iadd
+#define INK_ROW(v, n)                                                                                        \
+  if (lane == (r & 15) && (n) < N) { /* (row r's conv on lane r: the sum is every lane's, the rows side by side) */ \
+    iout[n] = ink_conv1_c(v, icw, icw, 0, 1, istate, n, N, iNC, iscale);                                     \
+    iadd[n] = iadd[n] + ((volatile __global float*)iout)[n];                                                 \
+  }
+#else
+#define INK_ARG
+#define INK_ROW(v, n)
 #endif
 #define WIN_U (2 * BBP / 4)          // uints per two-superblock window
 #define WIN_CALLS ((WIN_U + 15) / 16)
@@ -1323,7 +1361,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG) {
+                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
 #ifdef GEMV_WIDE
   __local uint win_all[16][WIDE_C * 16];  // (two windows a sub-group)
 #else
@@ -1667,6 +1705,7 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
     const float v = HEAD_OUT(sub_group_reduce_add(acc[r]));
     const int n = r0 + r;
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
+    INK_ROW(v, n)
     AMAX_ROW(v, n)
 #endif
   }
@@ -2126,7 +2165,7 @@ inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                      __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG) {
+                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
   const int lane = get_sub_group_local_id();
@@ -2244,6 +2283,7 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
     const float v = HEAD_OUT(sub_group_reduce_add(acc[r]));
     const int n = r0 + r;
     if (lane == 0 && n < N) C[c_off + n] = accumulate ? C[c_off + n] + v : v;
+    INK_ROW(v, n)
     AMAX_ROW(v, n)
 #endif
   }

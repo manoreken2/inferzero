@@ -149,6 +149,24 @@ int main() {
     expect(out["response_format"]["type"].str() == "json_schema" && out["max_tokens"].as_int() == 9, "responses: format, tokens");
     Json cmp = Json::parse(R"({"model":"m","prompt":"def f(","max_tokens":8})");
     expect(apic::to_chat("completions", cmp, out, err) && out["__raw_prompt"].str() == "def f(", "completions: raw prompt");
+    struct Refusal { const char* kind; const char* body; const char* message; const char* name; };
+    const Refusal refusals[] = {
+        {"completions", R"({"model":"m"})", "prompt required", "completions: missing prompt refused"},
+        {"ollama_chat", R"({"model":"m"})", "messages required", "ollama: missing messages refused"},
+        {"anthropic", R"({"model":"m"})", "messages required", "anthropic: missing messages refused"},
+        {"responses", R"({"model":"m"})", "input required", "responses: missing input refused"},
+        {"unknown", R"({"model":"m"})", "unknown API", "unknown API refused"},
+        {"anthropic", R"({"model":"m","messages":[]})", "no messages", "anthropic: empty messages refused"},
+        {"responses", R"({"model":"m","input":[]})", "no messages", "responses: empty input refused"},
+    };
+    for (const Refusal& r : refusals) {
+      err.clear();
+      const bool accepted = apic::to_chat(r.kind, Json::parse(r.body), out, err);
+      expect(!accepted && err == r.message, r.name);
+    }
+    Json no_tag = Json::parse(R"({"model":"plain-name","messages":[{"role":"user","content":"hi"}]})");
+    expect(apic::to_chat("ollama_chat", no_tag, out, err) && out["model"].str() == "plain-name",
+           "model: unchanged when it has no tag");
   }
   // ---- Gemma 4 output split: thought blocks anywhere, tool calls inside a thought, stray closes; the stream (one
   // character at a time) adds up to the whole-output split

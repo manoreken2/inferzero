@@ -544,6 +544,13 @@ with all experts cached it is the resident path, with smaller Q8_0 records for t
      against ref_forward unchanged: unsloth's types 0.00043 / 0.00042 (prompt / decode; before 0.00043 / 0.00044),
      ggml-org's 0.00022 / 0.00021 (before 0.00020 / 0.00020). `ARC_INK_F32SG=0`: the one work-item an output of
      before. The rank-64 gain / forget are in `ink_ctrl_fused`.
+   - 2026-12-15, two forms for prompt chunks (more than 8 rows), since the same day the default on the B-series,
+     Alchemist and Meteor Lake, with the 16-key attention tile (docs/before-after.md): `ARC_INK_F32SG=2`
+     runs the sinks and the router through the shared layer's f32 strategy (`gemv_bf16`, 4 rows x 4 tokens a
+     sub-group, as Qwen's MoE router; another sum order, KL-checked); `ARC_INK_CTRL_TILE=RTxRE` sets
+     `ink_ctrl_fused_t`'s rows and outputs a work-item (`GpuDefaults::ink_ctrl_rt` / `_re`: 6 x 4 on the B-series,
+     8 x 3 on Alchemist and Meteor Lake, else 8 x 2; any value bit for bit; 16 RT + 32 RE <= 252 for its local memory,
+     RT 1-16, RE 1-4).
    - Per family, to measure with the real file: the GEMV switches (`ARC_GEMV_DB`, `ARC_GEMV_PF`, `ARC_GVROWS`) on
      `--prof-gen`, and the prompt's dense GEMMs with XMX on and off (`ARC_NO_XMX=1`) on `--bench-pp` / `--prof`.
 3. **The experts, prompt:**

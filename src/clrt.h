@@ -35,9 +35,23 @@ struct ClRt {
     CL_CHECK(clGetPlatformIDs(0, nullptr, &np));
     std::vector<cl_platform_id> plats(np);
     CL_CHECK(clGetPlatformIDs(np, plats.data(), nullptr));
+    // (an Intel GPU on Intel's own OpenCL first, then an Intel GPU on another stack, then any other, as runz chooses
+    //  (zero/clrt.h rcl::load): a PC with an NVIDIA card too may list that one first. Intel's OpenCL shows only
+    //  ZE_AFFINITY_MASK's cards, as its Level Zero does)
+    int best = 3;
     for (auto p : plats) {
+      char pn[256] = {};
+      clGetPlatformInfo(p, CL_PLATFORM_NAME, sizeof(pn) - 1, pn, nullptr);
       cl_uint nd = 0;
-      if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 1, &device, &nd) == CL_SUCCESS && nd > 0) { platform = p; break; }
+      if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) != CL_SUCCESS || !nd) continue;
+      std::vector<cl_device_id> ds(nd);
+      if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, ds.data(), nullptr) != CL_SUCCESS) continue;
+      for (auto d : ds) {
+        cl_uint vendor = 0;
+        clGetDeviceInfo(d, CL_DEVICE_VENDOR_ID, sizeof vendor, &vendor, nullptr);
+        const int rank = vendor != 0x8086 ? 2 : std::string(pn).find("Intel") != std::string::npos ? 0 : 1;
+        if (rank < best) best = rank, platform = p, device = d;
+      }
     }
     if (!platform) { zlog::eprintf("no OpenCL GPU found\n"); return false; }
     cl_int err;

@@ -34,6 +34,7 @@
     // (the GEMM form decoded just in time per 512-token chunk, not kept: 1.37 GiB less, the prompt as fast (2048
     //  tokens 927 vs 938 tok/s), KL unchanged; the 2:34 recording 24.0 s vs 29.3 s, the same text)
     eo.w8_budget_gb = 0;
+    eo.side = true;  // (the chat model's ARC_BATCH default stays its own, Engine::init)
     eo.chunk = 512;
     // (kept only once all of it loaded: a throw frees what was made, the service goes on with Whisper alone)
     auto eng = std::make_unique<Engine>(gguf, eo);

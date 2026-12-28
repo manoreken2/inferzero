@@ -75,30 +75,65 @@ struct KindAttn {
   // (a prompt chunk, more than 8 rows, that ends past this many keys takes fa_fz too; 0: every chunk at 16. The plan's
   //  fa_fz_from, 2026-12-13)
   int fa_fz_from = 0;
+  // (Inkling's ink_attn_pp: the q heads of a KV head in a sub-group, the plan's gq, 2026-12-14. 1 until a card measures
+  //  more faster; Xe-LPG, Alchemist and the B-series 3, below)
+  int ink_pp_gq = 1;
+  // (Inkling's prompt attention with 16 keys a tile, ink_attn_pt, the plan's tile, 2026-12-15: 0 off, 1 on, 2 with V
+  //  fetched ahead. KL-checked, not bit for bit. 0 until a card measures it; Xe-LPG and Alchemist 1, the B-series 2)
+  int ink_pp_tile = 0;
+  // (the fast mode's sparse prompt attention through attn_fxq, the plan's qfx, 2026-12-16, KL-checked, not bit for bit:
+  //  Qwen4 only, Flash Next's KL was not run. Off until a card of the kind has timed it; the B-series on, below)
+  bool qfx = false;
 };
 // (Alchemist, no 16-lane XMX: attn_q8 on DP4a, attn_dsplit from 16,384 (a discrete card), attn_fa at 1 sub-group a
 //  work-group (fz 1) since 2026-12-11: hansong80's A770, #125, A B B A, Qwen4 35B precise tg128 +2.4 % after 512 and
 //  +2.6 % after 4K (attention -30 %); bit for bit. Its prompt chunks past 8,192 keys too since 2026-12-13
-//  (fa_fz_from): jinjnjn's A770 on Linux, #125, 8K flat, 16K +3.0 %, 32K +6.7 % (attention -17.6 %))
+//  (fa_fz_from): jinjnjn's A770 on Linux, #125, 8K flat, 16K +3.0 %, 32K +6.7 % (attention -17.6 %).
+//  Inkling's prompt attention with 3 q heads a sub-group since 2026-12-15 (ink_pp_gq): skipzx-lab's A770, #125,
+//  ink_attn 1,087 -> 878 ms in a 4K prompt, 9,640 -> 7,347 in a 16K one; bit for bit. And 16 keys a tile the same day
+//  (ink_pp_tile, KL-checked): the same card, the prompt +11.1 % at 4K, +21.4 % at 16K)
 inline constexpr KindAttn kAttnXeHPG{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0,
-                                     0, 0, 512, 256, 8, 256, 16384, false, 0, false, 1, false, false, 8192};
+                                     0, 0, 512, 256, 8, 256, 16384, false, 0, false, 1, false, false, 8192, 3, 1};
 // (Xe-LP, an iGPU or DG1: Alchemist's values with attn_fa at 1 q head a sub-group and fz 16)
 inline constexpr KindAttn kAttnXeLP{false, false, 1, 1, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, 16384, false};
 // (Meteor Lake, the 125H: attn_fa at 1 sub-group a work-group (fz 1) since 2026-12-11, the laptop A B B A: Qwen4 35B
 //  precise tg128 +2.7 % after 32K (attention -28 %), ~+2 % after 4K, ~0 after 512; bit for bit. Not the 140T.
 //  Prompt chunks that end past 4,096 keys too since 2026-12-13: precise, attention at fz 16 / 1 in a 4K prompt 1.93 /
-//  2.24 s, 8K 9.8 / 8.8, 16K 35.8 / 26.5, 32K 101 / 69)
+//  2.24 s, 8K 9.8 / 8.8, 16K 35.8 / 26.5, 32K 101 / 69.
+//  Inkling's prompt attention with its 3 q heads a KV head in a sub-group since 2026-12-15 (ink_pp_gq): pp4096,
+//  ink_attn 4,264 / 4,092 / 4,143 / 4,262 ms at 1 / 3 / 3 / 1; bit for bit. And 16 keys a tile the same day
+//  (ink_pp_tile, KL-checked): pp4096 +10.8 %, ink_attn 4,123 -> 2,474 ms)
 inline constexpr KindAttn kAttnXeLPG{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0,
-                                     0, 0, 512, 256, 8, 256, -1, true, 0, true, 1, false, false, 4096};
+                                     0, 0, 512, 256, 8, 256, -1, true, 0, true, 1, false, false, 4096, 3, 1};
 // (Arrow Lake H, the Arc 140T: Xe-LPG's values without k4, which no 140T has measured; vb since 2026-12-08, #127)
 inline constexpr KindAttn kAttnXeLPGPlus{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, -1, false, 0, true};
 inline constexpr KindAttn kAttnXmx16{true, true, 4, 4, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, -1, false};
 // (Xe3-LPG, the B390: the 16-lane XMX values with vb since 2026-12-08: gee456, #126, Qwen4 pp16384 A B B A on .11,
 //  vb=0 409 / 390 -> vb=1 434 / 423 tok/s, about +7 %)
 inline constexpr KindAttn kAttnXe3LPG{true, true, 4, 4, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, -1, false, 0, true};
-// (the B-series: the iGPUs' 16-lane XMX values, attn_fa's 8 q heads a sub-group on Linux)
-inline constexpr KindAttn kAttnXe2HPG{true, true, 4, 4, 32, 2, false, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, -1, false, 8, true};
+// (the B-series: the iGPUs' 16-lane XMX values, attn_fa's 8 q heads a sub-group on Linux.
+//  Inkling's prompt attention with 3 q heads a sub-group since 2026-12-15: skipzx-lab's Pro B60, #121, ink_attn
+//  2,380 -> 1,296 ms in a 4K prompt, 18,563 -> 10,097 in a 16K one; bit for bit. And 16 keys a tile, V fetched
+//  ahead, the same day (ink_pp_tile, KL-checked), the same card: tile 1 +19.7 % at 4K and +29.3 % at 16K; tile 2
+//  against it -0.3 % and +1.0 %, taken for the long prompts.
+//  The fast mode's sparse attention through attn_fxq since 2026-12-16 (qfx): Qwen4's prompt at 4K / 16K +2.1 / +6.3 %
+//  on a Pro B60 (#121), +2.5 / +5.3 % on a Pro B70 (#122))
+inline constexpr KindAttn kAttnXe2HPG{true, true, 4, 4, 32, 2, false, 1, false, 0, 0, 0,
+                                      0, 0, 512, 256, 8, 256, -1, false, 8, true, 16, false, false, 0, 3, 2, true};
 inline constexpr KindAttn kAttnXeHPC{true, true, 4, 4, 32, 2, true, 1, false, 0, 0, 0, 0, 0, 512, 256, 8, 256, -1, false};
+
+// The MoE expert tiles on XMX (gemm.cl -DMOE_TILES) that are faster at 128 registers on this kind though they spill
+// there, so neither zero/gemm/layer.h xmx_fits128 nor the rebuild on spill (zero/clrt.h grf128_measured) puts them at
+// 256. 2026-12-16, Inkling 2 Mini, pp4096, ARC_MOE_GRF 128 against the default:
+//  - QTYPE 8 (the per-32 types, Inkling's alone), gate / up and down: a Pro B70 on Windows, IQ4_NL, 1,290.5 -> 2,050.2
+//    tok/s, gate / up 1,302 -> 539 ms, down 643.6 -> 239.5 ms, spilling 4,544 bytes a thread (#122). A Pro B60 on Linux
+//    does not spill it, and its down took 293 ms at 256 and 305 ms at 128 (0.4 % of the prompt): 128 for both;
+//  - QTYPE 100 (a scale per 16: IQ1_S, IQ2_S, IQ2_XS, ...), gate / up alone: that B60, GSQ-RCO IQ3_S, 8 of whose 24
+//    layers are of these types: 866 -> 763 ms, 1,316.8 -> 1,359.2 tok/s, spilling 896 / 1,152 bytes (#121). No file
+//    timed had a down of this layout. Other models run it too (the 35B, Flash Next), not timed: Inkling only
+inline bool moe_tiles_spill_ok(Kind k, int qtype, bool gu, bool inkling) {
+  return k == Kind::Xe2HPG && inkling && (qtype == 8 || (qtype == 100 && gu));
+}
 
 // A kind's one-token MoE layer keys (zero/gemm/moe_plan.h, ARC_MOE_PLAN; plan-b60-generation step 2, 2026-12-11)
 struct KindMoe {
@@ -160,8 +195,9 @@ struct KindEntry {
   // since 2026-12-08 (the B60's numbers above: + XMX +4.5 % / +3.8 %, + FOLD a further +8.4 % / +7.2 % at 4K / 16K, both
   // IQ4_XS and Q4_K on XMX). The switch, 0 or 1, still wins. The default takes XMX only where moe_rg runs anyway (a
   // two-pass model's chunks, chunks under 1,152 tokens, down projections): moe_rg in place of decode + GEMM stays
-  // ARC_MOE_RG_XMX=1's (a Pro B70's 35B was slower so, 2026-11-17). Off elsewhere until a card measures them (the
-  // B390's owner has an A B B A to run)
+  // ARC_MOE_RG_XMX=1's (a Pro B70's 35B was slower so, 2026-11-17). On Xe3-LPG too since 2026-12-16 (a B390, #126,
+  // Windows, Qwen4 UD-IQ4_XS precise pp4096, five settings there and back: 514 -> 589 tok/s with XMX, 616 with the fold
+  // too, +20 %). Off elsewhere until a card measures them
   bool moe_rg_xmx = false, moe_rg_fold = false;
   // the HC mixers as int8 GEMMs in two passes (ARC_HC_W8, zero/engine_flashnext.h; KL-checked: Qwen4 precise 0.0038
   // prose / 0.0017 code against f32): on the B-series and Xe3-LPG since 2026-12-08 (a B580, #123: the mixers' kernels at
@@ -183,18 +219,44 @@ struct KindEntry {
   // the one-token MoE layer's plan keys (zero/gemm/moe_plan.h, plan-b60-generation step 2): off on every kind (but
   // Xe-LPG's qin, kMoeXeLPG) until the kind's sweep (bench/gpu_sweep -MoeDec) measures one faster. Last, as moe_rg_tm's note asks
   KindMoe moe{};
+  // the HC mixers' up projection and gated mean in one launch (ARC_HC_UPMIX, zero/gemm/strategies/mixer.h; bit for
+  // bit): on Xe-LPG since 2026-12-15 (the laptop's 125H, Qwen4 UD-IQ4_XS fast pp4096 A B B A 436.8 / 464.7 / 470.3 /
+  // 439.0 tok/s, +6.8 %), on the 140T, Alchemist, the B-series and Xe3-LPG with hc_cnorm; off until a card measures it
+  bool hc_upmix = false;
+  // the combine before a prompt chunk's HC mixer inside its norm, and xn not stored where hc_upmix runs (ARC_HC_CNORM,
+  // zero/engine_flashnext.h, which takes this default for Qwen4 only; bit for bit): on Xe-LPG since 2026-12-15 (the
+  // laptop's 125H, Qwen4 UD-IQ4_XS pp4096 A B B A, fast 466.6 / 534.5 / 534.0 / 484.9 tok/s, +12 %, precise +3.9 %);
+  // on the 140T, Alchemist and the B-series since 2026-12-15 too, with hc_upmix: a 140T (#127) pp4096 fast +14.6 %,
+  // precise +6.1 %; pp4096 / pp16384: an A770 (#125) fast +4.1 / +4.6 %, precise +2.1 / +1.9 %; a B580 (#123) fast
+  // +10.8 / +12.3 %, precise +6.2 / +6.0 %, a Pro B60 (#121) fast +9.7 / +8.4 %, precise 4K +2.9 %;
+  // on Xe3-LPG since 2026-12-16: a B390 (#126) pp4096 fast +25 %, precise +7 %;
+  // off until a card of the kind measures it
+  bool hc_cnorm = false;
+  // the DeltaNet of a prompt chunk with its small products made ahead, in pieces of so many tokens (ARC_GDN_AHEAD,
+  // zero/xe2/engine_xe2.h gdna_run; KL-checked, not bit for bit; not Flash Next, whose KL was not run): on the
+  // B-series since 2026-12-16 (a Pro B60, #121, Qwen4 fast, A B B A: pp4096 2,425 -> 2,529 tok/s, +4.3 %, pp16384
+  // +1.6 %, noisy); 0: gdn_recur, until a card of the kind measures it
+  int gdn_ahead = 0;
+  // (the image and audio encoders' f16 products on XMX, vit_x.cl, where DPAS is offered: zero/gemm/strategies/f16.h,
+  //  ARC_VIT_XMX. No kind yet: no card has measured it)
+  bool vit_xmx = false;
 };
 
 // (one row a kind, in Kind's order)
 inline const KindEntry& kind_entry(Kind k) {
   static const KindEntry e[(int)Kind::Count] = {
       {Kind::XeLP, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLP},
-      {Kind::XeLPG, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLPG, true, 16, false, false, true, 16, kMoeXeLPG},
-      {Kind::XeLPGPlus, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLPGPlus, true, 16, false, false, true},
+      {Kind::XeLPG, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLPG, true, 16, false, false, true, 16,
+       kMoeXeLPG, true, true},
+      {Kind::XeLPGPlus, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLPGPlus, true, 16, false, false, true,
+       16, {}, true, true},
       {Kind::Xe2LPG, false, true, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXmx16, true, 16, false, false, true},
-      {Kind::Xe3LPG, false, true, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXe3LPG, true, 16, false, false, true},
-      {Kind::XeHPG, true, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeHPG, true, 16, false, false, true},
-      {Kind::Xe2HPG, true, true, 1280, 16, 1, 17, 4, 8, 1, 4, 1, true, kAttnXe2HPG, true, 16, true, true, true},
+      {Kind::Xe3LPG, false, true, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXe3LPG, true, 16, true, true, true, 16, {},
+       true, true},
+      {Kind::XeHPG, true, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeHPG, true, 16, false, false, true, 16, {},
+       true, true},
+      {Kind::Xe2HPG, true, true, 1280, 16, 1, 17, 4, 8, 1, 4, 1, true, kAttnXe2HPG, true, 16, true, true, true, 16, {},
+       true, true, 2048},
       {Kind::XeHPC, true, true, -1, 16, 1, 17, 4, 8, 4, 8, 4, false, kAttnXeHPC},
   };
   const int i = (int)k;
@@ -222,6 +284,17 @@ struct GpuDefaults {
   bool hc_down_wave = false;  // the HC models' one-token hc_down1 without its last work-group, as ARC_HC_DOWN_WAVE=1
   int ink_gemv_pf = 0;       // gemv_pf for Inkling 2
   int ink_dec_kb = 4;        // Inkling's ink_attn_dec: keys loaded at a time, as ARC_INK_ATTN_DEC_KB
+  bool ink_o_conv = false;   // Inkling's attention-output conv in ink_o's GEMV epilogue (-DINK_CONV), as ARC_INK_O_CONV
+  // Inkling's controller tile for prompt chunks (ink_ctrl_fused_t): rows and outputs a work-item, -DICT_RT / -DICT_RE,
+  // as ARC_INK_CTRL_TILE=RTxRE; every value the same output bit for bit. 8 x 2 until a card measures another (Xe-LPG,
+  // Alchemist and the B-series below)
+  int ink_ctrl_rt = 8, ink_ctrl_re = 2;
+  // Inkling's f32 products (the router, the sinks), as ARC_INK_F32SG: 0 a work-item an output, 1 a sub-group an output,
+  // 2 prompt chunks through the shared layer's f32 strategy. Each another sum order: KL-checked
+  int ink_f32sg = 1;
+  // Inkling's small prompt steps with a sub-group a row, as ARC_INK_SG: 1 the row clips and the K / V store, 2 the
+  // controllers' gates, 3 both; bit for bit. 0 until a card measures it (Xe-LPG below)
+  int ink_sg = 0;
   bool moe_grf128 = false;  // moe_gemm's tiles in 128 registers: the entry's, where DPAS is offered
   // the W8 tile's layouts with mins (gemm.cl QTYPE 102 / 103) at their former tokens a step (TP 16 / 8): the kinds with
   // 64-byte registers (the entry's lanes16), where those forms never spilled (ocloc 26.40, bmg-g21 / bmg-g31 / lnl-m /
@@ -232,7 +305,9 @@ struct GpuDefaults {
   bool moe_rg_kq = false;  // (KindEntry::moe_rg_kq)
   int moe_rg_th = 16;      // (KindEntry::moe_rg_th)
   int moe_rg_tm = 16;      // (KindEntry::moe_rg_tm)
-  bool moe_rg_xmx = false, moe_rg_fold = false, hc_w8 = false;  // (KindEntry's)
+  bool moe_rg_xmx = false, moe_rg_fold = false, hc_w8 = false, hc_upmix = false, hc_cnorm = false;  // (KindEntry's)
+  int gdn_ahead = 0;       // (KindEntry::gdn_ahead)
+  bool vit_xmx = false;    // (KindEntry::vit_xmx)
   bool moe_q2_gemm = false;  // a two-pass model's long chunks' gate / up through decode + GEMM (expert.h q2gemm): Xe-LPG,
                              // and the 140T since 2026-12-08 (#127, with hc_w8 and vb: +10.9 % precise pp4096), Alchemist
                              // since 2026-12-10 (an A770, #125, pp4096 A B B A: +12.6 %; with hc_w8 +18.7 %)
@@ -327,7 +402,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.moe_rg_kq = e.moe_rg_kq;
   d.moe_rg_th = e.moe_rg_th;
   d.moe_rg_tm = e.moe_rg_tm;
-  d.moe_rg_xmx = e.moe_rg_xmx, d.moe_rg_fold = e.moe_rg_fold, d.hc_w8 = e.hc_w8;
+  d.moe_rg_xmx = e.moe_rg_xmx, d.moe_rg_fold = e.moe_rg_fold, d.hc_w8 = e.hc_w8, d.hc_upmix = e.hc_upmix;
+  d.hc_cnorm = e.hc_cnorm;
+  d.gdn_ahead = e.gdn_ahead;
+  d.vit_xmx = e.vit_xmx;
   // (Xe-LPG, 2026-12-08: the laptop's 125H, Qwen4 UD-IQ4_XS precise mode pp4096 A B B A 238.4 -> 279.2 tok/s, its
   //  IQ4_XS gate / up 4,913 -> 1,808 ms plus 676 ms of decode_w8, KL against f32 as moe_rg's; the 140T too, #127.
   //  Alchemist since 2026-12-10: an A770, #125, driver 9175, Qwen4 35B-A3B UD-IQ4_XS precise pp4096 A B B A
@@ -373,6 +451,22 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  time instead of 4: ink_attn_dec after 512 263 -> 231 ms over 128 tokens; 6 spills 1,216 bytes)
   d.ink_gemv_pf = k == Kind::XeHPG ? 1 : d.gemv_pf;
   d.ink_dec_kb = k == Kind::XeHPG ? 3 : 4;
+  // (the attention output's conv in ink_o's epilogue, 2026-12-14, skipzx-lab, the same values bit for bit; tg128,
+  //  without / with / with / without: an A770 44.22 / 44.64 / 44.47 / 44.27 tok/s; a Pro B60 54.27 / 54.21 / 54.22 /
+  //  54.28, so not on Battlemage. Not measured on another kind)
+  d.ink_o_conv = k == Kind::XeHPG;
+  // (Inkling's prompt, 2026-12-15, pp4096, skipzx-lab's A770 (#125) and Pro B60 (#121) and the laptop's 125H. The f32
+  //  strategy: +3.0 / +2.7 / +4 %, KL-checked. The controller tile's time against 8 x 2: 8 x 3 -10.3 / -15.5 / -10 %,
+  //  6 x 4 -5.4 / -19.8 / -9 %, bit for bit. Not measured on another kind)
+  if (k == Kind::XeLPG || k == Kind::XeHPG || k == Kind::Xe2HPG) {
+    const bool bseries = k == Kind::Xe2HPG;
+    d.ink_f32sg = 2;
+    d.ink_ctrl_rt = bseries ? 6 : 8, d.ink_ctrl_re = bseries ? 4 : 3;
+  }
+
+  // (Inkling's small prompt steps, 2026-12-16, the laptop's 125H, a 2,048-token prompt, 0 / 3 / 3 / 0 / 0 / 3: the
+  //  controllers 617-641 -> 152-156 ms, the rows 137-183 -> 65-74 ms, the prompt 245-276 -> 290-300 tok/s)
+  d.ink_sg = k == Kind::XeLPG ? 3 : 0;
 
   d.w8sb_unroll = e.lanes16;
   d.w8sb_q4k256 = e.lanes16 && k != Kind::Xe3LPG;

@@ -107,7 +107,11 @@ inline void quant_store16(const float* v, int s, int m, int M, int K, __global c
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const float* w, int K, int M, int M_valid,
                             float eps, __global char* aq, __global float* asc, __global ushort* absum,
-                            __global float* hout, int write_h, int act32) {
+                            __global float* hout, int write_h, int act32
+#ifdef OUTCH
+                            , __global float* kept
+#endif
+) {
   const int m = get_group_id(1);
   const bool valid = m < M_valid;
   __global const float* xr = x + (size_t)(m + row_off) * K;
@@ -136,8 +140,20 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
     if (write_h)
 #pragma unroll
       for (int i = 0; i < 16; ++i) hout[(size_t)m * K + base + i] = v[i];
+#ifdef OUTCH  // (zero/engine_outch.h: the outlier channel's value kept apart, the row rounded without it)
+    if (base == OUTCH / 16 * 16) {
+      kept[m] = v[OUTCH % 16];
+      v[OUTCH % 16] = 0.0f;
+    }
+#endif
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
+}
+// (zero/engine_outch.h: a product's missing part, row m's kept value times the weight's column)
+__kernel void outch_add(__global float* C, int ldc, int c_off, __global const float* col, __global const float* kept,
+                        int N) {
+  const int n = get_global_id(0), m = get_global_id(1);
+  if (n < N) C[(size_t)m * ldc + c_off + n] += kept[m] * col[n];
 }
 
 #ifdef H8NORM

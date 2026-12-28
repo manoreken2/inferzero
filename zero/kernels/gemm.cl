@@ -176,9 +176,18 @@ inline uint sub32_bytes(uint q) { return ((q | 0x80808080u) - 0x20202020u) ^ 0x8
 #error "MOE_SITU needs -DSITU_B and -DSITU_LB"
 #endif
 #define GEMM_SITU_ARG , __global const float* esc_gu
+// (-DSITU_NATIVE: the same function from three native_exp, tanh(x) = 1 - 2 / (1 + exp(2x)), instead of two tanh and one
+//  exp at full precision; timed in bench/pp_kit_ink.h only, no engine path sets it)
 inline float gemm_situ(float g, float u) {
+#ifdef SITU_NATIVE
+  const float tg = 1.0f - native_divide(2.0f, 1.0f + native_exp(g * (2.0f / SITU_B)));
+  const float a = SITU_B * tg * native_recip(1.0f + native_exp(-g));
+  if (SITU_LB <= 0.0f) return a * u;
+  return a * (SITU_LB * (1.0f - native_divide(2.0f, 1.0f + native_exp(u * (2.0f / SITU_LB)))));
+#else
   const float a = SITU_B * tanh(g / SITU_B) * (1.0f / (1.0f + exp(-g)));
   return a * (SITU_LB > 0.0f ? SITU_LB * tanh(u / SITU_LB) : u);
+#endif
 }
 #else
 #define GEMM_SITU_ARG

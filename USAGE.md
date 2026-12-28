@@ -351,9 +351,11 @@ issue #37). With several cards it runs one model over them:
 
 - It supports Qwen dense models, the 35B-A3B, Flash Next and DeepSeek-V4.1-Flash.
 - A model that cannot be split loads on one GPU.
-- The disk caches and DFlash2 are off on a split model for now; MTP and copy drafting run on the tensor split.
-  Images work on the tensor split of DeepSeek-V4.1-Flash (its `mmproj`, `--mmproj` or the one next to the model,
-  is loaded and encoded on GPU 0; #103); the other models stay text-only on a split.
+- Images work on a split Qwen3.5 / 3.6 / 3.8, Qwen4 or Flash Next, and on the tensor split of DeepSeek-V4.1-Flash
+  (its `mmproj`, `--mmproj` or the one next to the model, is loaded and encoded on GPU 0; #103): the encoder loads on
+  GPU 0 alone, and the automatic context keeps its room there. `--mmproj -` leaves it out. DeepSeek-V4.1-Flash keeps
+  to text on the layer split.
+- DFlash2 and the disk caches are off on a split model for now; MTP works on the tensor split only.
 - If a GPU hangs, `/health` answers 503 with `"status": "error"` until a restart. 503 with `"loading"` or
   `"compiling"` is a model switch: wait, no restart.
 

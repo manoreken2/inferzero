@@ -188,7 +188,8 @@ inline bool device_name(const std::string& s) {
 // every exe runs with the UTF-8 code page, tools/utf8.manifest, and a download sends the name in filename*, see
 // /files/); other ASCII bytes, a broken UTF-8 sequence, C1 controls and the invisible or direction-changing characters
 // (U+200B-U+200F, U+2028-U+202E, U+2066-U+2069, U+FEFF) become "_". At most 80 bytes, cut between characters; a
-// device name ("CON.txt", "nul", "COM1.csv") gets a "_" in front
+// device name ("CON.txt", "nul", "COM1.csv") gets a "_" in front. No dot or space at the end: Windows drops them, so
+// "a.lnk." would be saved as a.lnk after every check of its extension had passed
 inline std::string safe_name(const std::string& in) {
   std::string base = in.substr(in.find_last_of("/\\") == std::string::npos ? 0 : in.find_last_of("/\\") + 1), out;
   for (size_t k = 0; k < base.size();) {
@@ -216,11 +217,14 @@ inline std::string safe_name(const std::string& in) {
     k += ok ? (size_t)n : 1;
   }
   while (!out.empty() && (out[0] == '.' || out[0] == ' ')) out.erase(0, 1);
+  auto trim_end = [&] { while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back(); };
+  trim_end();
   if (out.size() > 80) {  // (an "extension" over 16 characters is none: 80 - its size would underflow)
     const std::string e = ext_of(out).size() <= 16 ? ext_of(out) : "";
     size_t cut = 80 - (e.empty() ? 0 : e.size() + 1);
     while (cut > 0 && ((unsigned char)out[cut] & 0xC0) == 0x80) --cut;  // (not inside a character)
     out = out.substr(0, cut) + (e.empty() ? "" : "." + e);
+    trim_end();
   }
   if (device_name(out.substr(0, out.find('.')))) out = "_" + out;
   return out.empty() ? "file" : out;
@@ -236,6 +240,15 @@ inline std::string hex64(uint64_t h) {
   snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
   return b;
 }
+
+// FNV-1a over bytes that arrive in parts: a file's id
+struct Fnv {
+  uint64_t h = 1469598103934665603ull;
+  void add(const char* d, size_t n) {
+    for (size_t k = 0; k < n; ++k) h = (h ^ (unsigned char)d[k]) * 1099511628211ull;
+  }
+  std::string id() const { return hex64(h); }
+};
 
 class Store {
  public:
@@ -284,6 +297,48 @@ class Store {
     const fs::path pth = dir / name;
     write(pth, data);  // (in another chat's folder too: a copy of its own, see the top)
     Info i{id, name, kind_of(name), pth.string(), (uint64_t)data.size(), (int64_t)now, chat, stamp(pth)};
+    by_id_[id].push_back(i);
+    save_index(dir, chat);
+    return i;
+  }
+  // name, or "name (2).ext" ... when another file has it, or it is the chat's own (chat.json and the temporary
+  // chat.json.tmp chat_put writes, in any case: Windows names are case-blind; a file of that name was replaced by the
+  // next save, BUGS.md 3)
+  static std::string free_name(const fs::path& dir, const std::string& name) {
+    std::error_code ec;
+    const std::string low = lower(name);
+    if (low == "chat.json" || low == "chat.json.tmp" || fs::exists(dir / name, ec)) {
+      const size_t d = name.rfind('.');
+      const std::string stem = d == std::string::npos || d == 0 ? name : name.substr(0, d),
+                        ext = d == std::string::npos || d == 0 ? "" : name.substr(d);
+      for (int k = 2;; ++k)
+        if (!fs::exists(dir / (stem + " (" + std::to_string(k) + ")" + ext), ec)) return stem + " (" + std::to_string(k) + ")" + ext;
+    }
+    return name;
+  }
+  // a whole file already on the chats' disk (a download, tools/server_download.h) moved into the chat's folder; id: its
+  // bytes' (Fnv). The same bytes already in the chat: that file, src deleted. Throws, src left, when it cannot
+  Info take(const fs::path& src, const std::string& name_in, const std::string& id, uint64_t bytes,
+            const std::string& chat) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    scan();
+    const fs::path dir = folder(chat, "");
+    std::error_code ec;
+    for (int pass = 0; pass < 2; ++pass) {  // (a copy is taken as these bytes only when it has them: see put)
+      const auto v = copies(id);
+      if (v.empty() || same_file(v[0].path, src)) break;
+      if (pass == 1) throw std::runtime_error("another file already has this file's id " + id + ": not saved");
+      rescan();
+    }
+    for (const Info& i : copies(id))
+      if (i.chat == chat && same_file(i.path, src)) {
+        fs::remove(src, ec);
+        return i;
+      }
+    const std::string name = free_name(dir, safe_name(name_in));
+    fs::rename(src, dir / name, ec);
+    if (ec) throw std::runtime_error("cannot save " + name + ": " + ec.message());
+    Info i{id, name, kind_of(name), (dir / name).string(), bytes, (int64_t)std::time(nullptr), chat, stamp(dir / name)};
     by_id_[id].push_back(i);
     save_index(dir, chat);
     return i;
@@ -599,19 +654,19 @@ class Store {
   static bool hash_file(const std::string& path, std::string& out) {
     std::ifstream f(fs::path(path), std::ios::binary);
     if (!f) return false;
-    uint64_t h = 1469598103934665603ull;
+    Fnv h;
     std::vector<char> b(1 << 20);
     while (f) {
       f.read(b.data(), (std::streamsize)b.size());
-      for (std::streamsize k = 0; k < f.gcount(); ++k) h = (h ^ (unsigned char)b[(size_t)k]) * 1099511628211ull;
+      h.add(b.data(), (size_t)f.gcount());
     }
-    out = hex64(h);
+    out = h.id();
     return true;
   }
   static std::string hash(const std::string& data) {
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char b : data) h = (h ^ b) * 1099511628211ull;
-    return hex64(h);
+    Fnv h;
+    h.add(data.data(), data.size());
+    return h.id();
   }
   // written whole or not at all: a hidden temporary file of its own beside p (".<name>.<pid>-<n>.tmp": scan() takes no
   // dot name, so a crash or a full disk leaves no part of a file under the id of the whole), closed, checked, renamed
@@ -651,6 +706,22 @@ class Store {
     const uintmax_t n = fs::file_size(i.path, ec);
     std::string t;
     return !ec && n == data.size() && read(i.path, t) && t == data;
+  }
+  // two files with the same bytes, read in parts
+  static bool same_file(const fs::path& a, const fs::path& b) {
+    std::error_code ea, eb;
+    const uintmax_t n = fs::file_size(a, ea), m = fs::file_size(b, eb);
+    if (ea || eb || n != m) return false;
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    std::vector<char> p(1 << 20), q(1 << 20);
+    uintmax_t seen = 0;
+    while (x && y) {
+      x.read(p.data(), (std::streamsize)p.size());
+      y.read(q.data(), (std::streamsize)q.size());
+      if (x.gcount() != y.gcount() || memcmp(p.data(), q.data(), (size_t)x.gcount()) != 0) return false;
+      seen += (uintmax_t)x.gcount();
+    }
+    return seen == n;
   }
   // a file's write time in unix microseconds (exact in a JSON number: under 2^53 until the year 2255); 0: unknown
   static int64_t stamp(fs::file_time_type ft) {
@@ -693,21 +764,6 @@ class Store {
     if (ec) throw std::runtime_error("cannot make " + d.string() + ": " + ec.message());
     folders_[chat] = d;
     return d;
-  }
-  // name, or "name (2).ext" ... when another file has it, or it is the chat's own (chat.json and the temporary
-  // chat.json.tmp chat_put writes, in any case: Windows names are case-blind; a file of that name was replaced by the
-  // next save, BUGS.md 3)
-  static std::string free_name(const fs::path& dir, const std::string& name) {
-    std::error_code ec;
-    const std::string low = lower(name);
-    if (low == "chat.json" || low == "chat.json.tmp" || fs::exists(dir / name, ec)) {
-      const size_t d = name.rfind('.');
-      const std::string stem = d == std::string::npos || d == 0 ? name : name.substr(0, d),
-                        ext = d == std::string::npos || d == 0 ? "" : name.substr(d);
-      for (int k = 2;; ++k)
-        if (!fs::exists(dir / (stem + " (" + std::to_string(k) + ")" + ext), ec)) return stem + " (" + std::to_string(k) + ")" + ext;
-    }
-    return name;
   }
   void save_index(const fs::path& dir, const std::string& chat) {
     Json j = Json::object();

@@ -95,6 +95,7 @@ ARC_G4_RG_GU	the experts	yes	docs	catalog + tuner
 ARC_G4_RTILE	the experts	yes	docs	catalog + tuner
 ARC_GC_TRACE	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_GDN_	DeltaNet	yes	sweep	catalog + tuner
+ARC_GDN_AHEAD	DeltaNet	yes	kind	on by default on the B-series for Qwen3.5 / 3.6 / 3.8 and Qwen4, whose KL was checked; not for Flash Next, not KL-checked (a Pro B60, #121, Qwen4 fast: pp4096 +4.3 %, pp16384 +1.6 %); 0 off; opt-in elsewhere (16-lane XMX); not bit for bit
 ARC_GDN_CHUNK	DeltaNet	yes	sweep,kind,test	catalog + tuner
 ARC_GDN_CONV_EPI	DeltaNet	yes	sweep,kind	opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)
 ARC_GDN_FUSE	DeltaNet	yes	test	stays hidden: test / log / profile
@@ -197,12 +198,14 @@ ARC_H8_SB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
 ARC_H8_SWI	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
 ARC_H8N_FORM	H8 (rotated int8 prompt GEMMs)	yes	docs	decide in Phase 1
 ARC_HC_CFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off
+ARC_HC_CNORM	a model's own path: Flash Next	yes	kind	the default for Qwen4 on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG since 2026-12-16, where hc_upmix reads the streams (bit for bit; the laptop +12 % fast pp4096, +3.9 % precise), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_DOWN_WAVE	a model's own path: Flash Next	yes	kind	the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try
 ARC_HC_F32	a model's own path: Flash Next	yes	docs	registry row
 ARC_HC_FLAT	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins
 ARC_HC_LFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind
 ARC_HC_Q8EXACT	a model's own path: Flash Next	yes	kind	registry row
 ARC_HC_RINV	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off
+ARC_HC_UPMIX	a model's own path: Flash Next	yes	kind	the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG since 2026-12-16 (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a B390 +25 %, a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
@@ -231,14 +234,17 @@ ARC_INK_ATTN_QB	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-
 ARC_INK_ATTN_QB_QPS	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_ATTN_QB_ROWS	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_CHUNK_AUTO	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
-ARC_INK_CTRL_TILE	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
+ARC_INK_CTRL_TILE	a model's own path: Inkling 2	yes	docs	catalog: the kind's (ink_ctrl_rt / ink_ctrl_re); the switch for sweeps
+ARC_INK_DOWN_RG	a model's own path: Inkling 2	yes	kind	opt-in (16-lane XMX): a B70 and a B60 to measure, then the default where it wins
 ARC_INK_DOWN_TILE	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
-ARC_INK_F32SG	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
+ARC_INK_F32SG	a model's own path: Inkling 2	yes	docs	catalog: the kind's (ink_f32sg); retire with ink_mm_f32_sg's prompt form
 ARC_INK_FUSE	a model's own path: Inkling 2	yes	test	stays hidden: test / log / profile
 ARC_INK_MOE_GEMM	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_INK_MOE_GEMM_MIN	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
+ARC_INK_O_CONV	a model's own path: Inkling 2	yes	docs	the default on Alchemist since 2026-12-15 (bit for bit, single tokens; an A770 +0.7 %), =0 off; =1 elsewhere to try (a Pro B60 flat)
 ARC_INK_RESIDENT	a model's own path: Inkling 2	yes	docs	registry row
+ARC_INK_SG	a model's own path: Inkling 2	yes	docs	3 on Meteor Lake / Arrow Lake without XMX, else opt-in (bit for bit): the B60 / B70 / A770 to measure first
 ARC_INK_STACK	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
 ARC_IQ3S_TILE	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_JSON_FIRST	the server and its files	no	docs	stays: the failsafe
@@ -281,7 +287,7 @@ ARC_MOE_PLAN	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_Q2_DOWN	the experts	yes	kind	opt-in (KL-checked: 0.0057 / 0.0033 prose / code against moe_rg's 0.0035 / 0.0018; the laptop +1.7 % pp4096 inside its drift): the Xe-LPG / 140T owners to measure, then the default where it wins
 ARC_MOE_Q2_GEMM	the experts	yes	kind	on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (KL as moe_rg's; an A770 +12.6 % precise pp4096, +18.7 % with HC_W8, #125): Qwen4 precise mode's long chunks' gate / up through decode + GEMM, two passes on one decode; K-quant gate / up and every down stay on moe_rg; =0 off, =1 on other kinds
 ARC_MOE_Q2F_GRF	the experts	yes	kind	the default (fit: 128 for the types that spill nothing there) on Xe-LPG and the 140T since 2026-12-09 (bit for bit; the laptop's IQ4_XS gate / up -9 %), on Lunar Lake too since 2026-12-09 (a 140V's moe_down -18 %), on Alchemist too since 2026-12-10 (an A770's moe_gateup -11 %, #125), =256 off; =fit elsewhere to try (the 140T to confirm in an A B B A)
-ARC_MOE_RG_FOLD	the experts	yes	kind	the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)
+ARC_MOE_RG_FOLD	the experts	yes	kind	the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX) and the B390 since 2026-12-16 (+5 %), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)
 ARC_MOE_RG_GRF	the experts	yes	kind	the default (128, the DP4a form) on Lunar Lake since 2026-12-09 (bit for bit; 0 scratch messages at 128, ocloc 26.40 lnl-m; a 140V +13 % precise pp4096), =256 off; =128 elsewhere to try
 ARC_MOE_RG_KQ	the experts	yes	kind	the default on Xe-LPG, Alchemist, the B-series and Xe3-LPG since 2026-12-08, Lunar Lake and the 140T since 2026-12-09 (KL-checked; a 140T +57 %, the laptop +23 %, a B390 +66 %, a 140V +90 % precise pp4096), =0 off; opt-in elsewhere until measured
 ARC_MOE_RG_MAX	the experts	yes	docs	catalog + tuner
@@ -290,7 +296,7 @@ ARC_MOE_RG_NY	the experts	yes	docs	catalog + tuner
 ARC_MOE_RG_TH	the experts	yes	kind	opt-in (=8; bit for bit; removes the 32-byte-register kinds' spills with ocloc 26.40, but the laptop 18 % slower): the 140T / A770 owners to measure, then the default where it wins
 ARC_MOE_RG_TM	the experts	yes	kind	opt-in (=32 / =64; 16-lane XMX, bit for bit, 0 scratch messages with ocloc 26.40): the B60 / B70 / B580 / B390 to measure, then the default where it wins
 ARC_MOE_RG_XEMU	tests	no	kind	stays hidden: test / log / profile
-ARC_MOE_RG_XMX	the experts	yes	sweep,kind	the default on the B-series since 2026-12-08 where moe_rg runs anyway (bit for bit; a B60 +4.5 % precise pp4096), =0 off; in place of decode + GEMM only with =1 (a B70 slower so, 2026-11-17)
+ARC_MOE_RG_XMX	the experts	yes	sweep,kind	the default on the B-series since 2026-12-08 and the B390 since 2026-12-16 where moe_rg runs anyway (bit for bit; precise pp4096: a B60 +4.5 %, a B390 +15 %), =0 off; in place of decode + GEMM only with =1 (a B70 slower so, 2026-11-17)
 ARC_MOE_RL_DN	the experts	yes	kind	catalog + tuner
 ARC_MOE_RL_GU	the experts	yes	kind	catalog + tuner
 ARC_MOE_SMALL_GRF	the experts	yes	kind	the default (256) on Alchemist since 2026-12-08 and on the 140T's prompt-chunk tiles (its 1-8 token forms at 128 since 2026-12-09: tof06 tg16 +26 %) (bit for bit; removes the per-tile expert forms' spills with driver 26.40), =128 off; =256 elsewhere to try (the laptop's 125H 4 % slower at 128-token chunks)
@@ -317,6 +323,7 @@ ARC_NPU_MIN	the NPU	yes	docs	registry row
 ARC_NPU_QKV	the NPU	yes	docs	registry row
 ARC_NPU_SHARE	the NPU	yes	kind	registry row
 ARC_NVFP4_FOLD	the experts	yes	docs	retire
+ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
 ARC_PLE_CHECK	tests	no	docs	stays hidden: test / log / profile
 ARC_PP_MARKS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
@@ -380,23 +387,23 @@ ARC_TP_PIPE	multi-GPU	no	kind	registry row
 ARC_TP_PIPE_PIECES	multi-GPU	no	docs	registry row
 ARC_TP_RG_GU	the experts	yes	kind	catalog + tuner
 ARC_TP_RS_MIN	multi-GPU	no	kind	registry row
+ARC_TP_SH_SPLIT	multi-GPU	no	docs	registry row
 ARC_TP_SIM	tests	no	kind,test	stays hidden: test / log / profile
 ARC_TP_STAGE_PRE	multi-GPU	no	docs	registry row
 ARC_TP_SUM	multi-GPU	no	kind	registry row
 ARC_TP_TIMEOUT	the failsafe	no	kind	stays: the failsafe
 ARC_TP_WEIGHTS	multi-GPU	no	docs	registry row
-ARC_VCG	the prompt GEMMs	yes	docs	retire
 ARC_VCVARS	the kernels' build and cache	no	userdoc	stays: a user option
-ARC_VGDEFS	the prompt GEMMs	yes	docs	retire
 ARC_VIS_CTX	tests	no	none	stays hidden: test / log / profile
 ARC_VIS_EMB	tests	no	docs	stays hidden: test / log / profile
 ARC_VIS_LM	tests	no	userdoc	stays: a documented diagnostic
-ARC_VIS_LM_FORCE	tests	no	none	stays hidden: test / log / profile
+ARC_VIS_LM_FORCE	tests	no	docs	stays hidden: test / log / profile
 ARC_VIS_STATE	tests	no	docs	stays hidden: test / log / profile
 ARC_VIS_TEXT	tests	no	none	stays hidden: test / log / profile
 ARC_VIT_F32	the encoders (vision, audio, speech)	yes	docs	registry row
-ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
-ARC_VWGY	the prompt GEMMs	yes	docs	retire
+ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	kind	registry row
+ARC_VIT_XMX	the encoders (vision, audio, speech)	yes	kind	opt-in (GPUs with XMX): each kind to measure, then its default (KindEntry::vit_xmx)
+ARC_VIT_XMX_LANES	the encoders (vision, audio, speech)	yes	kind	stays hidden: test / log / profile
 ARC_W8_MINS	the prompt GEMMs	yes	docs	registry row
 ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
 ARC_W8_RESIDENT	the prompt GEMMs	yes	kind	registry row
@@ -459,7 +466,9 @@ ARC_XTMP_DAYS	the expert cache and its file	no	docs	registry row
 ARC_XTRACE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_XVERIFY	tests	no	docs	stays hidden: test / log / profile
 ARC_XWARM	the expert cache and its file	no	docs	registry row
+ARC_ZE_GROUP_CHECK	tests	no	docs	stays hidden: test / log / profile
 ARC_ZE_KPROPS	the kernels' build and cache	no	docs	stays: the failsafe
 ARC_ZE_SYNC_EACH	the failsafe	no	docs	stays: the failsafe
+ARC_ZE_UNORDERED	command submission	no	docs	opt-in everywhere (bit for bit; Inkling 2 tg128 +5.0 % on an A770, +3.5 % on a Pro B60; ARC_BATCH off with it): the default once more models have launch groups
 ARC_ZE_WATCH	the failsafe	no	docs	stays: the failsafe
 ARC_ZERO_NO_STREAM	the expert cache and its file	no	none	alias of a user option (--no-stream)

@@ -60,8 +60,22 @@ int main() {
           d(K::Xe2HPG, 1280).moe_hc_rl_gu_1p == 4 && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
   def("Xe2HPG unknown thread count keeps precise expert forms",
       d(K::Xe2HPG, 0).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 0).moe_hc_rl_dn == 4);
+  def("the prompt's moe_rg on XMX and folded on the B-series and Xe3-LPG only",
+      d(K::Xe2HPG, 1280).moe_rg_xmx && d(K::Xe2HPG, 1280).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_xmx &&
+          d(K::Xe3LPG, 0).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_kq && d(K::Xe3LPG, 0).hc_upmix &&
+          !d(K::Xe2LPG, 0).moe_rg_xmx && !d(K::Xe2LPG, 0).moe_rg_fold && !d(K::XeLPG, 896).moe_rg_xmx &&
+          !d(K::XeLPG, 896).moe_rg_fold && !d(K::XeHPG, 4096).moe_rg_xmx);
+  def("the DeltaNet's products made ahead on the B-series only, in pieces of 2,048",
+      d(K::Xe2HPG, 1280).gdn_ahead == 2048 && d(K::Xe2HPG, 2048).gdn_ahead == 2048 && !d(K::Xe3LPG, 0).gdn_ahead &&
+          !d(K::Xe2LPG, 0).gdn_ahead && !d(K::XeHPG, 4096).gdn_ahead && !d(K::XeLPG, 896).gdn_ahead &&
+          !d(K::XeLPGPlus, 1024).gdn_ahead && !d(K::XeLP, 0).gdn_ahead && !d(K::XeHPC, 0).gdn_ahead);
   def("2 rows on Alchemist only", d(K::XeHPG, 4096).gemv_v_rows == 2 && d(K::Xe2HPG, 1280).gemv_v_rows == 0 &&
                                       d(K::XeLPG, 896).gemv_v_rows == 0);
+  const auto sp = gemm::moe_tiles_spill_ok;
+  def("expert tiles kept at 128 with a spill: Inkling's on the B-series, 8 all, 100 gate / up only",
+      sp(K::Xe2HPG, 8, true, true) && sp(K::Xe2HPG, 8, false, true) && sp(K::Xe2HPG, 100, true, true) &&
+          !sp(K::Xe2HPG, 100, false, true) && !sp(K::Xe2HPG, 100, true, false) && !sp(K::Xe2HPG, 14, true, true) &&
+          !sp(K::Xe3LPG, 100, true, true) && !sp(K::XeHPC, 8, true, true) && !sp(K::XeHPG, 100, true, true));
   def("the one-token GEMV at 256 on the 140T only",
       d(K::XeLPGPlus, 1024).gemv_grf256 && !d(K::XeLPG, 896).gemv_grf256 && !d(K::XeHPG, 4096).gemv_grf256);
   def("the rotary table on Alchemist and the B-series, not on the iGPUs",
@@ -74,6 +88,10 @@ int main() {
       d(K::XeHPG, 4096).ink_gemv_pf == 1 && d(K::XeHPG, 4096).ink_dec_kb == 3 &&
           d(K::Xe2HPG, 2048).ink_gemv_pf == d(K::Xe2HPG, 2048).gemv_pf && d(K::Xe2HPG, 2048).ink_dec_kb == 4 &&
           d(K::XeLPG, 896).ink_gemv_pf == d(K::XeLPG, 896).gemv_pf && d(K::XeLPG, 896).ink_dec_kb == 4);
+  def("Inkling's small prompt steps with a sub-group a row on Xe-LPG only",
+      d(K::XeLPG, 896).ink_sg == 3 && d(K::XeLPGPlus, 1024).ink_sg == 0 && d(K::XeLP, 0).ink_sg == 0 &&
+          d(K::XeHPG, 4096).ink_sg == 0 && d(K::Xe2HPG, 1280).ink_sg == 0 && d(K::Xe2HPG, 2048).ink_sg == 0 &&
+          d(K::Xe3LPG, 0).ink_sg == 0);
   def("the GEMV's window ahead on Alchemist's dense models, not its MoE models or the iGPUs",
       d(K::XeHPG, 4096).gemv_pf == 1 && gemm::defaults_for(K::XeHPG, true, 4096, true).gemv_pf == 0 &&
           d(K::Xe2HPG, 2048).gemv_pf == 1 && gemm::defaults_for(K::Xe2HPG, true, 2048, true).gemv_pf == 2 &&

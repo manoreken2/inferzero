@@ -58,18 +58,13 @@
     // open marker is never drawn (no_call_tok, below)
     const bool no_calls = body["tool_choice"].str() == "none";
     int no_call_tok = -1, no_call_tok2 = -1;  // (no_call_tok2: Inkling 2's call as text, which parse() takes too)
+    if (no_calls) tools = prompt_tools(body);
     if (no_calls && tools.is_array() && tools.size()) {
-      // (DeepSeek-V4.1's calls marker is not one token: the tools go out of the prompt, as before for any multi-token marker)
-      const std::vector<int> o = tok_.encode(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool_json|>"
-                                                  : ds_ ? "<\uFF5CDSML\uFF5C calls>" : "<tool_call>", true);
-      if (o.size() == 1) no_call_tok = o[0];
-      else tools = Json();  // (not one token: the tools left out, as before)
+      no_call_tok = call_token();
       if (ink_) {
         const int t2 = tok_.token("<|content_invoke_tool_text|>");
         if (t2 >= 0) no_call_tok2 = t2;
       }
-    } else if (no_calls) {
-      tools = Json();
     }
     // tool_choice "required" / a named function: the answer starts with a tool call (to that function)
     std::string force_tool;
@@ -84,12 +79,13 @@
         for (const Json& t : tools.items()) known = known || t["function"]["name"].str(t["name"].str()) == fname;
         if (!known) fname.clear();
       }
-      // (Inkling 2: not forced yet; its call is a message of its own, src/chat_inkling.h. DeepSeek-V4.1: not forced
-      //  either, its call is a DSML block, src/chat_deepseek.h)
-      if (!ink_ && !ds_ && tools.is_array() && tools.size() && (tc.str() == "required" || !fname.empty() ||
+      // (Inkling 2: not forced yet; its call is a message of its own, src/chat_inkling.h)
+      if (!ink_ && tools.is_array() && tools.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
+                     : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
+                                   (fname.empty() ? std::string() : fname + "\">\n")
                             : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
       }
     }
@@ -108,7 +104,7 @@
         }
         jc = std::make_unique<jcon::Checker>(sch.is_object() ? sch : Json::object(), false);
       }
-      if (jc) tools = Json();  // (structured answers, no tool calls)
+      if (jc) tools = prompt_tools(body);  // (structured answers, no tool calls: none)
     }
     // tool calls (Gemma 4 and Qwen formats): while a call is open, only tokens that keep it well formed and fitting
     // its tool's schema (tools/tool_constraint.h; ARC_TOOL_CONSTRAINT=0 turns it off)
@@ -117,8 +113,9 @@
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (tools.is_array() && tools.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(tools);
-        else if (ds_) tcc = std::make_unique<tcon::DsmlCall>(tools);  // (DeepSeek-V4.1: the DSML block, since 2026-12-13)
-        else if (!ink_ && !ds_) tcc = std::make_unique<tcon::QwenCall>(tools);  // (Inkling 2: no constraint yet)
+        else if (ds41_) tcc = std::make_unique<tcon::DsmlCall>(tools);  // (DeepSeek-V4.1: the DSML block, since 2026-12-13)
+        // (Inkling 2: no constraint yet)
+        else if (!ink_) tcc = std::make_unique<tcon::QwenCall>(tools);
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -137,17 +134,7 @@
         if (n) LOG_WRN("tool schemas: %d keyword(s) not enforced in the calls' arguments: %s%s\n", n, skipped.c_str(), n > 8 ? "; ..." : "");
       }
     }
-    ChatOptions co;
-    if (body["enable_thinking"].is_bool()) co.enable_thinking = body["enable_thinking"].as_bool();
-    if (body["chat_template_kwargs"]["enable_thinking"].is_bool()) co.enable_thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool();
-    const std::string effort = body["reasoning_effort"].str(body["chat_template_kwargs"]["reasoning_effort"].str());
-    if (effort == "none" || effort == "minimal" || effort == "off") co.enable_thinking = false;
-    else if (q4_ || ds_) co.reasoning_effort = effort;  // (Qwen4 and DeepSeek-V4.1 map the word or number themselves)
-    else if (effort == "low") co.reasoning_effort = "low";
-    else if (effort == "medium") co.reasoning_effort = "medium";
-    else if (!effort.empty()) co.reasoning_effort = "xhigh";
-    // earlier turns keep their reasoning: only where the model's template offers it (Qwen3.6)
-    co.preserve_thinking = can_preserve_ && body["chat_template_kwargs"]["preserve_thinking"].as_bool(default_preserve_);
+    ChatOptions co = chat_options(body);
     SamplingParams sp = defaults_;
     if (body["temperature"].is_number()) sp.temperature = (float)body["temperature"].as_number();
     if (body["top_p"].is_number()) sp.top_p = (float)body["top_p"].as_number();
@@ -160,8 +147,12 @@
     if (body["presence_penalty"].is_number()) sp.presence_penalty = (float)body["presence_penalty"].as_number();
     // Qwen's reasoning: presence_penalty 1.5 unless the request sets one (Qwen's recommendation for thinking, against
     // endless reasoning: the 35B once circled "Let's run." for 7,000 tokens without closing </think>); the answer and
-    // its tool calls keep the request's value (0: code is not penalized for reusing its tokens)
-    const float think_pp = !gemma_ && !ink_ && !ds_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    // its tool calls keep the request's value (0: code is not penalized for reusing its tokens). Inkling 2 as well:
+    // asked for three names from a 30.5K-token document at temperature 0.7, its reasoning circled them to 2,500 tokens
+    // 3 of 4 times without it on an A770, with it 0 of 4 there and 1 of 4 on a Pro B60 (#210; llama.cpp's CPU path
+    // circles too: the model's, not the engine's)
+    // (not DeepSeek-V4.1: nothing measured there that asks for it)
+    const float think_pp = !gemma_ && !ds41_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);
@@ -202,19 +193,8 @@
       tools = Json();
       co.enable_thinking = false;
     }
-    // (Inkling 2: its effort message; thinking off is effort 0 ("none"), else the request's reasoning_effort, a name or
-    //  a number, and none given the template's default 0.9. A name the format does not know is a 400, as there)
-    Json ink_effort;
-    if (ink_) {
-      const Json& re = body["reasoning_effort"].is_null() ? body["chat_template_kwargs"]["reasoning_effort"] : body["reasoning_effort"];
-      if (!co.enable_thinking) ink_effort = Json("none");
-      else if (re.is_number() || (re.is_string() && !re.as_string().empty())) ink_effort = re;
-    }
     try {
-      prompt = raw_prompt ? body["__raw_prompt"].str()
-               : ink_     ? inkling::render(messages, tools, ink_effort)
-               : jinja_   ? jinja_->render(rmsgs, tools, true, co.enable_thinking)
-                          : render_qwen(messages, tools, co, ds_kwargs(body));
+      prompt = raw_prompt ? body["__raw_prompt"].str() : render_prompt(rmsgs, tools, co, body);
     } catch (const std::exception& e) {
       return rs.send(400, "application/json", err(e.what()).dump());
     }
@@ -411,7 +391,7 @@
     // Qwen: the start of the first assistant turn after the user's last message (tool results come as user messages
     // starting with <tool_response>, which do not count); a snapshot there survives the turn's tool calls
     size_t turn_cut = 0;
-    if (!jinja_ && !ink_ && !ds_ && im_start_ >= 0)  // (Qwen's turn header only: ds41's role tokens differ)
+    if (!jinja_ && !ink_ && !ds41_ && im_start_ >= 0)
       for (size_t i = gen_cut; i-- > 0;) {
         if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
         std::string head;
@@ -508,9 +488,11 @@
     auto feed_tokens = [&](size_t upto) {
       size_t segment_to = 0;  // (the end of the segment that runs; 0: a chunk)
       try {
-        if (!eng_.w8_resident && upto > done) {
+        if (!eng_.w8_resident && !eng_.w8_jit_chunked && upto > done) {
           // just-in-time weights: one call, so the engine runs the prompt layer by layer (each matrix decoded once);
-          // progress is reported per layer (--slots: calls of up to 8192 tokens, other slots' steps in between)
+          // progress is reported per layer (--slots: calls of up to 8192 tokens, other slots' steps in between).
+          // Not w8_jit_chunked (ARC_W8_RESIDENT=0): its dense copies decode just in time too, but its prompt runs
+          // in the chunks below, as with resident weights
           const size_t piece = slots_.size() > 1 ? std::max<size_t>(eng_.max_chunk, 8192) : upto - done;
           while (done < upto) {
             prompt_turn();
@@ -649,8 +631,11 @@
     // next would pass it, the one whose neighbours are closest goes, so they thin out evenly over a long prompt
     // (prompt_plan::kept). The boundaries are the chunks' own (sys_cut + k * step, step a multiple of max_chunk): the
     // prompt is processed in the same pieces as without them; feed_tokens takes them, those inside a segment too. Not
-    // with media (the token path only) or just-in-time weights (each piece would read every matrix again)
-    if (ok && !client_gone() && !rings_ && spans.empty() && eng_.w8_resident && eng_.ckpt_cap() > 0) {
+    // with media (the token path only) or layer-major just in time (each piece would read every matrix again);
+    // w8_jit_chunked (ARC_W8_RESIDENT=0) takes them: its pieces are the chunks below, the same forwards as without
+    // the checkpoints, so the snapshots cost nothing extra there
+    if (ok && !client_gone() && !rings_ && spans.empty() && (eng_.w8_resident || eng_.w8_jit_chunked) &&
+        eng_.ckpt_cap() > 0) {
       const size_t mc = (size_t)std::max(1, eng_.max_chunk);
       grid.lim = P.size();
       if (turn_cut > done && turn_cut < gen_cut) grid.lim = turn_cut;
@@ -697,7 +682,7 @@
       parser_p = std::make_unique<gemma4::OutputParser>(in_thought, tools);
     }
     else if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
-    else if (ds_) parser_p = std::make_unique<dschat::OutputParser>(co.enable_thinking);  // (DeepSeek-V4.1: src/chat_deepseek.h)
+    else if (ds41_) parser_p = std::make_unique<deepseek::OutputParser>(co.enable_thinking);
     else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
@@ -826,9 +811,9 @@
       d0.set("content", "");
       rs.sse_event(chunk(id, created, d0, Json()).dump());
     }
-    // (Qwen4: "</think>" alone, as its template writes a closed reasoning: no newlines around it)
+    // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
     const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
-                                                     : q4_ || ds_ ? "</think>" : "\n</think>\n\n", true);
+                                                     : q4_ || ds41_ ? "</think>" : "\n</think>\n\n", true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)
@@ -1244,7 +1229,9 @@
     // ARC_LOG_TOOLCALLS=file: every answer that writes a tool call, raw text and parsed calls (to see what a model
     // wrote when a call fails), one JSON line each
     if (const char* lf = getenv("ARC_LOG_TOOLCALLS")) {
-      if (text.find(gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool" : ds_ ? "<｜DSML｜ calls>" : "<tool_call>") != std::string::npos) {
+      const char* opener = gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool" : ds41_ ? deepseek::kCalls
+                                                                                      : "<tool_call>";
+      if (text.find(opener) != std::string::npos) {
         Json j = Json::object(), pc = Json::array();
         for (const auto& c : calls) {
           Json o = Json::object();

@@ -51,8 +51,9 @@ formats; checked on the tiny model with these
 types (`make_tiny_deepseek41 --unsloth`: 16 of 16 experts KL 0.0052 / 0.0052 against tools/ref_forward).
 
 What the server does with it: prompts and generation, the prompt-cache snapshots and saved conversations (format 3;
-`runz --snap-test` bit-identical). Not yet: slots, drafters (the DSpark MTP GGUF, section 3.9). Images since
-2026-12-08 (below, "Images"). Multi-GPU (`--gpus N`) since 2026-11-14: the
+`runz --snap-test` bit-identical), and since 2026-12-16 chats in the model's own format (`src/chat_deepseek.h`, from the
+model repository's `encoding/encoding.py`; `tests/test_deepseek_chat.cpp`). `make_tiny_deepseek41` writes the format's
+markers and a byte vocabulary, so a server can chat with the tiny model (its answers are noise). Read in two parts, a 104-token prompt gives the same bits as read whole unless a part has 8 tokens or fewer (the small-row kernels, KL below 0.001), and going back to a snapshot is exact at every position (2026-12-16). Images since 2026-12-08 (below, "Images"). Not yet: slots, drafters (the DSpark MTP GGUF, section 3.9). Multi-GPU (`--gpus N`) since 2026-11-14: the
 routed experts split over the GPUs, everything else whole on each (docs/multi-gpu.md, "DeepSeek-V4.1"); KL on the tiny
 model 0.0052-0.0053 over 1-4 shards (`ARC_TP_SIM`), the speed not measured yet.
 

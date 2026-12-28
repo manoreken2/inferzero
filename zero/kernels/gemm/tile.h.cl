@@ -163,6 +163,10 @@ inline int4 tile_u8_r4(ushort4 a, int8 b, int4 acc) {
   }
   return (int4)(c[0], c[1], c[2], c[3]);
 }
+// (8 rows: two 4-row halves)
+inline int8 tile_i8_r8(short8 a, int8 b, int8 acc) {
+  return (int8)(tile_i8_r4(a.lo, b, acc.lo), tile_i8_r4(a.hi, b, acc.hi));
+}
 #else
 #define tile_i8_r4(a, b, acc) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (acc))
 #define tile_u8_r4(a, b, acc) intel_sub_group_u8_i8_matrix_mad_k32((a), (b), (acc))

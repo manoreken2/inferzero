@@ -53,14 +53,9 @@ void plan_tile(const GpuWeight& w, int Mp, int acc, gemm::TileParams& t) const {
     while (t.wgy < wgy_max && (Mp / t.tm) % (t.wgy * 2) == 0) t.wgy *= 2;
 }
 
-// a prompt chunk's GEMM on the weight's W8 form (gemm.cl, gemm_x8.cl; gemm_x16.cl where x16_ takes it), the form
-// decoded into the role's staging buffers unless resident
-// (t: the plan's values, plan_tile in zero/gemm/layer.h)
-void mm_tile(const char* name, const GpuWeight& w, const gemm::TileParams& t, int Mp, cl_mem C, int ldc, int c_off,
-             int acc, bool act32) {
-  int a = acc;
-  const GemmRouteScope rs(*this, gemm::Route::Tile);  // (its W8 form's decode too; X16 below in a scope of its own)
-  cl_mem wq = w.wq, wh = w.wh;
+// the weight's W8 form: its resident buffers, else the role's staging buffers, decoded into unless they hold it
+void w8_form(const char* name, const GpuWeight& w, cl_mem& wq, cl_mem& wh) {
+  wq = w.wq, wh = w.wh;
   if (!wq) {
     wq = stage_q_[w.role];
     wh = stage_h_[w.role];
@@ -78,6 +73,17 @@ void mm_tile(const char* name, const GpuWeight& w, const gemm::TileParams& t, in
       stage_packed_[w.role] = false;
     }
   }
+}
+
+// a prompt chunk's GEMM on the weight's W8 form (gemm.cl, gemm_x8.cl; gemm_x16.cl where x16_ takes it), the form
+// decoded into the role's staging buffers unless resident
+// (t: the plan's values, plan_tile in zero/gemm/layer.h)
+void mm_tile(const char* name, const GpuWeight& w, const gemm::TileParams& t, int Mp, cl_mem C, int ldc, int c_off,
+             int acc, bool act32) {
+  int a = acc;
+  const GemmRouteScope rs(*this, gemm::Route::Tile);  // (its W8 form's decode too; X16 below in a scope of its own)
+  cl_mem wq, wh;
+  w8_form(name, w, wq, wh);
   if (x16_) {  // (zero/xe2/engine_xe2.h)
     const GemmRouteScope rx(*this, gemm::Route::X16);
     if (x16_matmul(name, w, wq, wh, Mp, C, ldc, c_off, a, act32)) return;

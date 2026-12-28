@@ -155,9 +155,9 @@ LAUNCHER OPTIONS
                                  (--precise: back to precise; --no-precise: --fast)
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Flash
                                  Next, DeepSeek-V4.1; by layers, zero-server -Opt split_layer: Qwen dense and the
-                                 35B-A3B only; Gemma 4 on neither; a split has no MTP / DFlash2 drafting, images or
-                                 saved conversations yet; docs/multi-gpu.md). Not given: a running split server keeps
-                                 its GPUs
+                                 35B-A3B only; Gemma 4 on neither; a split has no DFlash2 drafting or saved
+                                 conversations yet, and MTP on the tensor split only; docs/multi-gpu.md). Not
+                                 given: a running split server keeps its GPUs
   --port <N>, -Port              the server's port (default 8090): zero-server's -Port, and Pi's model list points there
   --whisper auto|on|off|<folder>, --asr auto|off|<file>, --whisper-device gpu|npu, --whisper-max-minutes <N>
   (also -Whisper ...)            speech to text, passed to zero-server as its -Whisper, -Asr, -WhisperDevice and

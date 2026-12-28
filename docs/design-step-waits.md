@@ -200,6 +200,30 @@ This matters only where not every expert fits: Flash Next on the B60 / B70, the 
   - `runz --sample-check` checks the GPU's compaction against a CPU copy bit for bit, and 72 sampler settings against
     the full row.
 
+## Launch groups: where the barriers stay (2026-12-14, #125)
+
+With `ARC_ZE_UNORDERED=1` the immediate lists have no in-order flag, so the order comes from barriers. `zrt::imm_k`
+(a kernel) and `zrt::imm` (anything else) put one in front of each command; inside a `zrt::LaunchGroup` only the
+group's launches after its first skip it. Every other command keeps its barrier, and a group's next launch after one
+gets a barrier too:
+
+- copies, fills, reads and writes: `clEnqueueReadBuffer` / `WriteBuffer` / `FillBuffer` / `CopyBuffer` and the maps
+  (`zero/clrt.h`), and the engine's own copies on the main list (`engine_load.h`, `engine_moe.h`, `engine_stream.h`,
+  `engine_prompt.h`, `cpu/engine_xcpu.h`, `xcache.h`): all through `zrt::imm`;
+- barriers and events: the expert cache's waits for its copy lists (`xcache.h`, a barrier on the main list with the
+  copy's event), the split model's (`mgpu/engine_tp.h`, groups off there): through `zrt::imm`, so a barrier first;
+  a kernel that signals an event (`clEnqueueNDRangeKernel` with an event, or `ARC_ZE_WATCH`) signals when it ends;
+- host waits: `zeCommandListHostSynchronize` waits for every command in the list, ordered or not;
+- recorded lists (`ARC_BATCH`): off with the switch, since `flush()` appends them with no barrier in front;
+- other lists (the expert cache's copy lists, the split's copy list) are made as before; they meet the main list
+  through the events above.
+
+Groups are explicit: a group names launches that only read inputs finished before it and write buffers of their own;
+nothing works dependencies out. `ARC_ZE_GROUP_CHECK=1` tests that claim: a launch whose buffer arguments, other than
+the group's declared inputs, repeat an earlier launch's in the group stops the run, and the declared inputs must
+read the same at the group's end as at its start. With several GPUs every launch keeps its barrier (a shard's sum
+thread appends to the lists from another thread).
+
 ## Order, checks, record
 
 - **Order:** 0, then 1 and 2, then 3, then 4 and 5. One branch per step, one commit per wait.

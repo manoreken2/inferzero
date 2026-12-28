@@ -418,6 +418,19 @@ int main() {
     }
     check(def == 1 && got[0] == 0 && got[1] == 1 && got[2] == 2,
           std::string("QSA's decode split, ") + hw.what + ": default " + std::to_string(def));
+    // (attn_fxq for the sparse masks' prompt chunks, 2026-12-16: off by default but for Qwen4 on the B-series, qfx=1
+    //  on, 0 off; any other value left out)
+    Sw f, g, h;
+    f.plan = "qfx=1", g.plan = "qfx=2", h.plan = "qfx=0";
+    gemm::AttnIn q4 = in;
+    q4.qwen4 = true;
+    const bool bser = in.kind == gemm::Kind::Xe2HPG;
+    check(gemm::plan_attention(q4, env_of(Sw{})).qfx == bser && !gemm::plan_attention(q4, env_of(h)).qfx,
+          std::string("attn_fxq by default for Qwen4, ") + hw.what + ": " + (bser ? "on" : "off"));
+    std::string fnote, gnote;
+    check(!gemm::plan_attention(in, env_of(Sw{})).qfx && gemm::plan_attention(in, env_of(f), &fnote).qfx &&
+              !gemm::plan_attention(in, env_of(g), &gnote).qfx && fnote.empty() && !gnote.empty(),
+          std::string("attn_fxq's key, ") + hw.what);
     // (a tensor shard's own target, 2026-12-10: off by default, qsh=N taken within 0..512)
     Sw a, b, c;
     a.plan = "qsh=128", b.plan = "qsh=9999", c.plan = "qsh=-3";
@@ -510,6 +523,52 @@ int main() {
     const int got = gemm::plan_attention(in, env_of(g8)).fa_gq;
     check(got == (in.kind == gemm::Kind::XeHPG ? 4 : 8), std::string("attn_fa's gq=8 by hand, ") + hw.what + ": gq " +
                                                             std::to_string(got));
+  }
+  // Inkling's prompt attention (2026-12-14): 3 q heads a sub-group by default on Xe-LPG, Alchemist and the B-series
+  // (2026-12-15), 1 on the others; gq=3 by hand with 256 registers where a register has 32 bytes, 128 on the 64-byte
+  // ones; a gq that doesn't divide is said
+  for (const Hw& hw : hws) {
+    gemm::AttnIn in;
+    in.kind = gemm::kind_of(hw.id, hw.igpu, hw.xehpc, hw.sg8), in.dpas = true, in.integrated = hw.igpu;
+    in.hpg = 3, in.hd = 128, in.inkling = true;
+    const bool reg64 = in.kind == gemm::Kind::Xe2LPG || in.kind == gemm::Kind::Xe3LPG ||
+                       in.kind == gemm::Kind::Xe2HPG || in.kind == gemm::Kind::XeHPC;
+    const gemm::AttnPlan d = gemm::plan_attention(in, env_of(Sw{}));
+    Sw g3, g3l, g2;
+    g3.plan = "gq=3", g3l.plan = "gq=3,grf=128", g2.plan = "gq=2";
+    const gemm::AttnPlan a = gemm::plan_attention(in, env_of(g3));
+    const gemm::AttnPlan b = gemm::plan_attention(in, env_of(g3l));
+    std::string notes;
+    const gemm::AttnPlan c = gemm::plan_attention(in, env_of(g2), &notes);
+    const bool three = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG || in.kind == gemm::Kind::Xe2HPG;
+    check(d.ink_gq == (three ? 3 : 1) && d.ink_grf256 == (three && !reg64) && a.ink_gq == 3 &&
+              a.ink_grf256 == !reg64 && b.ink_gq == 3 && !b.ink_grf256 && c.ink_gq == 1 &&
+              notes.find("gq=2 taken as 1") != std::string::npos,
+          std::string("Inkling's prompt attention, ") + hw.what);
+    // (2026-12-15: rows=2 shares them over two rows too, 256 registers on every kind; past 4 it is lowered and said)
+    Sw r2, r9;
+    r2.plan = "gq=3,rows=2", r9.plan = "rows=9";
+    const gemm::AttnPlan e = gemm::plan_attention(in, env_of(r2));
+    notes.clear();
+    const gemm::AttnPlan g = gemm::plan_attention(in, env_of(r9), &notes);
+    check(d.ink_rows == 1 && e.ink_gq == 3 && e.ink_rows == 2 && e.ink_grf256 && e.ink_kb == (reg64 ? 2 : 1) &&
+              a.ink_kb == 2 && g.ink_rows == 4 &&
+              notes.find("rows=9 taken as 4") != std::string::npos,
+          std::string("Inkling's prompt attention, rows a sub-group, ") + hw.what);
+    // (tile, 2026-12-15: 1 by default on Xe-LPG and Alchemist, 2 on the B-series, 0 on the others; tile=0 and rows by
+    //  hand turn it off; one row a sub-group, 256 registers on the 32-byte ones at any gq)
+    Sw t0, t1, t9;
+    t0.plan = "tile=0", t1.plan = "gq=1,tile=1", t9.plan = "tile=9,rows=2";
+    const int tile = in.kind == gemm::Kind::Xe2HPG ? 2 : three ? 1 : 0;
+    const gemm::AttnPlan tz = gemm::plan_attention(in, env_of(t0));
+    const gemm::AttnPlan ta = gemm::plan_attention(in, env_of(t1));
+    notes.clear();
+    const gemm::AttnPlan tb = gemm::plan_attention(in, env_of(t9), &notes);
+    check(d.ink_tile == tile && tz.ink_tile == 0 && tz.ink_gq == d.ink_gq && e.ink_tile == 0 &&
+              ta.ink_tile == 1 && ta.ink_grf256 == !reg64 && tb.ink_tile == (reg64 ? 2 : 1) &&
+              tb.ink_rows == 1 && (notes.find("tile=2 taken as 1") != std::string::npos) == !reg64 &&
+              notes.find("tile=9 taken as 2") != std::string::npos && notes.find("rows left out") != std::string::npos,
+          std::string("Inkling's prompt attention, 16 keys a tile, ") + hw.what);
   }
   printf("%d cases, %d failed\n", cases, fails);
   if (fails == 0) printf("ALL OK\n");

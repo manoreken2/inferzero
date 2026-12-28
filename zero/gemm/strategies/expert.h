@@ -225,7 +225,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
     auto form = [&](int i) {
       return L.ex_type[i] == GGML_NVFP4 && xc_ && !nv_fold ? "Q8_16" : is_per32_type(L.ex_type[i]) ? "Q8_0" : "W8";
     };
-    const bool dn_ok = ink_gemm_part_ok(L, 2) && Fp % 256 == 0;
+    const bool dn_ok = ink_gemm_part_ok(L, 2) && Fp % 256 == 0;  // (ARC_INK_DOWN_RG's layers: its own line below)
     zlog::eprintf("inferzero: ARC_INK_MOE_GEMM: layer %d, experts gate %s / up %s / down %s: gate / up %s%s, down %s%s\n",
                   L.il, ggml_type_name(L.ex_type[0]), ggml_type_name(L.ex_type[1]), ggml_type_name(L.ex_type[2]),
                   ink_g ? "decode + GEMM " : !(ink_gemm_part_ok(L, 0) && ink_gemm_part_ok(L, 1))
@@ -267,8 +267,19 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   // (ARC_INK_MOE_GEMM: the down projection too, K = Fp = 1,280: the expert records' down rows are padded to whole
   //  superblocks with zero bytes, which decode to zero codes and zero scales, and moe_quant (-DFV) writes h's tail as
   //  zeros with scale 0, so the padded blocks add exact zeros. Ahead of moe_rg and the per-tile down)
-  const bool ink_dn = ink_g && ink_gemm_part_ok(L, 2) && Fp % 256 == 0;
-  const bool rg_down = !ink_dn && !down_tile && rg_ok && !q2dn && (rgx || q2g || T < rg_max || !gemm_ok);
+  // (ARC_INK_DOWN_RG=1, 2026-12-15, opt-in: that down projection through moe_rg's XMX form instead, on the raw rows in
+  //  tiles of 64 slots (moe_rg_tm_want; ARC_MOE_RG_TM decides if set), gate / up staying on decode + GEMM: the down's
+  //  decode pass goes, and a weight row is read once for 64 slots, not once per 16. The same int8 weights, scales and
+  //  order of sums as the GEMM's. Not NVFP4, which moe_rg folds per 32 and the GEMM reads exactly per 16)
+  const bool ink_rgd = ink_down_rg_on() && ink_g && T >= rg_min && F % 64 == 0 && L.ex_type[2] != GGML_NVFP4 &&
+                       moe_rg_type(L.ex_type[2]) && rgx_part(L, 2);
+  if (ink_rgd && !ink_down_rg_said_ && (ink_down_rg_said_ = true))
+    zlog::eprintf("inferzero: Inkling 2: the prompt's expert down projection through moe_rg on XMX in tiles of %d, "
+                  "gate / up through decode + GEMM (ARC_INK_DOWN_RG=1; not the layers whose down is NVFP4)\n",
+                  moe_rg_tm_want());
+  const bool ink_dn = ink_g && !ink_rgd && ink_gemm_part_ok(L, 2) && Fp % 256 == 0;
+  const bool rg_down = ink_rgd || (!ink_dn && !down_tile && rg_ok && !q2dn &&
+                                   (rgx || q2g || T < rg_max || !gemm_ok));
   const bool use_gemm = !use_rg && gemm_ok && tm == 16 && T >= gemm_min;
   // (ARC_MOE_GEMM_PAD: gate / up alone through decode + GEMM, padded experts; their down stays on moe_rg, rg_down)
   const bool use_gemm_gu = use_gemm || ink_g ||
@@ -543,6 +554,7 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
                        p.slots * (uint64_t)F * 4,
                    prof_x_ops(p, 2ull * F, E, gp));
   }
+  launch_tag(L.ex_type[0], "gate + up");
   run("moe_gateup", k, 2, gws, lws);
 }
 // ExpertSmall, down: decode.cl moe_down_q over the tiles in `tiles`, routing-weighted into my_
@@ -575,6 +587,7 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
     if (p.known)
       launch_bytes(prof_x_bytes(p, E, Fp, (uint64_t)(Fp / 256) * gguf_sb_bytes(L.ex_type[2]), 0, dp), prof_x_ops(p, E, Fp, dp));
   }
+  launch_tag(L.ex_type[2], "down");
   run("moe_down", k, 2, gws, lws);
 }
 // ExpertTile: the GSQ experts (not moe_std) per tile, moe.cl moe_gateup / moe_down, built with the routing's options
@@ -671,6 +684,11 @@ static int ink_moe_gemm_env() {  // (-1 unset, 0 off, 1 on)
 bool ink_moe_gemm_on() const {
   return ink_moe_gemm_env() == 1 || (ink_moe_gemm_env() < 0 && (ink_disc4() || (hp.inkling && zrt::integrated())));
 }
+// (ARC_INK_DOWN_RG=1, plan_experts: Inkling 2's prompt down projection on moe_rg's XMX form, gate / up on the GEMM)
+bool ink_down_rg_on() const {
+  static const bool on = getenv("ARC_INK_DOWN_RG") && atoi(getenv("ARC_INK_DOWN_RG")) != 0;
+  return on && hp.inkling && !cl_.sg8;  // (the 64-slot tiles are the 16-lane form's)
+}
 // moe_rg's types: no per-block mins, not requantized by decode_w8 (IQ1_M: its own scale layout)
 // (ARC_MOE_RG_KQ=1, opt-in since 2026-12-07: Q4_K / Q5_K too, with their mins, decode_moe.cl RG_MIN. Unsloth's UD
 //  files mix them in (Qwen4 35B-A3B UD-IQ4_XS: the down projection Q4_K), so their layers took no moe_rg: Qwen4's
@@ -704,7 +722,7 @@ int moe_rg_tm_want() const {
     zlog::eprintf("inferzero: ARC_MOE_RG_TM=%d ignored (16, 32 or 64)\n", v);
     return 0;
   }();
-  const int v = env ? env : gemm_defaults().moe_rg_tm;
+  const int v = env ? env : ink_down_rg_on() ? 64 : gemm_defaults().moe_rg_tm;
   return (v == 32 || v == 64) && !cl_.sg8 && moe_rg_th() == 16 && moe_rgx_on() ? v : 16;
 }
 bool moe_rg_layer_ok(const Layer& L) const {
@@ -736,6 +754,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     //  messages on every kind, and the laptop's GPU was reset (device lost) in that folded Q4_K check, 2026-12-08;
     //  fixed in the Researcher's review))
     //  ARC_MOE_RG_FOLD=0 / 1, else the kind's default: gemm::KindEntry::moe_rg_fold, on the B-series since 2026-12-08
+    //  and Xe3-LPG since 2026-12-16
     static const int fold_sw = getenv("ARC_MOE_RG_FOLD") ? (atoi(getenv("ARC_MOE_RG_FOLD")) != 0 ? 1 : 0) : -1;
     const bool fold_env = fold_sw >= 0 ? fold_sw == 1 : gemm_defaults().moe_rg_fold;
     const bool q2two = q2_ && q2mm_;
@@ -802,6 +821,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           if (p.known)
             launch_bytes(prof_x_bytes(p, N, K, (uint64_t)(K / 256) * gguf_sb_bytes(L.ex_type[i]), ac, fold ? 2 : 1),
                          prof_x_ops(p, N, K, fold ? 2 : 1), kk == kx);
+          launch_tag(L.ex_type[i], i == 2 ? "down" : i == 1 ? "up" : "gate");
           run(i == 2 ? "moe_down" : "moe_gateup", kk, 2, gws, lws);
         }
       };
@@ -866,12 +886,14 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
               cl_.sg8 ? "8-lane XMX has no native-type tile"
               : gqt == 9 ? "Q8_16 has no XMX tile"
                          : "the XMX start check did not pass the Q8_0 tile");
-    const int gxmx = dmin || (native && (cl_.sg8 || gqt == 9 || q8_dp4a)) ? 0 : -1;
+    // (and Inkling's up pass only where xmx_check passed its situ form, moe_situ_xmx_ok_)
+    const bool situ_dp4a = ink_up && !moe_situ_xmx_ok_;
+    const int gxmx = dmin || situ_dp4a || (native && (cl_.sg8 || gqt == 9 || q8_dp4a)) ? 0 : -1;
     // (ARC_MOE_XW8: the wide 8-lane XMX tile, its own launch shape: XW_NC column groups a sub-group, XW_WGX sub-groups
     //  side by side)
     int xnc = 0, xwg = 0;
     const bool xw8 = !ink_up && moe_xw8_shape(gqt, N, xnc, xwg, gxmx);
-    cl_kernel k = xw8 ? moe_xw8_kernel(gqt, xnc, xwg) : moe_gemm_kernel(gqt, gxmx, ink_up);
+    cl_kernel k = xw8 ? moe_xw8_kernel(gqt, xnc, xwg) : moe_gemm_kernel(gqt, gxmx, ink_up, i < 2);
     // tile work-groups per launch: about the average tile count of a group (more loop over the tiles)
     // (the plan's column groups (ARC_MOE_CG, the kind's entry) where they divide this matrix's rows, else 1; its tile
     //  rows (ARC_MOE_WY) as planned)
@@ -911,6 +933,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           launch_bytes(prof_x_bytes(p, N, K, (uint64_t)K + (uint64_t)(K / 256) * w8_hdr_bytes(gqt), acc),
                        prof_x_ops(p, N, K), on_x);
         }
+        launch_tag(L.ex_type[i], i == 2 ? "down" : i == 1 ? "up" : "gate");
         run(i == 2 ? "moe_down" : "moe_gateup", k, 2, gws, lws);
       }
     }
@@ -930,11 +953,13 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
 // (xe2_moe_grf), 2026-12-05. (One test-only change with it: ARC_NO_SG8=1 on an Alchemist card offering DPAS got 128
 // from the traits before; its kind gives 256, as for the dense entries)
 // (qtype / xmx16: the 16-lane XMX tile of that layout, which takes 256 where it spills at 128: xmx_fits128 in
-//  zero/gemm/layer.h, the tiles 14 and 100. -1 / false: the kind's choice alone)
-std::string moe_gemm_grf(int qtype = -1, bool xmx16 = false) const {
+//  zero/gemm/layer.h, the tiles 14 and 100, but for the forms measured faster with the spill,
+//  gemm::moe_tiles_spill_ok; gu: gate / up's kernel. -1 / false: the kind's choice alone)
+std::string moe_gemm_grf(int qtype = -1, bool xmx16 = false, bool gu = false) const {
   static const char* e = getenv("ARC_MOE_GRF");  // (read once)
-  const bool grf128 = e ? std::string(e) == "128"
-                        : gemm_defaults().moe_grf128 && !(xmx16 && qtype >= 0 && !xmx_fits128(qtype, true, true));
+  const bool fits = !xmx16 || qtype < 0 || xmx_fits128(qtype, true, true) ||
+                    gemm::moe_tiles_spill_ok(gemm_kind(), qtype, gu, hp.inkling);
+  const bool grf128 = e ? std::string(e) == "128" : gemm_defaults().moe_grf128 && fits;
   return xe2_ && grf128 ? std::string() : std::string(kGrf256);
 }
 // ARC_MOE_XW8=1 (zero/engine_setup.h moe_xw8_env, zero/kernels/moe_xw8.cl): the expert tiles of W8 layout 100 / 101 on
@@ -962,7 +987,8 @@ cl_kernel moe_xw8_kernel(int qtype, int nc, int wgx) {
 // (situ: Inkling 2's up pass, gemm.cl -DMOE_SITU with the gate-up scales as the last argument, I1.7 step 4)
 // (8-lane GPUs, Alchemist and the 140T: gemm_x8.cl -DMOE_TILES with ARC_MOE_X8=1, where XMX is on and its tile
 //  checks passed (moe_x8_ok_, xmx_check); ARC_XMX_TRY=2 / 3 its DP4a stand-ins, as gemm_kernel's)
-cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false) {
+// (gu: gate / up's kernel, whose register file may differ from the down projection's, moe_gemm_grf)
+cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false, bool gu = false) {
   // (Q8_16, NVFP4 exact per 16 (QTYPE 9), has no XMX tile form and no XMX check: never on XMX (engine_moe.h asks
   //  for it with xmx 0); asked for there, a bug: stop rather than run an unchecked tile)
   if (qtype == 9 && (xmx < 0 ? xmx_ : xmx != 0))
@@ -974,7 +1000,8 @@ cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false) {
                             (moe_dpasw_on() ? " -DX8_DPASW" : "") + (situ ? ink_situ_defs() : std::string()),
                   "gemm_x8");
   }
-  return kernel("gemm", moe_gemm_grf(qtype, (xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8) + "-DACT32 -DMOE_TILES -DQTYPE=" + std::to_string(qtype) +
+  return kernel("gemm", moe_gemm_grf(qtype, (xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8, gu || situ) +
+                            "-DACT32 -DMOE_TILES -DQTYPE=" + std::to_string(qtype) +
                             ((xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8 ? xmx_defs() : "") +  // (8-lane GPUs: DP4a, gemm_x8 has no tiles)
                             (situ ? ink_situ_defs() : std::string()),
                 "gemm");

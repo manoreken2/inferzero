@@ -17,11 +17,16 @@
 // 0 / 1, bit-identical; 4 q heads a sub-group or more; the Qwen routes, not Gemma's); pns, phg, ptt, ptpw, from (attn_ps); nt, nh,
 // pf, pfd, grf, qre (attn_fx); gq (attn_fa's q heads a sub-group); fz (attn_fa's sub-groups a work-group, 1 / 2 / 4 /
 // 8 / 16, bit-identical); fcomb (attn_fa's decode split combined by its last split, 0 / 1, no attn_combine launch);
-// fgate (attn_fa's output gated and quantized in attn_fa, 0 / 1, no attn_gate_quant launch);
+// fgate (attn_fa's output gated and quantized in attn_fa, 0 / 1, no attn_gate_quant launch); on Inkling 2 gq, rows
+// and grf are its prompt attention's (ink_attn_pp's q heads and rows a sub-group, bit-identical, and its registers);
+// tile there: 16 keys a tile (ink_attn_pt, 0 off / 1 / 2 with V fetched ahead; KL, not bit-identical);
 // dsg, dsmax, dgrf, kw8 (the decode split's target
 // sub-groups, keys a split at most, register file 128 / 256, 8-word K reads); qsl (QSA's decode split: 0 the earlier one,
 // 1 over the seen tiles, 2 that with a check), qsh (a tensor shard's own target for that split, 0 off); ds, dslen, dsfrom (attn_dsplit: -1 the
 // rules / 0 never / 1 every Qwen model, its keys a split, the position it starts at for fewer than 8 q heads a kv head).
+// qfx: the sparse masks' prompt chunks (Qwen4 / Flash Next's fast mode) through attn_fxq, attn_fx with QSA's mask, on
+// 16-lane XMX (0 / 1; the default 1 for Qwen4 on the B-series, else 0; KL, not bit-identical), with attn_fx's nt, nh,
+// pf, grf.
 // A value the kernels cannot take is left out with a note. The older switches are its aliases and keep working, with a
 // one-line note: ARC_QWEN_PS="pns,phg,ptt,tpw[,from]" (ps keys), ARC_ATTN_FX_WG="NT,NH" (nt, nh), ARC_ATTN_FA_GQ=n (gq)
 #pragma once
@@ -39,6 +44,7 @@ enum class AttnRoute : int {
   Q8x,  // attn_q8 built from attn_x.cl in front: its int8 dot products as DPAS, bit-identical to attn_q8
   Ps,   // attn_ps: the head dims split over sub-groups, bit-identical to attn_q8
   Fx,   // attn_fx (attn_fx.cl): flash attention on XMX, 8 tokens a sub-group
+  Fxq,  // attn_fxq (attn_fxq.cl): attn_fx with the sparse masks (qfx)
   Fa,   // attn_fa: the float attention (Qwen4 / Flash Next's precise mode, -DFA_QSA)
   Dec   // up to 8 rows: attn_decode / attn_split / attn_dsplit + attn_combine (QSA: attn_decode -DQSA)
 };
@@ -48,6 +54,7 @@ inline const char* attn_route_name(AttnRoute r) {
     case AttnRoute::Q8x: return "attn_q8x";
     case AttnRoute::Ps: return "attn_ps";
     case AttnRoute::Fx: return "attn_fx";
+    case AttnRoute::Fxq: return "attn_fxq";
     case AttnRoute::Fa: return "attn_fa";
     case AttnRoute::Dec: return "attn_dec";
     default: return "?";
@@ -113,6 +120,8 @@ struct AttnIn {
   int hpg = 1;              // q heads a kv head
   int hd = 256;             // the head's dims (attn_ps: 256 only)
   int fx_hd = 256;          // attn_fx's head dims (hp.qwen3 ? head_dim : 256, as attnfx_defs)
+  bool inkling = false;     // Inkling 2 (the plan's ink_gq; the Qwen routes are not read)
+  bool qwen4 = false;       // Qwen4 (attn_fxq's KL was checked on it alone: the kind's qfx)
   bool gemma = false;       // Gemma 4 (attn_ps off; the plan's hs is not read for Gemma, attn_hs keeps its rule)
 #ifdef _WIN32
   bool os_linux = false;    // Linux (a kind's fa_gq_linux; the driver differs by OS)
@@ -138,6 +147,8 @@ struct AttnPlan {
   bool fx_kind = false;
   int fx_nt = 16, fx_nh = 2, fx_pfd = 1;  // token groups of 8 and q heads a work-group; the prefetch's distance
   bool fx_pf = true, fx_grf128 = false, fx_qre = false;
+  // the sparse masks' prompt chunks through attn_fxq, not attn_q8 -DQSA: the kind's default for Qwen4 (KindAttn::qfx)
+  bool qfx = false;
   // attn_q8 on XMX (attn_x.cl): -1 the kind's default (q8x_kind, as fx), 0 off, 1 on
   int q8x = -1;
   bool q8x_kind = false;
@@ -161,6 +172,14 @@ struct AttnPlan {
   // where attn_gate_quant would run: one sequence, no H8 output rotation
   bool fa_fgate = false;
   bool fa_u1 = false;  // attn_fa: its key and value loops one row at a time (-DFA_U1, bit for bit): above 6 q heads a sub-group (Alchemist: 2)
+  // Inkling's prompt attention (ink_attn_pp): q heads and consecutive rows a sub-group, which share its K / V loads
+  // (bit for bit), and its register file: above one query 256 by default on the kinds with 32-byte registers, above
+  // three on the others
+  int ink_gq = 1, ink_rows = 1, ink_kb = 2;  // (ink_kb: the keys loaded together, IAP_KB)
+  bool ink_grf256 = false;
+  // (16 keys a tile, ink_attn_pt, the kind's ink_pp_tile: 0 off, 1 on, 2 with the tile's V rows fetched into L1 beside
+  //  its K rows, only on the kinds with 64-byte registers, whose compiler has the block prefetch; one row a sub-group)
+  int ink_tile = 0;
   // up to 8 rows (attn_decode_rows): the key split's target sub-groups and longest split, the register file, 8-word K
   // reads; attn_dsplit: ds (-1 the rules, 0 never, 1 every Qwen model in the 2-head form), from ds_hpg q heads a kv
   // head, its keys a split, and below ds_hpg from position ds_from (-1 never)
@@ -220,12 +239,15 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
     int v = 0;
   };
   Kv hs, tpw, k4, pns, phg, ptt, ptpw, from, nt, nh, pf, pfd, grf, qre, gq, vb, u1, fz, fcomb, fgate, dsg, dsmax, dgrf, kw8, ds, dslen, dsfrom, qsl, qsh;
+  Kv qfx;
+  Kv rows, tile;  // (Inkling's)
   {
     const struct { const char* n; Kv* kv; } keys[] = {
         {"hs", &hs},   {"tpw", &tpw},   {"k4", &k4},     {"pns", &pns},   {"phg", &phg},   {"ptt", &ptt},     {"ptpw", &ptpw},
         {"from", &from}, {"nt", &nt},   {"nh", &nh},     {"pf", &pf},     {"pfd", &pfd},     {"grf", &grf},
         {"qre", &qre}, {"gq", &gq},     {"vb", &vb},    {"u1", &u1},    {"fz", &fz},     {"fcomb", &fcomb}, {"fgate", &fgate}, {"dsg", &dsg},   {"dsmax", &dsmax}, {"dgrf", &dgrf}, {"kw8", &kw8},
-        {"ds", &ds},   {"dslen", &dslen}, {"dsfrom", &dsfrom}, {"qsl", &qsl}, {"qsh", &qsh}};
+        {"ds", &ds},   {"dslen", &dslen}, {"dsfrom", &dsfrom}, {"qsl", &qsl}, {"qsh", &qsh},
+        {"rows", &rows}, {"tile", &tile}, {"qfx", &qfx}};
     size_t i = 0;
     const std::string& s = env.plan;
     while (i <= s.size() && !s.empty()) {
@@ -343,6 +365,9 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   p.fx_grf128 = grf.set ? grf.v == 128 : env.fx_grf_set ? env.fx_grf == "128" : k.fx_grf128;
   p.fx_qre = qre.set ? qre.v != 0 : env.fx_qre < 0 ? k.fx_qre : env.fx_qre == 1;
 
+  p.qfx = qfx.set && (qfx.v == 0 || qfx.v == 1) ? qfx.v == 1 : k.qfx && in.qwen4;
+  if (qfx.set && qfx.v != 0 && qfx.v != 1) note("qfx=" + std::to_string(qfx.v) + " left out: 0 or 1");
+
   // ---- attn_q8 on XMX: on by default where attn_fx is (16-lane XMX)
   p.q8x_kind = k.q8x;
   p.q8x = env.xmx;
@@ -370,6 +395,37 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
       cap = 4;
     }
     p.fa_gq = attn_gq_div(hpg, cap);
+  }
+  // ---- Inkling's prompt attention: gq, tile and grf by hand, else the kind's
+  if (in.inkling) {
+    p.ink_gq = attn_gq_div(hpg, gq.set ? std::max(1, gq.v) : k.ink_pp_gq);
+    if (gq.set && p.ink_gq != gq.v)
+      note("gq=" + std::to_string(gq.v) + " taken as " + std::to_string(p.ink_gq) + ": it must divide " +
+           std::to_string(hpg) + " q heads");
+    p.ink_rows = rows.set ? std::clamp(rows.v, 1, 4) : 1;
+    if (rows.set && p.ink_rows != rows.v)
+      note("rows=" + std::to_string(rows.v) + " taken as " + std::to_string(p.ink_rows) + ": from 1 to 4");
+    // (rows by hand: the form that has them)
+    p.ink_tile = tile.set ? std::clamp(tile.v, 0, 2) : p.ink_rows > 1 ? 0 : k.ink_pp_tile;
+    if (tile.set && p.ink_tile != tile.v)
+      note("tile=" + std::to_string(tile.v) + " taken as " + std::to_string(p.ink_tile) + ": from 0 to 2");
+    // (3 heads on 32-byte registers: 217 / 300 scratch messages at 128 on dg2 / mtl, 0 at 256; on Xe2's 64-byte ones 0
+    //  at 128, and with 2 rows too 248 at 128, 0 at 256: ocloc 26.40, 2026-12-14 / 15)
+    const bool reg64 = in.kind == Kind::Xe2LPG || in.kind == Kind::Xe3LPG || in.kind == Kind::Xe2HPG ||
+                       in.kind == Kind::XeHPC;
+    if (p.ink_tile > 0 && p.ink_rows > 1) {
+      note("rows left out: tile takes one row a sub-group");
+      p.ink_rows = 1;
+    }
+    if (p.ink_tile == 2 && !reg64) {
+      note("tile=2 taken as 1: no block prefetch on this GPU");
+      p.ink_tile = 1;
+    }
+    // (more than 3 queries on 32-byte registers spill even at 256: one key at a time spills less. The 125H, pp4096, 3
+    //  heads x 2 rows: ink_attn 6,616 ms two keys at a time, 4,959 one, 2026-12-15)
+    p.ink_kb = !reg64 && p.ink_gq * p.ink_rows > 3 ? 1 : 2;
+    // (the tile form: 0 at 128 on bmg-g21 and at 256 on dg2-g10, spills at 128 there, 3 heads, 2026-12-15)
+    p.ink_grf256 = grf.set ? grf.v == 256 : p.ink_gq * p.ink_rows > (reg64 ? 3 : 1) || (p.ink_tile > 0 && !reg64);
   }
   // (its value rows as block reads: the kind's default, or vb=0 / 1)
   p.fa_vb = vb.set ? vb.v != 0 : k.fa_vb;
@@ -444,6 +500,9 @@ inline std::string attn_plan_text(const AttnPlan& p, AttnRoute r) {
     case AttnRoute::Fx:
       snprintf(b, sizeof b, "nt %d nh %d pf %d pfd %d grf %d qre %d", p.fx_nt, p.fx_nh, p.fx_pf ? 1 : 0, p.fx_pfd,
                p.fx_grf128 ? 128 : 256, p.fx_qre ? 1 : 0);
+      break;
+    case AttnRoute::Fxq:
+      snprintf(b, sizeof b, "nt %d nh %d pf %d grf %d", p.fx_nt, p.fx_nh, p.fx_pf ? 1 : 0, p.fx_grf128 ? 128 : 256);
       break;
     case AttnRoute::Fa:
       snprintf(b, sizeof b, "gq %d vb %d u1 %d fz %d fcomb %d fgate %d qsl %d qsh %d", p.fa_gq, p.fa_vb ? 1 : 0, p.fa_u1 ? 1 : 0,

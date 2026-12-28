@@ -139,17 +139,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   Engine::note_ram_available();
   const ServeOpts so_given = so;  // (failsafe: a split that cannot load loads on one GPU with these)
   const std::string arch = gguf_arch_peek(model);
-  // (images on a split model (#103), DeepSeek-V4.1 first: the encoder is shard 0's, on GPU 0, and an image's rows
-  //  reach every shard because Engine::forward_embd is mirrored (zero/engine.h: TP_MIRROR). The other GPU encoders
-  //  are not fed to a split yet - Qwen's inline media runs nested inside mirrored forwards - and the layer split
-  //  has no embedding input to its first stage at all)
-  const bool img_split = so.gpus > 1 && !so.split_layer && arch == "deepseek41" && so.mmproj != "-";
   if (so.gpus > 1) {  // (tensor split: MTP and copy drafting run across shards; DFlash2 remains off)
-    // (said, not dropped silently: --mmproj was accepted with --gpus 2 and /props said vision: false with no line
-    //  why; catduckgnaf, issue #59)
-    if (!so.mmproj.empty() && so.mmproj != "-" && !img_split)
-      LOG_WRN("--gpus %d: images are not read with this split yet; %s is not loaded (DeepSeek-V4.1 on the tensor "
-              "split is the one that does, #103)\n", so.gpus, so.mmproj.c_str());
     if (!so.eo.dflash.empty())
       LOG_INF("--gpus %d: DFlash2 drafting is off for a split model for now\n", so.gpus);
     if (so.eo.copy_draft || (getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0))
@@ -158,7 +148,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       LOG_WRN("--tensor-split is for --split layer (each GPU's share of the layers); the tensor split ignores it\n");
     so.eo.dflash.clear();
     so.dflash_auto = false;
-    if (!img_split) so.mmproj = "-";
+
     so.prefix_cache = false;
     so.sess_gb = 0;
   }

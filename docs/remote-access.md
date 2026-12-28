@@ -45,6 +45,7 @@ and passes the requests to the server. Every remote request needs a password.
 - **A remote session is not "this computer" unless you allow it.** By default it can chat, read and write its chats
   and files, use web search, and work with transcripts and recordings. It cannot use:
   - the terminal (`run_command`);
+  - downloads (`web_download`: files of any type saved on this computer);
   - projects and their folders;
   - the memory;
   - MCP servers (their `mcp.json` holds tokens);

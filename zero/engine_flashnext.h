@@ -34,6 +34,22 @@
   bool hc_cfuse_ok(int T) const {
     return hc_cfuse_on() && T == 1 && hc_shape_ok() && hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
+  // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not run
+  // there yet, and the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the next
+  // mixer's norm (hc_norm_quant -DHN_ADD). Where hc_upmix runs, xn is not stored: hc_upmix computes it from the
+  // streams and their 1 / rms (-DHN_RINV, -DHX_RES), and without the two-pass layout the norm writes the rows' rounding
+  // residual too (-DHN_RES). The 1 / rms and those rows lie in hc_gate_, which hc_upmix leaves free. Bit for bit.
+  // By default only in the mixers whose hc_upmix reads the streams (hc_mix): a fused norm that stores xn too was slower
+  // than the two launches (a B580's precise mode, #123: 280 against 243 ms at 4K); =1 everywhere
+  static int hc_cnorm_env() {
+    static const int env = getenv("ARC_HC_CNORM") ? (atoi(getenv("ARC_HC_CNORM")) != 0 ? 1 : 0) : -1;
+    return env;
+  }
+  bool hc_cnorm_ok(int T) const {
+    const int env = hc_cnorm_env();
+    return (env >= 0 ? env == 1 : hp.qwen4 && gemm_defaults().hc_cnorm) && T > 8 && hp.hc_n <= 16;
+  }
+  bool hc_ctake_ok(int T) const { return hc_cfuse_ok(T) || hc_cnorm_ok(T); }
   // ARC_HC_LFUSE (2026-12-09, default on, =0 off): a layer's FFN combine left to the next layer's attention mixer
   // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false in the chunked
   // prompt loop, where other chunks' layers run between a layer and the next one of the same rows
@@ -41,7 +57,7 @@
   bool hc_lfuse_seq_ = true;
   bool hc_lfuse_ok(const Layer& L, int T) const {
     static const bool on = !getenv("ARC_HC_LFUSE") || atoi(getenv("ARC_HC_LFUSE")) != 0;
-    return on && hc_lfuse_seq_ && hc_cfuse_ok(T) && &L != &layers_.back() && L.il + 1 != hp.ple_layer &&
+    return on && hc_lfuse_seq_ && hc_ctake_ok(T) && &L != &layers_.back() && L.il + 1 != hp.ple_layer &&
            (&L + 1)->il == L.il + 1;
   }
   std::string hc_shape_defs(int N) const {
@@ -57,13 +73,31 @@
     static const int env = getenv("ARC_HC_DOWN_WAVE") ? (atoi(getenv("ARC_HC_DOWN_WAVE")) != 0 ? 1 : 0) : -1;
     return (env >= 0 ? env == 1 : gemm_defaults().hc_down_wave) && T == 1 && hc_flat_on() && N % 16 == 0 && N >= 272;
   }
+  // ARC_HC_W8 (1 on, 0 off, -1 the kind's), and whether a chunk's mixer takes its int8 GEMMs (see hc_mix)
+  static int hc_w8_env() {
+    static const int env = getenv("ARC_HC_W8") ? (atoi(getenv("ARC_HC_W8")) != 0 ? 1 : 0) : -1;
+    return env;
+  }
+  bool hc_w8_ok(const GpuWeight& down, const GpuWeight& up) const {
+    return (hc_w8_env() >= 0 ? hc_w8_env() == 1 : gemm_defaults().hc_w8) && hc_bf16() && down.type == GGML_Q8_0 &&
+           (up.type == kHcQ8S || up.type == GGML_Q8_0) && hp.hce() % 256 == 0 && hc_lr_pad() % 256 == 0;
+  }
   // cmb_ld >= 0: the combine before this mixer (hc_combine(cmb_ld, T)) is still to do; done inside the mixer where it
   // can be (ARC_HC_CFUSE), else first, as hc_combine
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
               int cmb_ld = -1) {
     const int E = hp.n_embd, HC = hp.hc_n, W = hp.hce(), LD = down.N, LR = hp.hc_lr, KP = hc_lr_pad();
     float eps = hp.eps;
-    if (cmb_ld >= 0 && !(hc_cfuse_ok(T) && r0 == 0)) {
+    const bool w8 = hc_w8_ok(down, up);
+    // (the up projection and the mean in one launch, ARC_HC_UPMIX: zero/gemm/strategies/mixer.h. res: from the streams,
+    //  ARC_HC_CNORM, until that form's first-use check says no)
+    HcUpmixPlan ux;
+    if (w8 && T > 8) {
+      ux = plan_hc_upmix(up, KP, Mp);
+      ux.res = ux.tm && hc_cnorm_ok(T) && r0 == 0 && hc_upmix_state_[hc_upmix_key(up, ux, true)] >= 0;
+    }
+    const bool take = hc_cfuse_ok(T) || (hc_cnorm_ok(T) && (ux.res || hc_cnorm_env() == 1));
+    if (cmb_ld >= 0 && !(take && r0 == 0)) {
       hc_combine(cmb_ld, T, want);
       cmb_ld = -1;
     }
@@ -124,11 +158,7 @@
     //  4-pass emulation, the rounding's floor, 0.0039 / 0.0013); one pass, emulated, 0.017 / 0.020: too coarse)
     //  ARC_HC_W8=0 / 1, else the kind's default: gemm::KindEntry::hc_w8, on the B-series and Xe3-LPG since 2026-12-08;
     //  the line below only where the switch asks for it)
-    static const int w8_sw = getenv("ARC_HC_W8") ? (atoi(getenv("ARC_HC_W8")) != 0 ? 1 : 0) : -1;
-    const bool w8_env = w8_sw >= 0 ? w8_sw == 1 : gemm_defaults().hc_w8;
-    const bool w8 = w8_env && hc_bf16() && down.type == GGML_Q8_0 && (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
-                    (HC * E) % 256 == 0 && KP % 256 == 0;
-    if (w8_sw == 1 && !w8) {
+    if (hc_w8_env() == 1 && !w8) {
       static bool why_logged = false;
       if (!why_logged) {
         why_logged = true;
@@ -137,12 +167,31 @@
       }
     }
     const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
+    int* ux_state = nullptr;
+    cl_kernel kx = nullptr;
+    if (w8) {
+      ux_state = &hc_upmix_state_[hc_upmix_key(up, ux, ux.res)];
+      kx = ux.tm && *ux_state >= 0 ? hc_upmix_kernel(up, ux) : nullptr;
+      if (ux.tm && !kx) *ux_state = -1;
+    }
+    std::optional<zrt::LaunchReal> real_;  // (the first use's check, for real under runz --spill-dry: zero/clrt.h)
+    if (kx && !*ux_state) real_.emplace();
+    const bool xres = kx && ux.res, nres = xres && !q2mm_;  // (nres: the residual's rows made by the norm too)
+    // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
+    const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
+                 gr = gs + (size_t)max_chunk * (W / 16) * 2;
     {
-      cl_kernel k = kernel("ops", "", "hc_norm_quant");
-      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m;
+      const bool noxn = xres && *ux_state > 0;
+      const std::string defs = std::string(cmb ? " -DHN_ADD" : "") + (xres ? " -DHN_RINV" : "") +
+                               (noxn ? " -DHN_NOXN" : "") + (nres ? " -DHN_RES" : "");
+      cl_kernel k = kernel("ops", defs, "hc_norm_quant");
+      int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m, off = LR, a = 13;
       set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
+      if (cmb) set_args(k, a, hco_, hc_lo_, cmb_ld, off), a += 4;
+      if (xres) set_args(k, a, from(hc_gate_, gr)), a += 1;
+      if (nres) set_args(k, a, hc_gate_, from(hc_gate_, gq), from(hc_gate_, gs));
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      run("hc_norm", k, 2, gws, lws);
+      run(cmb ? "hc_cnorm" : "hc_norm", k, 2, gws, lws);
     }
     // (ARC_HC_F32=1: the prompt chunk's mixers with f32 activations as single tokens have them, hc_gemm_f32; Flash Next
     //  is sensitive there: the f32 reference with int8 mixer inputs drifts by KL 0.06 on its own)
@@ -171,6 +220,14 @@
       a.ldc = ldc, a.T = T, a.Mp = Mp, a.tiles_from = 0;
       linear_f32("hc_gemm_f32", a);
     };
+    // (hco_ = the mean over the streams of xn * sigmoid(gate), and its int8 rows; fused: hco_ holds it, the rows only)
+    auto gate_mean = [&](bool fused) {
+      cl_kernel k = kernel("ops", chunk_grf(T) + (fused ? "-DHC_MEAN" : ""), "hc_gate_mean_quant");
+      int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
+      set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
+      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+      run("hc_mix", k, 2, gws, lws);
+    };
     if (w8) {
       static bool w8_logged = false;
       if (!w8_logged) {
@@ -179,7 +236,14 @@
       }
       const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
       for (int pass = 0; pass < npass; ++pass) {
-        if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
+        struct Rows {  // (the norm made the residual's rows: this pass reads them)
+          Engine& e;
+          cl_mem a, s, b;
+          ~Rows() { e.aq_ = a, e.asc_ = s, e.absum_ = b; }
+        } rows{*this, aq_, asc_, absum_};
+        if (pass && nres) {
+          aq_ = hc_gate_, asc_ = from(hc_gate_, gq), absum_ = from(hc_gate_, gs);
+        } else if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
           cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
           int kk = K1, mm = Mp, tt = T, a32 = 0;
           set_args(k, 0, hc_xn_, kk, mm, tt, aq_, asc_, absum_, a32);
@@ -188,29 +252,45 @@
         }
         linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
       }
-      for (int pass = 0; pass < npass; ++pass) {
+      // (one pass of the up projection's int8 rows: the values, or with pass 1 their rounding residual)
+      auto lo_quant = [&](int pass, cl_mem aq, cl_mem asc, cl_mem absum) {
         cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
         int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
-        set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
+        set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq, asc, absum, a32);
         size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
         run("hc_lo", k, 2, gws, lws);
-        if (up.type == GGML_Q8_0) {
-          linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
-        } else {
-          cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
-          int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
-          set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
-          size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
-          run("hc_up", kq, 2, g2, l2);
+      };
+      auto up_mean = [&] {  // (the separate launches: each pass's up GEMM, then the gated mean)
+        for (int pass = 0; pass < npass; ++pass) {
+          lo_quant(pass, aq_, asc_, absum_);
+          if (up.type == GGML_Q8_0) {
+            linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
+          } else {
+            cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
+            int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
+            set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
+            size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
+            run("hc_up", kq, 2, g2, l2);
+          }
         }
-      }
+        gate_mean(false);
+      };
+      if (!kx) return up_mean();
+      // (hc_upmix takes the two passes' rows at once: where the model has no two-pass layout, the residual's go behind
+      //  the values', KP bytes a token in buffers of K = HC x E)
+      const size_t M = max_chunk;
+      const cl_mem a1 = from(aq_, q2mm_ ? q2_aq_ : M * KP), s1 = from(asc_, q2mm_ ? q2_sc_ : M * 4);
+      lo_quant(0, aq_, asc_, absum_);
+      if (!q2mm_) lo_quant(1, a1, s1, from(absum_, M * 32));
+      hc_upmix(kx, up, ux, Mp, aq_, asc_, a1, s1, normw, xres ? from(hc_gate_, gr) : nullptr);
+      gate_mean(true);
+      if (!*ux_state) hc_upmix_first_use(hc_upmix_key(up, ux, ux.res), Mp, act32, up_mean);
+      return;
     } else if (f32_down) {
       gemm_f32(hc_xn_, HC * E, HC * E, 0, down, LD, hc_lo_, LD);
     } else
       linear("hc_down", down, Mp, hc_lo_, LD, 0, 0, act32);
-    if (w8) {
-      // (both projections done above)
-    } else if (f32_up) {
+    if (f32_up) {
       gemm_f32(hc_lo_, LD, KP, 1, up, W, hc_gate_, W);
     } else {
       {
@@ -230,13 +310,7 @@
         linear("hc_up", up, Mp, hc_gate_, W, 0, 1, act32);
       }
     }
-    {
-      cl_kernel k = kernel("ops", chunk_grf(T), "hc_gate_mean_quant");
-      int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
-      set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-      run("hc_mix", k, 2, gws, lws);
-    }
+    gate_mean(false);
   }
   // x_ streams += 2 sigmoid(inject / hc_n) * block output (hco_), inject = columns hc_lr.. of hc_lo_ (row stride ld)
   // tag: 2 il + block, for the mixer after it (ARC_HC_RINV); -1 none
@@ -477,7 +551,11 @@
   }
   // before a verification pass: the PLE / QSA state and the token ids before it (see hc_rollback)
   void hc_spec_save(int tok) {
-    if (!has_ple()) return;
+    // (a layer-split stage without the PLE layer saves its QSA tails alone into qsa_bak_; token ids live on PLE stage)
+    if (!has_ple()) {
+      if (stage_qsa_count() > 0 && qsa_bak_) qsa_spec_save();
+      return;
+    }
     spec_prev_[0] = ple_prev_[0];
     spec_prev_[1] = ple_prev_[1];
     spec_tok_ = tok;
@@ -488,7 +566,11 @@
   // every QSA layer's tail as after the pass's first `rows` tokens (the state before the pass, then the same kernels
   // over those rows of the pass)
   void hc_rollback(int rows) {
-    if (!has_ple()) return;
+    // (as hc_spec_save: a stage without the PLE layer rolls its QSA tails back alone)
+    if (!has_ple()) {
+      if (stage_qsa_count() > 0 && qsa_bak_) qsa_rollback(rows);
+      return;
+    }
     const int p0 = pos - 1 - (int)last_drafts_.size(), pl = ple_local();
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_bak_, layers_[pl].conv_state, 0, ple_hist_off(),
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));

@@ -60,6 +60,8 @@
     const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
     if (g4 || ink) {
       // (done above; Inkling: by ink_layer)
+    } else if (tp_sh_split_ && Fs == 0) {
+      if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
     } else if (T == 1 && L.rgu.raw) {
       linear("gemm_router_sh", L.rgu, Mp, rgu_out_, 0, 0, 0, true);
       rl = L.router_bf16 ? rl_ : rgu_out_;
@@ -451,7 +453,7 @@
     });
     if (xgpu) quant_h();
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink) {  // (Inkling: no shared expert)
+    if (!g4 && !ink && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       int a32 = 1, gelu = 0;
       set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};

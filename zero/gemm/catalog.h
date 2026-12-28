@@ -43,7 +43,8 @@ constexpr uint32_t kDense = op_bit(OpKind::Dense), kGateUp = op_bit(OpKind::Gate
 //  ExpertSmall / ExpertTile / ExpertCpu serve every shape class: layer_moe's own rules choose between them per chunk
 //  (step 2 of the migration moves them into the planner). F32 and VitF16 likewise: one route over every row count.
 //  The attention's routes without XMX too (2026-12-05, zero/gemm/attn_plan.h): attn_q8 and attn_ps for prompt chunks,
-//  attn_fa for the float attention, the decode for up to 8 rows; the 16-lane XMX kinds add AttnQ8x and AttnFx)
+//  attn_fa for the float attention, the decode for up to 8 rows; the 16-lane XMX kinds add AttnQ8x,
+//  AttnFx and AttnFxq)
 #define GEMM_COMMON_ENTRIES                                                                                            \
   {Route::HostCpuGemv, "the CPU (zero/cpu/engine_hostcpu.h)", kDense, T1},                                             \
   {Route::Gemv, "decode.cl gemv, gemv_v", kDense, T1},                                                                 \
@@ -53,7 +54,7 @@ constexpr uint32_t kDense = op_bit(OpKind::Dense), kGateUp = op_bit(OpKind::Gate
   {Route::ExpertTile, "moe.cl moe_gateup, moe_down (GSQ experts)", kExperts, TAny},                                    \
   {Route::ExpertCpu, "the CPU (zero/cpu/engine_xcpu.h)", kExperts, TAny},                                              \
   {Route::F32, "decode.cl gemv_bf16, gemv_f32; ops_flashnext.cl hc_gemm_f32; Inkling's ink_mm_f32", kF32, TAny},       \
-  {Route::VitF16, "ops_vit.cl vit_gemm_f16", kF16, TAny},                                                              \
+  {Route::VitF16, "ops_vit.cl vit_gemm_f16; on XMX vit_x.cl vit_gemm_x", kF16, TAny},                                  \
   {Route::AttnQ8, "ops_attn.cl attn_q8 (DP4a; -DQSA with sparse masks)", kAttn, TChunk},                               \
   {Route::AttnPs, "ops_attn.cl attn_ps", kAttn, TChunk},                                                               \
   {Route::AttnFa, "ops_attn.cl attn_fa (-DFA_QSA: Qwen4 / Flash Next precise)", kAttn, TAny},                          \
@@ -96,6 +97,7 @@ inline const Entry kXe2LPG[] = {
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm.cl gemm -DMOE_TILES", kExperts, TAny},
     {Route::AttnQ8x, "attn_x.cl + ops_attn.cl attn_q8 -DATTN_XMX", kAttn, TChunk},
     {Route::AttnFx, "attn_fx.cl attn_fx", kAttn, TChunk},
+    {Route::AttnFxq, "attn_fxq.cl attn_fxq", kAttn, TChunk},
 };
 // ---- Xe3-LPG: Panther Lake's Arc B390 (16-lane XMX)
 inline const Entry kXe3LPG[] = {
@@ -108,6 +110,7 @@ inline const Entry kXe3LPG[] = {
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm.cl gemm -DMOE_TILES", kExperts, TAny},
     {Route::AttnQ8x, "attn_x.cl + ops_attn.cl attn_q8 -DATTN_XMX", kAttn, TChunk},
     {Route::AttnFx, "attn_fx.cl attn_fx", kAttn, TChunk},
+    {Route::AttnFxq, "attn_fxq.cl attn_fxq", kAttn, TChunk},
 };
 // ---- Xe-HPG: Alchemist (8-lane XMX)
 inline const Entry kXeHPG[] = {
@@ -130,6 +133,7 @@ inline const Entry kXe2HPG[] = {
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm.cl gemm -DMOE_TILES", kExperts, TAny},
     {Route::AttnQ8x, "attn_x.cl + ops_attn.cl attn_q8 -DATTN_XMX", kAttn, TChunk},
     {Route::AttnFx, "attn_fx.cl attn_fx", kAttn, TChunk},
+    {Route::AttnFxq, "attn_fxq.cl attn_fxq", kAttn, TChunk},
 };
 // ---- Xe-HPC: Data Center GPU Max (16-lane XMX; presets only, zero/xe2/engine_xe2.h xehpc_on)
 inline const Entry kXeHPC[] = {
@@ -142,6 +146,7 @@ inline const Entry kXeHPC[] = {
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm.cl gemm -DMOE_TILES", kExperts, TAny},
     {Route::AttnQ8x, "attn_x.cl + ops_attn.cl attn_q8 -DATTN_XMX", kAttn, TChunk},
     {Route::AttnFx, "attn_fx.cl attn_fx", kAttn, TChunk},
+    {Route::AttnFxq, "attn_fxq.cl attn_fxq", kAttn, TChunk},
 };
 #undef GEMM_COMMON_ENTRIES
 

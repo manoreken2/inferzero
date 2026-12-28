@@ -193,6 +193,24 @@ inline OptionCatalog option_catalog(const std::filesystem::path& exe_dir) {
   }
   return cat;
 }
+// The flags that change what a model answers and have no row in the catalog (test and per-model settings), so that a
+// log never says "the defaults" when one is set (a test run with --attn-f32 did, #121).
+// --fast and --precise aren't here: they set ARC_FN_PRECISE, which has a row; nor is --think-budget, which the
+// launchers pass at every start
+struct OutputFlag {
+  const char *name, *title;
+  bool value;  // (the flag takes one: shown, the last one given counts)
+};
+inline constexpr OutputFlag kOutputFlags[] = {
+    {"--attn-f32", "f32 attention", false},
+    {"--act256", "One activation scale per 256 values", false},
+    {"--chunk", "Prompt chunk", true},
+    {"--npu", "NPU", true},
+    {"--kernels", "Own kernel folder", false},  // (no path: the log is pasted into issues)
+    {"--preserve-thinking", "Earlier reasoning kept", false},
+    {"--image-min-tokens", "Image tokens, at least", true},
+    {"--image-max-tokens", "Image tokens, at most", true},
+};
 // The speed and accuracy options (scripts/options.tsv, QUEUE O5, 2026-11-21) that are in effect, in words: an env
 // option whose variable is set, a flag option on the command line, however they got there (the launchers, zero-server
 // -Opt, Docker's OPTIONS, by hand). "options: CPU experts: off; Copy drafting; Resident weights (12)". Without the
@@ -227,6 +245,13 @@ inline std::string options_in_effect(const std::filesystem::path& exe_dir, const
         break;
       }
     }
+  }
+  for (const OutputFlag& f : kOutputFlags) {
+    bool given = false;
+    std::string val;
+    for (size_t i = 0; i < args.size(); ++i)
+      if (args[i] == f.name) given = true, val = f.value && i + 1 < args.size() ? args[i + 1] : std::string();
+    if (given) add(std::string(f.title) + " (" + f.name + (val.empty() ? "" : " " + val) + ")");
   }
   return out.empty() ? "none (the defaults)" : out;
 }

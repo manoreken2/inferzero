@@ -27,7 +27,12 @@ Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	592	241	1232	-	2
 # faster on this laptop, +2.5 % after 512 tokens, +4.7 % after 4K (fix/ink-merge).
 # 2026-12-13: 1,435 -> 1,555: the depth mix in two launches instead of one for up to 8 rows, 120 mixes a token (#171).
 # Raised on purpose: generation +4.4 % on this laptop from it alone (12.47 -> 13.02 tok/s), bit for bit.
-Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1555	385	2341	-	1 2 3 4 6 8 7	3977216	1763462944	5830
+# 2026-12-14: 1,555 -> 1,355: one token's three norms, three controllers and two convolutions side by side (#187).
+# 2026-12-15: a chunk's activation bytes 1,763,462,944 -> 2,231,389,984: the router and the sinks go through the f32
+# strategy by default (ARC_INK_F32SG=2), which counts them; ink_mm_f32_sg read the same inputs uncounted. The added
+# 467,927,040 bytes are theirs once: (2,304 + 128 + 2,304 + 24) floats x 512 rows x 48 layer passes.
+# 2026-12-15: 1,355 -> 1,307: one token's three ctrl_down GEMVs in one launch (#197).
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1307	385	2341	-	1 2 3 4 6 8 7	3977216	2231389984	5830
 # Qwen4-35B-A3B: measured 2026-12-04 on step 0's path (c39c52ac, the reference port; Flash Next's floor rule: 10 a layer,
 # 2 for the per-layer embeddings, 1 for the head). Its activation bytes since 2026-12-05 count its f32 / BF16 products
 # too (the f32 strategy: the PLE key / value, the f32 router, gemm_ab, the HC mixers' hc_gemm_f32).
@@ -46,4 +51,6 @@ Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	1555	385	2341	-	1
 # launch of its own again (two launches a layer more; the only form since 2026-12-13). Raised on purpose: the fused
 # form's last work-group needs fences (#125), and the separate launch is faster on this laptop, +1.7 % plain, +2.6 %
 # with --mtp (fix/last-group-release).
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	856	403	2129	-	2 3 1 4 6 8 7	9093632	6005613056	3520
+# 2026-12-15: the 512 chunk 2,129 -> 2,051, ARC_HC_CNORM on by default on Xe-LPG (the combine inside the next mixer's
+# norm: two launches fewer a layer, but for the last combine and the one before the PLE layer's block).
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	856	403	2051	-	2 3 1 4 6 8 7	9093632	6005613056	3520

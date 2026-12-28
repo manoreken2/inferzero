@@ -44,14 +44,13 @@ bool gemm_grf128() const {
 //   pvc (the Max): the B-series' forms, 102 96-146, 102 -DACT32 156-201, 14 25-62, 100 17-58; the tiles 14 101, 100 94
 // Fit at 128 on all five: 8, 12, 13, 101, 103, 110, 111, and with -DACT32 14 and 100 too; the tiles 8 and 101 (the
 // tiles of the layouts with mins are DP4a only). A layout not checked, or a kind not listed: false, so 256.
-// But the B-series' Q8_0 tiles: a Pro B60's Windows driver (manoreken2, #121, .10.01, --spill-scan) spilled
-// -DACT32 -DMOE_TILES -DQTYPE=8 -DXMX -DTP=8 4,544 bytes a thread at 128, while ocloc 26.40 bmg-g21 gives 0: at 256
-// there since 2026-12-10 (the rebuild on spill already took it to 256 outside the scan)
+// (the tiles of 8 on the B-series: a Windows driver spills them 4,544 bytes a thread at 128 where ocloc 26.40 gives 0,
+//  and they are faster there all the same: at 128 again since 2026-12-16, gemm::moe_tiles_spill_ok)
 bool xmx_fits128(int qtype, bool act32, bool tiles = false) const {
   const auto in = [qtype](std::initializer_list<int> l) { for (int u : l) if (u == qtype) return true; return false; };
   switch (gemm_kind()) {
     case gemm::Kind::Xe2HPG: case gemm::Kind::Xe2LPG: case gemm::Kind::Xe3LPG: case gemm::Kind::XeHPC:
-      if (tiles) return gemm_kind() == gemm::Kind::Xe2HPG ? in({101}) : in({GGML_Q8_0, 101});
+      if (tiles) return in({GGML_Q8_0, 101});
       if (gemm_kind() == gemm::Kind::Xe3LPG) return in({GGML_Q8_0, 12, 13, 14, 100, 101, 102, 103, 110, 111});
       return in({GGML_Q8_0, 12, 13, 101, 103, 110, 111}) || (act32 && in({14, 100}));
     default: return false;
@@ -87,12 +86,16 @@ struct GemmRouteScope {
 void linear(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
             const std::source_location from = std::source_location::current()) {
   if (C == logits_) ++logits_gen_;  // (a head's rows: a compacted row's full one is read only while unchanged)
-  if (!gemm_shared()) return matmul(name, w, Mp, C, ldc, c_off, acc, act32, from);
-  gemm::GemmOp op;
-  op.op = gemm::OpKind::Dense;
-  op.name = name, op.w = &w, op.Mp = Mp, op.C = C, op.ldc = ldc, op.c_off = c_off, op.acc = acc, op.act32 = act32;
-  op.from = &from;
-  gemm_run(op);
+  if (!gemm_shared()) {
+    matmul(name, w, Mp, C, ldc, c_off, acc, act32, from);
+  } else {
+    gemm::GemmOp op;
+    op.op = gemm::OpKind::Dense;
+    op.name = name, op.w = &w, op.Mp = Mp, op.C = C, op.ldc = ldc, op.c_off = c_off, op.acc = acc, op.act32 = act32;
+    op.from = &from;
+    gemm_run(op);
+  }
+  if (w.outch) outch_add(w, C, ldc, c_off, acc);  // (ARC_OUTCH=1, zero/engine_outch.h)
 }
 
 // The FFN's gate and up in one launch where a form takes them (today's xw_gu_matmul for a prompt chunk, fused: gate's
@@ -100,6 +103,7 @@ void linear(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int
 // not taken, and the caller runs its two linear calls as before
 bool linear_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C, int ldc, bool act32, bool fused,
                const std::source_location from = std::source_location::current()) {
+  if (g.outch) return false;  // (ARC_OUTCH=1: each product adds its own column)
   if (!gemm_shared()) return fused ? xw_gu_matmul(g, u, Mp, C, ldc, act32) : gemv_gu(g, u, Mp, C, from);
   gemm::GemmOp op;
   op.op = gemm::OpKind::GateUp;
@@ -176,8 +180,13 @@ bool gemm_run(const gemm::GemmOp& op) {
         return true;
       }
       [[fallthrough]];
-    case gemm::OpKind::Experts:
-    case gemm::OpKind::F16: {
+    case gemm::OpKind::F16:
+      if (op.f16) {  // (on the f16 strategy: zero/gemm/strategies/f16.h)
+        run_f16(op.name, *op.f16);
+        return true;
+      }
+      [[fallthrough]];
+    case gemm::OpKind::Experts: {
       // (the route is the branch of today's code the caller took: the f32 / f16 products' own; the experts' from
       //  their plan, plan_experts, whose values the check line shows)
       if (op.plan && plan_on()) {
@@ -271,6 +280,10 @@ static std::string plan_params_text(const gemm::Plan& p) {
       if (p.f32.form == 1) snprintf(b, sizeof b, "hc_gemm_f32 rows %d nb %d", p.f32.rows, p.f32.nb);
       else snprintf(b, sizeof b, "gemv_bf16 rt %d tt %d", p.f32.rt, p.f32.tt);
       return b;
+    case gemm::Route::VitF16:
+      if (p.f16.lanes) snprintf(b, sizeof b, "vit_gemm_x lanes %d rows %d", p.f16.lanes, p.f16.rows);
+      else snprintf(b, sizeof b, "vit_gemm_f16 rows %d", p.f16.rows);
+      return b;
     case gemm::Route::ExpertSmall:  // (a planned expert route: plan_experts' values; ExpertCpu has none)
     case gemm::Route::ExpertTile:
     case gemm::Route::ExpertRg:
@@ -321,5 +334,7 @@ std::set<std::string> gemm_outside_;
 #include "strategies/gemv.h"  // (the GEMV strategies: one token, 2-8 rows, gate + up; zero/gemm/strategies/)
 #include "strategies/tile.h"  // (the W8 tile strategy of prompt chunks)
 #include "strategies/f32.h"  // (the f32 / BF16 strategy: f32_small)
+#include "strategies/f16.h"  // (the f16 strategy: the encoders' products, f16_encoder)
+#include "strategies/mixer.h"  // (the HC mixers' up projection and gated mean in one launch: hc_upmix)
 #include "strategies/expert.h"  // (the expert strategy: a MoE layer's routes, tiles and kernels; ExpertTiles)
 #include "strategies/attn.h"  // (the attention strategy: the Qwen models' attention plan, ARC_ATTN_PLAN)

@@ -5,7 +5,7 @@
 // uploads (src/quants.h gpu_raw_sb: regrouped / padded superblocks), the record padded to a multiple of 4 KB, so one
 // unbuffered read (FILE_FLAG_NO_BUFFERING: no Windows file cache in RAM) brings a whole expert, ready for the GPU.
 // The file is made from the GGUF when missing or when it does not match the GGUF (size, time, name: the fingerprint),
-// and reused otherwise; it can be deleted at any time.
+// and reused otherwise (a layer more than this run reads is no mismatch: layers_fit); it can be deleted at any time.
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -223,6 +223,17 @@ struct ExpertStore {
   };
   static_assert(sizeof(LayerInfo) == 56, "the expert file's layer entry: 56 bytes, as files already written");
   std::vector<LayerInfo> layers;  // by layer index; rec == 0: not a MoE layer
+  // a file whose header holds the layers `have` serves a run that reads `want` (its data ending at want_bytes): every
+  // layer wanted is there, with the same types, sizes and place, and a layer only the file has lies after them all.
+  // That is a model's MTP layer: a tensor split with --mtp pins its experts and leaves the layer out of `want`
+  // (Engine::open_experts). It took the one-GPU file for another model's and wrote all of it again, 15-18 GB at every
+  // change of --mtp, or stopped where the drive had no room (2026-12-16)
+  static bool layers_fit(const std::vector<LayerInfo>& want, uint64_t want_bytes, const std::vector<LayerInfo>& have) {
+    if (want.size() != have.size()) return false;
+    for (size_t l = 0; l < want.size(); ++l)
+      if (!(want[l] == have[l]) && (want[l].rec || !have[l].rec || have[l].off < want_bytes)) return false;
+    return true;
+  }
   int n_expert = 0;
   std::string path;
   uint64_t file_bytes = 0;
@@ -765,21 +776,21 @@ struct ExpertStore {
   };
   bool valid(uint64_t fp, bool any_fp = false) {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) != file_bytes) return false;
+    if (!std::filesystem::exists(path, ec)) return false;
+    const uint64_t have_bytes = std::filesystem::file_size(path, ec);
+    if (ec || have_bytes < file_bytes) return false;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
     Header h{};
     // (version 1, the only one: the layers' checksums (S12) sit in the padding after the layer table, kSumsMagic)
     const bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == kMagic && h.version == kVersion &&
                     (any_fp || h.fingerprint == fp) &&
-                    h.layers == layers.size() && h.experts == (uint64_t)n_expert && h.bytes == file_bytes;
-    bool same = ok;
-    for (size_t l = 0; same && l < layers.size(); ++l) {
-      LayerInfo li{};
-      same = fread(&li, sizeof li, 1, f) == 1 && li == layers[l];
-    }
+                    h.layers == layers.size() && h.experts == (uint64_t)n_expert && h.bytes == have_bytes;
+    std::vector<LayerInfo> have(ok ? layers.size() : 0);
+    const bool read = ok && fread(have.data(), sizeof(LayerInfo), have.size(), f) == have.size();
     fclose(f);
-    return same;
+    // (the same layers: the same size, as before; more bytes only for a layer this run does not read)
+    return read && layers_fit(layers, file_bytes, have) && (have_bytes == file_bytes || !(have == layers));
   }
   // ---- S12 (2026-11-21): a checksum of each layer's bytes, in the header after the layer table (the room the layout
   // already keeps: 80 bytes a layer, 56 used), marked by kSumsMagic there. The header's version stays 1 (it is also

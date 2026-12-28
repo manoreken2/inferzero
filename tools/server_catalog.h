@@ -177,11 +177,23 @@ static std::string mmproj_key(std::string f) {
   while (!f.empty() && (f.back() == '-' || f.back() == '_' || f.back() == '.')) f.pop_back();
   return f;
 }
+// The folder of a model's Hugging Face repository ("models--.../snapshots/<commit>") when the model lies in a folder
+// inside it, as a split file does ("UD-IQ4_XS/...-00001-of-00002.gguf"); empty otherwise
+static std::filesystem::path repository_above(const std::filesystem::path& model) {
+  namespace fs = std::filesystem;
+  for (fs::path d = model.parent_path(); d.has_relative_path(); d = d.parent_path())
+    if (lower_ascii(d.parent_path().filename().string()) == "snapshots" &&
+        lower_ascii(d.parent_path().parent_path().filename().string()).rfind("models--", 0) == 0)
+      return d == model.parent_path() ? fs::path() : d;
+  return fs::path();
+}
 // The mmproj-*.gguf files next to a model that are its own, in the folder's order. In a Hugging Face snapshot
 // folder (one repository) and in a folder with this model alone, every one; in a folder of several models (a
 // user's D:\models) only those named after it, "mmproj-<its name>", quantizations aside. Before, a folder's first
 // projector went with every model in it: a Qwen3.8 27B fine-tune took an unrelated one of the same width (a
-// user's report, 2026-11-11). --mmproj FILE still takes any.
+// user's report, 2026-11-11). None next to it: those of its repository's own folder, where Unsloth keeps them while
+// the parts of a split model lie in a folder of their own (Qwen4's, 2026-12-14: its images were off without --mmproj).
+// --mmproj FILE still takes any.
 static std::vector<std::filesystem::path> model_mmprojs(const std::filesystem::path& model) {
   namespace fs = std::filesystem;
   std::vector<fs::path> mm;
@@ -203,6 +215,12 @@ static std::vector<std::filesystem::path> model_mmprojs(const std::filesystem::p
       if (!part || f.compare(L - 19, 5, "00001") == 0) ++models;
     }
   }
+  if (mm.empty())
+    if (const fs::path repo = repository_above(model); !repo.empty())
+      for (const auto& de : dir_list(repo)) {
+        const std::string f = lower_ascii(de.path().filename().string());
+        if (de.path().extension() == ".gguf" && f.find("mmproj") != std::string::npos) mm.push_back(de.path());
+      }
   const std::string ml = lower_ascii(model.string());
   if (mm.empty() || models <= 1 || ml.find("\\snapshots\\") != std::string::npos || ml.find("/snapshots/") != std::string::npos)
     return mm;
@@ -262,6 +280,11 @@ static std::string models_fingerprint() {
 // model alike
 static const char* qwen4_note() {
   return "Qwen4-35B-A3B: experimental (today's Flash Next path; the shared GEMM layer's faster version comes later)";
+}
+
+// DeepSeek-V4.1's, in the same places
+static const char* ds41_note() {
+  return "DeepSeek-V4.1: experimental (its chat format has only run on a tiny test model so far)";
 }
 
 // (Qwen4-35B-A3B: qwen4exp at 40 layers of 2048 without the MTP block, hp.qwen4's test)
@@ -440,14 +463,10 @@ static std::vector<ModelInfo> scan_models() {
       }
     }
     bool mmproj = false, drafter = false, audio = false;
-    const std::vector<std::filesystem::path> own_mm = model_mmprojs(c.path);  // (the projectors that are this model's)
-    for (const auto& s : dir_list(c.path.parent_path())) {
-      const std::string f = lower(s.path().filename().string());
-      if (s.path().extension() != ".gguf") continue;
-      if (f.find("mmproj") != std::string::npos && !mmproj &&
-          std::find(own_mm.begin(), own_mm.end(), s.path()) != own_mm.end()) {  // images: a projector inferzero reads
+    for (const auto& mp : model_mmprojs(c.path)) {  // (the projectors that are this model's)
+      if (!mmproj) {  // images: a projector inferzero reads
         try {
-          const GgufFile g(s.path().string());
+          const GgufFile g(mp.string());
           const std::string pt = g.get_str("clip.vision.projector_type", "");
           // (gemma4v: the head sizes the GPU encoder takes, 64 and 72 (26B-A4B))
           const int64_t ve = g.get_int("clip.vision.embedding_length", 0), vh = g.get_int("clip.vision.attention.head_count", 0);
@@ -462,11 +481,16 @@ static std::vector<ModelInfo> scan_models() {
         } catch (const std::exception&) {
         }
       }
-      drafter = drafter || f.rfind("mtp-", 0) == 0;
     }
+    for (const auto& s : dir_list(c.path.parent_path()))
+      if (s.path().extension() == ".gguf")
+        drafter = drafter || lower(s.path().filename().string()).rfind("mtp-", 0) == 0;
     m.supported = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "gemma4";  // (MoE: GSQ or standard experts)
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
     m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
+    // (DeepSeek-V4.1, since the server writes its chat format, 2026-12-16, src/chat_deepseek.h)
+    m.supported = m.supported || m.arch == "deepseek41";
+    if (m.arch == "deepseek41") m.note = ds41_note();
     m.supported = m.supported || m.arch == "qwen4exp";  // (Qwen3.8 Flash Next: inferzero only, experts streamed)
     // (Qwen4-35B-A3B: offered as experimental on today's Flash Next path (the user, 2026-12-04 evening, reversing the
     //  morning's "never released on this path"), for users to test. Its KL is within the limit (0.0133 sparse,
@@ -476,7 +500,8 @@ static std::vector<ModelInfo> scan_models() {
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
-    m.mtp = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) || nextn > 0;
+    // (DeepSeek-V4.1: its drafter is not supported yet)
+    m.mtp = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) || (nextn > 0 && m.arch != "deepseek41");
     const auto k = known.find(m.file);
     if (k != known.end()) {
       m.alias = k->second.first;
@@ -1294,16 +1319,16 @@ static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision) {
 }
 
 // (a model's ctx for the list: as a split over gpus GPUs where it can be split, counted as server_load.h's split load
-//  counts it (no MTP block or drafter, no image encoder: a split runs without them yet; the speech reserve kept), so
+//  counts it (no MTP block or drafter; enc, the image encoder's and speech's reserve, kept as on one GPU), so
 //  the list's row and the server's are one; else as on one GPU, which is what the server then loads)
-static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t enc, size_t speech, int gpus) {
+static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t enc, int gpus) {
   const CtxListing listing;
   if (gpus > 1) {
     EngineOptions s = eo;
     s.tp_size = gpus, s.tp_rank = 0;
     s.mtp = false, s.dflash.clear(), s.mtp_block = EngineOptions().mtp_block;
     try {
-      AutoCtx a = auto_ctx(path, s, false, speech);
+      AutoCtx a = auto_ctx(path, s, false, enc);
       if (a.ctx <= 0) a.ctx = 4096;  // (as server_load.h: the floor, the split's own load decides)
       return a;
     } catch (const std::exception&) {}
@@ -1449,11 +1474,11 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
     if (m.supported)
       try {
         const size_t enc = (m.vision ? encoder_reserve(m.path, "", 0) : 0) + speech;
-        a = list_ctx(m.path, eo, enc, speech, gpus);
+        a = list_ctx(m.path, eo, enc, gpus);
         // (the drafter only where it leaves kDflashMinCtx tokens of context: the server drops it there too)
         if (!eo.dflash.empty() && eo.mtp_block && a.ctx < kDflashMinCtx) {
           eo.dflash.clear();
-          a = list_ctx(m.path, eo, enc, speech, gpus);
+          a = list_ctx(m.path, eo, enc, gpus);
           j.set("dflash", false);
         }
       } catch (const std::exception&) {}
@@ -1473,7 +1498,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       if (!m.shortcut.empty()) x.set("short", m.shortcut + v.suffix);
       int vc = 0;
       try {
-        vc = list_ctx(m.path, ve, (m.vision ? encoder_reserve(m.path, "", 0) : 0) + speech, speech, gpus).ctx;
+        vc = list_ctx(m.path, ve, (m.vision ? encoder_reserve(m.path, "", 0) : 0) + speech, gpus).ctx;
       } catch (const std::exception&) {}
       x.set("ctx", vc);
       vs.push(x);
@@ -1498,7 +1523,8 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
         }
       }
       // (what the server runs: the chunk --ctx auto chose (a smaller one for --mtp's context, a MoE model's 8,192),
-      //  else the engine's default (zero/engine.h max_chunk): DeepSeek-V4.1 1,024 (not in this list yet); Gemma 4's MoE 2,048; Flash Next 4,096 on a split or a
+      //  else the engine's default (zero/engine.h max_chunk): DeepSeek-V4.1 1,024; Gemma 4's MoE 2,048;
+      //  Flash Next 4,096 on a split or a
       //  GPU of 20 GiB or more (an iGPU's 15), else 2,048; MoE 4,096; a dense model with weights in host memory 1,024;
       //  resident decoded weights 512 on an iGPU or a card below 11 GiB, else 4,096. The repair list A1, 2026-11-22:
       //  this said "MoE 8192" while the server ran 4,096)

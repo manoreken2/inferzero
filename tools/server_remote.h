@@ -236,6 +236,7 @@ struct Access {
       return p.compare(0, n, pre) == 0 && (p.size() == n || p[n] == '/');
     };
     if (p == "/v1/tools/run_command") return true;
+    if (p == "/v1/tools/web_download") return true;  // (writes files of gigabytes onto this computer)
     if (under("/sessions")) return true;     // (the conversation cache on disk: its folder, wiping it)
     if (under("/v1/projects")) return true;  // (folder paths, the folder browser, adding folders)
     if (under("/v1/mcp")) return true;       // (mcp.json holds the servers' tokens; /v1/mcp/tools starts programs)

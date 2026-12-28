@@ -16,6 +16,7 @@
 // chunk of its rows: zero/vision_deepseek41v.h, docs/deepseek41-spec.md "Images").
 // ARC_VIS_STATE=file (Qwen): the first run saves the prompt's state there, the next loads it in place of the prompt
 // (a saved image conversation continued in a fresh process, as the server's session cache does): the same .lm files.
+// --no-image (Qwen): the same words without the image's rows.
 // ARC_VIS_TEXT=file (Qwen): that text after "Describe this image in detail", a longer prompt; ARC_VIS_CTX=n: the context.
 // An audio clip (.wav / .mp3 ...) with a Gemma 4 mmproj that hears (gemma4ua: 12B, gemma4a: E2B / E4B): the clip
 // encoded as the server encodes it, then always the model run of ARC_VIS_LM (default <clip>.g4a.lm) on
@@ -25,9 +26,14 @@
 // <clip>.g4a.ids (the prompt with 0 at the audio rows, then the steps' tokens but the last). ARC_AUDIO_PREP=1 (gemma4ua,
 // whose encoder runs on the CPU): only those two files, with ARC_AUDIO_REPLY, no GPU (the reference can run first).
 // ARC_AUDIO_EMB=file: the model run on rows from that file (same header; e.g. tools/gemma4a_ref's <clip>.g4a.ref.bin).
-// usage: vision_testz model.gguf mmproj.gguf image.(png|jpg) [max_tokens]
+// --gpus N [--split layer] (Qwen): the model split as serverz splits it, the encoder on GPU 0 (ARC_TP_SIM=1: on one
+// GPU): its .lm file against one GPU's. --inline (Qwen): text and image in one pass, as the server sends them to a
+// model without a drafter (Engine::set_media); else the image as rows of its own (forward_embd), as with --mtp.
+// usage: vision_testz model.gguf mmproj.gguf image.(png|jpg) [max_tokens] [--gpus N [--split layer]] [--inline]
 //        vision_testz model.gguf mmproj.gguf clip.(wav|mp3|...)
 #include "engine.h"
+#include "mgpu/engine_pp.h"
+#include "mgpu/engine_tp.h"
 #include "audio_gemma4a.h"
 #include "vision_gemma4v.h"
 #include "vision_qwen3vl.h"
@@ -69,7 +75,29 @@ static std::vector<int> lm_steps(Engine& eng, const Tokenizer& tok, std::vector<
   return steps;
 }
 
-static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const char* image) {
+// The whole prompt in one forward(), the image's rows and every position given (Engine::set_media), as server_chat.h
+// sends it; shift: the rotary positions' after the image
+static std::vector<float> in_text_prompt(Engine& eng, const std::vector<int>& pre, const std::vector<int>& post,
+                                         const std::vector<float>& emb, const std::vector<int>& rp, int shift) {
+  const size_t t = pre.size(), n_tok = rp.size() / 3, E = emb.size() / n_tok;
+  std::vector<int> ids = pre;
+  ids.insert(ids.end(), n_tok, -1);  // (a placeholder, as the server's)
+  ids.insert(ids.end(), post.begin(), post.end());
+  std::vector<const float*> rows(ids.size(), nullptr);
+  std::vector<int> ps(ids.size() * 3);
+  for (size_t j = 0; j < ids.size(); ++j) {
+    const bool img = j >= t && j < t + n_tok;
+    if (img) rows[j] = emb.data() + (j - t) * E;
+    for (int c = 0; c < 3; ++c) ps[3 * j + c] = img ? rp[3 * (j - t) + c] : (int)j + (j < t ? 0 : shift);
+  }
+  eng.set_media(ids.data(), ids.size(), &rows, &ps);
+  const std::vector<float> l = eng.forward(ids.data(), (int)ids.size());
+  eng.clear_media();
+  return l;
+}
+
+static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const char* image, bool in_text,
+                     bool no_image) {
   VisionQwen3VL vis(mmproj, eng);
   int n_tok = 0, gw = 0, gh = 0;
   std::vector<float> emb = vis.encode(im, n_tok, gw, gh);
@@ -104,8 +132,15 @@ static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const 
     const std::vector<int> post = tok.encode("<|vision_end|>Describe this image in detail" + extra +
                                                  (extra.empty() ? "." : "") +
                                                  "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    if (no_image) {  // (the same words alone: what a split changes without the image)
+      std::vector<int> ids = pre;
+      ids.insert(ids.end(), post.begin(), post.end());
+      printf("prompt: %zu tokens, no image\n", ids.size());
+      lm_steps(eng, tok, eng.forward(ids.data(), (int)ids.size()), lm);
+      return 0;
+    }
     printf("prompt: %zu + %d image + %zu tokens\n", pre.size(), n_tok, post.size());
-    eng.forward(pre.data(), (int)pre.size());
+    if (!in_text) eng.forward(pre.data(), (int)pre.size());
     const int t = (int)pre.size();  // (t, t + row, t + column), as the server writes them
     std::vector<int> rp((size_t)n_tok * 3);
     for (int i = 0; i < n_tok; ++i) {
@@ -129,9 +164,13 @@ static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const 
       if (!ok) throw std::runtime_error("ARC_VIS_STATE: cannot load " + std::string(sf));
       printf("loaded the saved conversation from %s at position %d\n", sf, eng.pos);
     } else {
-      eng.forward_embd(emb.data(), n_tok, false, false, rp.data());
-      eng.rope_shift = std::max(gw, gh) - n_tok;
-      l0 = eng.forward(post.data(), (int)post.size());
+      if (in_text) {
+        l0 = in_text_prompt(eng, pre, post, emb, rp, std::max(gw, gh) - n_tok);
+      } else {
+        eng.forward_embd(emb.data(), n_tok, false, false, rp.data());
+        eng.rope_shift = std::max(gw, gh) - n_tok;
+        l0 = eng.forward(post.data(), (int)post.size());
+      }
       if (sf) {
         FILE* fo = fopen(sf, "wb");
         const int32_t nl = (int32_t)l0.size();
@@ -294,7 +333,22 @@ int main(int argc, char** argv) {
       c.write_ids(argv[3], c.forced);
       return 0;
     }
-    Engine eng(argv[1], eo);
+    int gpus = 1;
+    bool layer = false, in_text = false, no_image = false;
+    for (int i = 4; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--gpus" && i + 1 < argc) gpus = atoi(argv[++i]);
+      else if (a == "--split" && i + 1 < argc) layer = std::string(argv[++i]) == "layer";
+      else if (a == "--inline") in_text = true;
+      else if (a == "--no-image") no_image = true;
+    }
+    std::unique_ptr<TpEngine> tp;
+    std::unique_ptr<PpEngine> pp;
+    std::unique_ptr<Engine> one;
+    if (gpus > 1 && layer) pp.reset(new PpEngine(argv[1], eo, gpus)), pp->serve();
+    else if (gpus > 1) tp.reset(new TpEngine(argv[1], eo, gpus)), tp->serve();
+    else one.reset(new Engine(argv[1], eo));
+    Engine& eng = tp ? tp->shard(0) : pp ? pp->last() : *one;
     if (audio) return audio_main(eng, argv[2], argv[3]);
     std::vector<uint8_t> bytes;
     {
@@ -348,10 +402,18 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (VisionQwen3VL::usable(GgufFile(argv[2]))) {
-      return qwen_main(eng, argv[2], img::decode(bytes), argv[3]);
+      std::vector<uint8_t> b;
+      FILE* f = fopen(argv[3], "rb");
+      if (!f) throw std::runtime_error("cannot open image");
+      fseek(f, 0, SEEK_END);
+      b.resize(ftell(f));
+      fseek(f, 0, SEEK_SET);
+      if (fread(b.data(), 1, b.size(), f) != b.size()) throw std::runtime_error("cannot read image");
+      fclose(f);
+      return qwen_main(eng, argv[2], img::decode(b), argv[3], in_text, no_image);
     }
     VisionGemma4V vis(argv[2], eng);
-    if (argc > 4) vis.min_tokens = vis.max_tokens = atoi(argv[4]);
+    if (argc > 4 && argv[4][0] != '-') vis.min_tokens = vis.max_tokens = atoi(argv[4]);
     const ImageRGB im = img::decode(bytes);
     int n_tok, W, H;
     vis.plan(im.w, im.h, W, H);

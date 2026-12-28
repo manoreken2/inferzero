@@ -56,6 +56,13 @@
   }
   // a checkpoint's bytes on this GPU, known before one is taken (snapshot_host's parts)
   size_t ckpt_one_bytes() const {
+    if (hp.inkling) {  // (ink_snapshot_host: the conv arena, the drafter's feature row, a full window of every ring)
+      size_t n = ink_conv_bytes() + (dsp_ ? (size_t)hp.n_embd * 4 : 0);
+      const size_t w = (size_t)ink_window() * hp.head_dim * 2 * 2;  // (K and V, f16)
+      for (const auto& S : inks_) if (!inkl_[S.ip].glob) n += w * hp.n_head_kv;
+      for (const auto& L : dsp_l_) if (L.local) n += w * dsp_HKV_;
+      return n;
+    }
     size_t n = qsa_tail_buf_ ? qsa_tail_buf_->size : 0;
     for (const auto& L : layers_)
       if (hp.recurrent(L.il)) n += state_bytes() + conv_bytes();

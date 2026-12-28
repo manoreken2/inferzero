@@ -28,6 +28,7 @@
 #include "../src/log.h"  // (zlog: first, as gguf_pack.h's headers use it; build.ps1 force-includes it, g++ does not)
 #include "../zero/gguf_pack.h"  // (zpack::Writer / put_kv)
 #include "../src/quants.h"  // (f32_to_fp16: round to nearest even)
+#include "../src/chat_deepseek.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -489,11 +490,20 @@ int main(int argc, char** argv) {
     w.u32(p + "engram.pad_token_id", 2);
     w.arr(p + "engram.token_map", 5, token_map);
 
-    // a token list so that tokenizers load (ids are fed directly)
-    std::vector<std::string> toks = {"<bos>", "<eos>", "<pad>"};
-    std::vector<int64_t> ttype = {3, 3, 3};
-    for (int i = 3; i < VOCAB; ++i) { toks.push_back("t" + std::to_string(i)); ttype.push_back(1); }
+    // a token list that can hold a chat (src/chat_deepseek.h): the format's markers, then the 256 bytes as GPT-2 writes
+    // them, then filler. The model's noise is as good with it as with any other: its ids are what they were
+    std::vector<std::string> toks = {deepseek::kBos, deepseek::kEos, "<pad>", deepseek::kSystem, deepseek::kUser,
+                                     deepseek::kAssistant, deepseek::kDsml, "<think>", "</think>"};
+    std::vector<int64_t> ttype(toks.size(), 3);
+    for (int c = 0, n = 0; c < 256; ++c) {
+      const bool shown = (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || c >= 174;
+      const int u = shown ? c : 256 + n++;  // (the bytes with no sign of their own: U+0100 on)
+      toks.push_back(u < 128 ? std::string(1, (char)u) : std::string{(char)(0xC0 | u >> 6), (char)(0x80 | (u & 63))});
+    }
+    while ((int)toks.size() < VOCAB) toks.push_back("t" + std::to_string(toks.size()));
+    ttype.resize(toks.size(), 1);
     w.str("tokenizer.ggml.model", "gpt2");
+    w.str("tokenizer.ggml.pre", "joyai-llm");
     w.arr("tokenizer.ggml.tokens", 8, toks);
     w.arr("tokenizer.ggml.token_type", 5, ttype);
     w.arr("tokenizer.ggml.merges", 8, std::vector<std::string>{});

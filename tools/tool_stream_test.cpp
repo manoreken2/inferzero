@@ -235,11 +235,11 @@ int main(int argc, char** argv) {
 
   // DeepSeek-V4.1: a call comes whole at its closing invoke tag. Its markers are several tokens, but a marker's bytes
   // arrive as any other text here (byte by byte): the parser holds back a partial marker, which is the model's worst case
-  dschat::OutputParser dp(true);
+  deepseek::OutputParser dp(true);
   const std::string ds_text = "Think \xE6\x97\xA5\xE6\x9C\xAC \xE2\x98\x95</think>\n\nAnswer \xE3\x81\x93\xE3\x82\x93 caf\xC3\xA9 \xF0\x9F\x98\x80.";
-  const std::string ds_call = "\n" + dschat::kCallsOpen + "\n" + dschat::kInvokeOpen + "write\">\n" +
-                              dschat::kParamOpen + "content\" string=\"true\">\xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80</" +
-                              dschat::kDsmlBar + " parameter>\n</" + dschat::kDsmlBar + " invoke>\n";
+  const std::string ds_call = "\n" + std::string(deepseek::kCalls) + "\n" + deepseek::kInvoke + "write\">\n" +
+                              deepseek::kParam + "content\" string=\"true\">\xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80" +
+                              deepseek::kParamEnd + "\n" + deepseek::kInvokeEnd + "\n";
   check(ds_text + ds_call, [&](const std::string& t, bool f) { return dp.partial_tool_calls(t, f); },
         [&](const std::string& t) { return dp.tool_calls(t); });
 
@@ -290,11 +290,11 @@ int main(int argc, char** argv) {
   // DeepSeek-V4.1: the think close and the DSML markers are several tokens and held back while partial, exactly
   // same rule as the generic parser: feeding byte by byte checks the marker holds and whole characters
   for (const std::string& t : {ds_text, ds_text + ds_call}) {
-    dschat::OutputParser p(true);
+    deepseek::OutputParser p(true);
     check_deltas(p, t);
   }
   {
-    dschat::OutputParser d(true);
+    deepseek::OutputParser d(true);
     check_deltas(d, ds_text + " \xE4\xB8", false, 2);
   }
 

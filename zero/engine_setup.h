@@ -426,7 +426,25 @@
       uint64_t ex = 0;
       for (auto& t : f_.tensors)
         if (t.name.find("_exps.weight") != std::string::npos) ex += t.nbytes;
-      static const bool keep = getenv("ARC_W8_RESIDENT") != nullptr;  // (A/B)
+      static const char* wr = getenv("ARC_W8_RESIDENT");  // (=1: an A/B test, the copies resident always)
+      // (=0, opt-in, #186: the dense matrices' copies decoded just in time, their room for the expert cache; the
+      //  server's prompt still in chunks with its checkpoints, w8_jit_chunked. Only where it was measured: standard
+      //  MoE models with streamed experts on one GPU, the experts smaller than its memory. Elsewhere as without it)
+      if (wr && atoi(wr) == 0) {
+        const bool one_gpu = !tp_on() && opt.pp_size <= 1;
+        if (hp.moe_std && opt.stream_experts && one_gpu && zrt::D().global_mem && !hp.gemma && !hp.ds41 &&
+            !hp.inkling && ex <= zrt::D().global_mem) {
+          w8_resident = false;
+          w8_jit_chunked = true;
+          return;
+        }
+        static std::once_flag said;
+        std::call_once(said, [] {
+          LOG_WRN("ARC_W8_RESIDENT=0: off here (only MoE models with streamed experts on one GPU whose experts fit its "
+                  "memory, not Gemma / DeepSeek-V4.1 / Inkling 2)\n");
+        });
+      }
+      static const bool keep = wr && atoi(wr) != 0;
       if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
       return;
     }
@@ -545,10 +563,30 @@
       if (gdnx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_x.cl");
       gdnx_src_ = tile_src() + gdnx_src_;
     }
+    if (which == "gdna" && gdna_src_.empty()) {  // (the DeltaNet with its products made ahead, zero/xe2/engine_xe2.h)
+      gdna_src_ = read_file(opt.kernel_dir + "/gdn_ahead.cl");
+      if (gdna_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_ahead.cl");
+      gdna_src_ = tile_src() + gdna_src_;
+    }
+    if (which == "hcx" && hcx_src_.empty()) {  // (the HC mixers' up and mean in one launch, gemm/strategies/mixer.h)
+      hcx_src_ = read_file(opt.kernel_dir + "/hc_x.cl");
+      if (hcx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/hc_x.cl");
+      hcx_src_ = tile_src() + hcx_src_;
+    }
+    if (which == "vitx" && vitx_src_.empty()) {  // (the encoders' f16 product on XMX, gemm/strategies/f16.h)
+      vitx_src_ = read_file(opt.kernel_dir + "/vit_x.cl");
+      if (vitx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/vit_x.cl");
+      vitx_src_ = tile_src() + vitx_src_;
+    }
     if (which == "attnfx" && attnfx_src_.empty()) {  // (the prompt attention as flash attention on XMX, engine_xe2.h)
       attnfx_src_ = read_file(opt.kernel_dir + "/attn_fx.cl");
       if (attnfx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fx.cl");
       attnfx_src_ = tile_src() + attnfx_src_;
+    }
+    if (which == "attnfxq" && attnfxq_src_.empty()) {  // (the same with QSA's masks, engine_xe2.h attnfxq_kernel)
+      attnfxq_src_ = read_file(opt.kernel_dir + "/attn_fxq.cl");
+      if (attnfxq_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fxq.cl");
+      attnfxq_src_ = tile_src() + attnfxq_src_;
     }
     if (which == "attnfx16" && attnfx16_src_.empty()) {  // (precise QSA's prompt attention in f16 on XMX, engine_qwen.h)
       attnfx16_src_ = read_file(opt.kernel_dir + "/attn_fx16.cl");
@@ -562,8 +600,11 @@
     }
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
                              : which == "asr" ? asr_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
-                             : which == "gdnx" ? gdnx_src_ :which == "attnx" ? attnx_src_ : which == "attnfx" ? attnfx_src_ : which == "attnfx16" ? attnfx16_src_ : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
-                             : which == "mxw8" ? mxw8_src_
+                             : which == "gdnx" ? gdnx_src_ : which == "attnx" ? attnx_src_
+                             : which == "attnfx" ? attnfx_src_ : which == "attnfxq" ? attnfxq_src_
+                             : which == "attnfx16" ? attnfx16_src_ : which == "vitx" ? vitx_src_
+                             : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
+                             : which == "mxw8" ? mxw8_src_ : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
     //  ops.cl's rmsnorm_h8r)
@@ -696,9 +737,12 @@
   }
   bool moe_xw8_ok_ = true;
   bool moe_xw8_solo_ = false;  // (its tiles on XMX by themselves, XMX off for the rest: an 8-lane iGPU, engine.h)
-  // (16 lanes: the native Q8_0 form's MoE tile (QTYPE 8) passed xmx_check on XMX. False until it has, so XMX forced on
-  //  without the check (ARC_XMX_FORCE) keeps those tiles on DP4a; engine_moe.h)
+  // (16 lanes: the native Q8_0 form's MoE tile (QTYPE 8) passed xmx_check on XMX. False until it has: those tiles
+  //  stay on DP4a then. ARC_XMX_FORCE skips the speed check alone, never this one; engine_moe.h)
   bool moe_q8_xmx_ok_ = false;
+  // (Inkling 2's up pass, the tiles with situ for SwiGLU (-DMOE_SITU), passed xmx_check on XMX. False until it has:
+  //  those launches alone stay on DP4a, zero/gemm/strategies/expert.h moe_gemm)
+  bool moe_situ_xmx_ok_ = false;
   // ARC_MOE_DPASW=1 (2026-11-24, opt-in): the split DPAS (dpasw, a fused EU pair) in the 8-lane expert kernels, gemm_x8's
   // tiles (-DX8_DPASW) and moe_rg's 8-lane form (-DRG_DPASW): a work-group's two sub-groups share the token operand, each
   // reading half. Discrete 8-lane cards only (Alchemist; the big tile's ARC_GEMM_XW_DPASW gained 3.6 % on an A770, #45).
@@ -841,13 +885,14 @@
            bs = buf(asc.size() * 4, asc.data()), bb = buf(ab.size() * 2, ab.data()), bc = buf((size_t)M * N * 4),
            bt = buf(tiles.size() * 4, tiles.data()), bts = buf(tstart.size() * 4, tstart.data()),
            bm = buf(rowmap.size() * 4, rowmap.data()), bw = buf(rowscale.size() * 4, rowscale.data());
+    cl_mem be = nullptr;  // (Inkling's gate-up scales, an expert each)
     cl_mem q8 = nullptr, h8 = nullptr, a8 = nullptr, s8 = nullptr, b8 = nullptr, c8 = nullptr;  // (the speed check's)
     // (every buffer of the check freed on every way out, a throw too: audit 2026-11-18, they stayed for the process)
     struct FreeAll {
       Engine* e;
       std::vector<cl_mem*> v;
       ~FreeAll() { for (cl_mem* m : v) e->free_buf(*m); }
-    } free_all{this, {&bq, &bh, &ba, &bs, &bb, &bc, &bt, &bts, &bm, &bw, &q8, &h8, &a8, &s8, &b8, &c8}};
+    } free_all{this, {&bq, &bh, &ba, &bs, &bb, &bc, &bt, &bts, &bm, &bw, &be, &q8, &h8, &a8, &s8, &b8, &c8}};
     std::string bad;
     // one case: C from c0, then launch(kernel) with the DP4a and the XMX kernel; their C must be equal bit for bit
     // (and the DP4a result finite and not all zero, or the comparison proves nothing)
@@ -904,7 +949,7 @@
       for (int q : {100, 101})  // (the tile kernel has no layouts with mins)
         for (int acc : {0, 2}) {
           if ((cl_.sg8 && !moe_x8_env()) || mode != 0 || !xmx_check_moe()) continue;  // (DP4a on 8-lane GPUs: moe_gemm_kernel)
-          auto make = [&](int x) { return moe_gemm_kernel(q, x); };
+          auto make = [&](int x) { return moe_gemm_kernel(q, x, false, acc != 0); };  // (acc 0: the down's build)
           check(std::to_string(q) + "/moe" + (acc ? "/swiglu" : ""), make, [&](cl_kernel k) {
             int MM = M, NN = N, KK = K, ldc = N, ac = acc, e0 = 0, e1 = 2, um = acc ? 1 : 0, us = acc ? 0 : 1;
             set_args(k, 0, bq, bh, ba, bs, bb, bc, MM, NN, KK, ldc, ac, bt, bts, e0, e1, bm, um, bw, us);
@@ -953,6 +998,38 @@
                         "on XMX from DP4a (%s ): DP4a kept for them, XMX for the rest (please report)\n",
                         bad.substr(bad_before_q8.size()).c_str());
         bad = bad_before_q8;
+      }
+      // (Inkling 2's up pass: the same tiles with situ after the expert's gate-up scale (-DMOE_SITU), which the cases
+      //  above do not build; 2026-12-14. A difference or a build failure keeps DP4a for that pass alone,
+      //  moe_situ_xmx_ok_. The layouts as above: 100 / 101, and 8 on 16 lanes)
+      if (hp.inkling && mode == 0 && xmx_check_moe() && (!cl_.sg8 || moe_x8_env())) {
+        const std::string bad_before_situ = bad;
+        try {
+          const float esc[2] = {0.75f, 1.5f};
+          be = buf(sizeof esc, esc);
+          for (int q : {100, 101, (int)GGML_Q8_0}) {
+            if (cl_.sg8 && q < 100) continue;
+            auto make = [&](int x) { return moe_gemm_kernel(q, x, true); };
+            check(std::to_string(q) + "/moe/situ", make, [&](cl_kernel k) {
+              int MM = M, NN = N, KK = K, ldc = N, ac = 2, e0 = 0, e1 = 2, um = 1, us = 0;
+              set_args(k, 0, bq, bh, ba, bs, bb, bc, MM, NN, KK, ldc, ac, bt, bts, e0, e1, bm, um, bw, us);
+              set_last_arg(k, be);
+              size_t gws[2] = {(size_t)N, 3}, lws[2] = {16, 1};  // (3 tile groups for 4 tiles: one loops)
+              run("xmx_check", k, 2, gws, lws);
+            });
+          }
+        } catch (const std::exception& e) {
+          bad += std::string(" moe/situ does not build (") + e.what() + ")";
+        }
+        // (ARC_XMX_Q8_TEST=2: a test of this fallback, as =1 is of the Q8_0 form's)
+        if (getenv("ARC_XMX_Q8_TEST") && atoi(getenv("ARC_XMX_Q8_TEST")) == 2) bad += " (a test: ARC_XMX_Q8_TEST=2)";
+        moe_situ_xmx_ok_ = bad == bad_before_situ;
+        if (moe_situ_xmx_ok_)
+          LOG_INF("inferzero: Inkling's MoE tiles with situ on XMX: the same results as DP4a bit for bit\n");
+        else
+          zlog::eprintf("inferzero: Inkling's MoE expert tiles with situ DIFFER on XMX from DP4a (%s ): DP4a kept for "
+                        "them, XMX for the rest (please report)\n", bad.substr(bad_before_situ.size()).c_str());
+        bad = bad_before_situ;
       }
       if (cl_.sg8 && moe_x8_env() && mode == 0) {
         moe_x8_ok_ = bad == bad_before_moe;

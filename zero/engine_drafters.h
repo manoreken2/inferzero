@@ -813,86 +813,17 @@
   // repeats with that token. A second draft is made only above opt.mtp_min_p: each shard publishes its slice's max and
   // sum of exponentials, GPU 0 combines them (the global softmax of the chosen token) and publishes stop or continue,
   // so no shard decides alone.
-  std::vector<float> mtp_row_scratch_;
-  static bool mtp_trace_on() {  // (ARC_MTP_TRACE=1: the split drafter's placement and draft-id lines)
-    static const bool e = getenv("ARC_MTP_TRACE") && atoi(getenv("ARC_MTP_TRACE")) != 0;
-    return e;
-  }
-  std::vector<int> mtp_draft_split(int tok, int max_drafts) {
-    const int r = opt.tp_rank, E = hp.n_embd;
-    const size_t W4 = mtp_hw() * 4;
-    std::vector<int> toks;
-    int np = 0;
-    if (r == 0) {  // (the pending accepted drafts' rows and tok's, as the one-GPU path)
-      toks = pend_toks_;
-      np = (int)toks.size();
-      if (np) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hpend_, hfin_, 0, 0, np * W4, 0, nullptr, nullptr));
-      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * W4, W4, 0, nullptr, nullptr));
-      toks.push_back(tok);
-      pend_toks_.clear();
-    }
-    max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, kMaxDrafts));
-    if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
-    std::vector<int> drafts;
-    const size_t nl = (size_t)n_logits();
-    mtp_logits_host_.resize(nl);
-    mtp_row_scratch_.resize((size_t)E);
-    for (int k = 0;; ++k) {
-      if (r == 0) {
-        if (k == 0) mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, mtp_h_);
-        else mtp_rows(&drafts.back(), mtp_h_, 1, pos + 1 + (k - 1), true, mtp_h_);
-        const cl_mem row = hp.hc ? hco_ : mtp_x_;
-        const size_t at = hp.hc ? 0 : (size_t)(k == 0 ? np : 0) * W4;
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, row, CL_TRUE, at, (size_t)E * 4, mtp_row_scratch_.data(), 0, nullptr,
-                                     nullptr));
-      }
-      mtp_row_exchange(r == 0);  // (GPU 0's row to every shard, a barrier each side)
-      if (r != 0) {
-        if (hp.hc) {
-          const int saved_T = cur_T_;
-          cur_T_ = 1;
-          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, hco_, CL_TRUE, 0, (size_t)E * 4, mtp_row_scratch_.data(), 0, nullptr,
-                                        nullptr));
-          // (head_rows' last steps: GPU 0's row is past its head mixer)
-          quant_rows(hco_, E, 16, 1, 1);
-          linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
-          cur_T_ = saved_T;
-        } else {
-          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, W4, mtp_row_scratch_.data(), 0, nullptr, nullptr));
-          head_rows(0, 1, shnorm_, nullptr);
-        }
-      }
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
-      const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);  // (of equal values the lowest id here)
-      const float mx = mtp_logits_host_[at];
-      const int d = mtp_global_argmax(mx, (int)at, false);
-      drafts.push_back(d);
-      if ((int)drafts.size() >= max_drafts) break;
-      // (not confident: one draft only)
-      if (mtp_stop_agree(mx, logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx))) break;
-    }
-    collect_profile();
-    if (mtp_trace_on()) {
-      static int mtp_debug_trace_steps = 0;
-      if (mtp_debug_trace_steps < 300) {
-        std::string ids;
-        for (int id : drafts) {
-          if (!ids.empty()) ids += ',';
-          ids += std::to_string(id);
-        }
-        zlog::eprintf("MTP_DRAFT_IDS rank=%d step=%d ids=%s\n", opt.tp_rank, mtp_debug_trace_steps, ids.c_str());
-      }
-      ++mtp_debug_trace_steps;
-    }
-    return drafts;
-  }
   // `tok` is the next token (sampled, not yet processed; it goes to position pos). Returns up to `max_drafts` greedy
   // drafts of the MTP block for the tokens after it: the second one is chained on the block's own output and only
   // made when the first has probability >= opt.mtp_min_p.
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
-    TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
+    // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
+    //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
+    //  verify(), which does mirror)
+    TpMirror tp_mirror_(tp_front_ != nullptr, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist); },
+                        TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
@@ -959,7 +890,7 @@
     collect_profile();
     // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
     // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
-    if (tp_on() && mtp_trace_on()) {
+    if ((tp_on() || opt.pp_size > 1) && mtp_trace_on()) {
       static int mtp_debug_trace_steps = 0;
       if (mtp_debug_trace_steps < 300) {
         std::string ids;
@@ -976,6 +907,8 @@
   // Main-model pass over [tok, drafts...] at positions pos, pos+1, ... Returns the logits of every row (row i
   // predicts the token after row i's token). The DeltaNet states after each draft-free prefix are kept so that
   // verify_done() can drop rejected drafts.
+  // (a layer split, #161: the mirrored call runs this on every stage -- the rows of the stage before as forward
+  //  takes them, this stage's rows saved for the next one; the last stage alone reads the head's rows)
   const std::vector<float>& verify(int tok, const std::vector<int>& drafts) {
     TP_MIRROR(verify(tok, drafts), TpMirror::kSpecLogits, 1 + (int)drafts.size());
     const PartScope part(*this, kVerify);
@@ -984,7 +917,8 @@
     const int T = 1 + (int)drafts.size();
     if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
     if (pos + T > ctx) throw std::runtime_error("context overflow");
-    flush_mtp_pending();
+    if (!pp_last()) pp_out_->assign((size_t)T * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
+    if (has_mtp) flush_mtp_pending();
     std::vector<int> toks{tok};
     toks.insert(toks.end(), drafts.begin(), drafts.end());
     last_drafts_ = drafts;
@@ -993,13 +927,24 @@
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
     else if (hp.ds41) ds_spec_save();                   // (DeepSeek-V4.1: the shadow of ds_save's state, engine_ds41.h)
     ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
-    embed(toks.data(), T, 16);
+    if (pp_first()) embed(toks.data(), T, 16);
+    else {  // (a layer split's later stage: the stage before's rows, as forward)
+      pp_load(0, T, 16, x_);
+      if (has_ple()) ple_embed_tokens(toks.data(), T);
+    }
     if (dfl_) dfl_window(pos, T);
     spec_ = !gemma_mtp_;
     for (auto& L : layers_) run_layer(L, T, 16);
     fail_point();
     spec_ = false;
     pos += T;
+    if (!pp_last()) {  // (an earlier stage: its rows to the next one, no head)
+      pp_save(0, T, x_);
+      if (pos > written_hi_) written_hi_ = pos;
+      collect_profile();
+      static const std::vector<float> none;
+      return none;
+    }
     head_rows(0, T, out_norm_, has_mtp ? hver_ : nullptr);
     if (!skip_logits_read())  // (engine_compact.h)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * T * 4, spec_logits_host_.data(),

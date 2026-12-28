@@ -38,7 +38,7 @@
   answer's `engine` names those that gave results) and `POST /v1/tools/web_fetch` `{"url": ..., "offset": 0, "links": false, "chat_id": ...}`
   (in windows of 12K characters, at most what the model's context takes in one read); public http(s) addresses only
   (every host and redirect is resolved first: nothing on this machine or the local network). `--no-web-tools` turns
-  them off. What a URL gives:
+  them off, web_download too. What a URL gives:
   - a page: plain text with headings and lists; links to files and to GitHub issues / pull requests / commits (or
     written as a URL or `#123`) keep their URLs as `[text](url)`, the other links their text only, with a note of how
     many; `"links": true` gives every link's URL, to explore a site;
@@ -63,6 +63,20 @@
   deadline) too (504). A page or text is read up to its 4 MB, and the text says when it was cut. Any port of a public host, except those browsers refuse because other services listen
   there (SSH 22, SMTP 25, DNS 53, SMB 139 / 445, LDAP, IRC...: Chrome's restricted ports), on every redirect too. At
   most 4 fetches or views run at once; the others wait up to 2 minutes, then 429.
+- `POST /v1/tools/web_download` `{"url": ..., "chat_id": ...}` (`tools/server_download.h`): a file of any type, saved as
+  it is into the chat's folder; with `"project_id"`, into the project's folder (from this computer only). Two calls:
+  - the first reads the link's headers and saves nothing: `filename`, `bytes` (-1: the site does not say), `type`, the
+    final `url`, `program` (an installer or a script). The web UI shows them with Download / Don't download;
+  - the second, with `"save": true` and that `filename` and `bytes`, saves the file and answers in lines of JSON:
+    `{"got", "bytes"}` about once a second, then `{"done": {...}}` with its `file_id`, or `{"error"}`. A link that now
+    gives another name or size is refused (409).
+
+  `read_file` and `search_file` then take that `file_id` (a document, a text or source file; of an archive, a program
+  or a video they only say what it is). Limits: 4 GB a file, at least 5 GB left free on the disk (checked during the
+  download too), two downloads at once, 2 hours, 30 s without a byte. The file is written to disk as it arrives; a
+  download that fails or is stopped leaves nothing. Addresses as for web_fetch. Nothing is opened or run, and on
+  Windows the file carries the mark of a file from the internet. Shortcut files (`.lnk`, `.url`...) are refused, and a
+  project's `AGENTS.md` / `CLAUDE.md` is never replaced (the download gets another name).
 - `POST /v1/tools/web_view` `{"url": ..., "screen": 0, "links": false, "chat_id": ...}`: the page as a browser shows it
   (tools/web_view.h). Microsoft Edge runs headless (on every Windows 11; not found: 502): a screenshot of one screen
   (1280 x 900; `screen` 1-5: further down), saved in the chat's files like an image from web_fetch, and the page's text
@@ -99,6 +113,7 @@
 - Sampling and output (chat): `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
+  `presence_penalty` not sent: 1.5 during the reasoning (against endless reasoning; not on Gemma 4), 0 for the answer;
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
   always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
   (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
@@ -167,7 +182,7 @@
   folders do not replace (27B: ~290 MB each); other clients' prompts: the 8 used last. All models together
   stay under `--prefix-cache-gb` (default 8; least recently used go first); `--no-prefix-cache` turns it off.
   Files: `<folder>-<folder hash>-<prompt hash>-<tokens>.arcp`.
-- Prompt checkpoints (models with DeltaNet layers, Qwen4 among them): such a model can resume a
+- Prompt checkpoints (models with DeltaNet layers, Qwen4 among them, and Inkling 2): such a model can resume a
   cached prompt only where its recurrent states were kept. Besides the system prompt's end and the turn starts, the
   server keeps them in host RAM at the chunk boundaries of a long prompt after the system prompt. A request that
   shares a long start with the last one (a classifier's conversation that changes at its end, a user message that

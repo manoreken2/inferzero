@@ -26,7 +26,8 @@
     static const int env = getenv("ARC_MOE_RG_XMX") ? (atoi(getenv("ARC_MOE_RG_XMX")) != 0 ? 1 : 0) : -1;
     return env;
   }
-  // (the switch, else the kind's default: gemm::KindEntry::moe_rg_xmx, on the B-series since 2026-12-08, where moe_rg
+  // (the switch, else the kind's default: gemm::KindEntry::moe_rg_xmx, on the B-series since 2026-12-08
+  //  and Xe3-LPG since 2026-12-16, where moe_rg
   //  already runs; rgx_layer below only with the switch)
   bool moe_rgx_on() const {
     const int env = moe_rgx_env();

@@ -22,8 +22,8 @@
     //  -DCONV_UPD runs below (fused gates, not a verification or batched pass), one GPU, the one-pass activations.
     //  plan_gemv decides whether the GEMV's form takes it; run says whether it ran)
     auto qkv_gemv = [&](const char* name, const GpuWeight& w, cl_mem out, int ldc) {
-      const bool arm = cur_T_ == 1 && gdn_conv_epi_on() && gdn_fuse_ && !spec_ && batch_.empty() && !tp_on() &&
-                       C % 128 == 0;
+      const bool arm = outch_ < 0 && cur_T_ == 1 && gdn_conv_epi_on() && gdn_fuse_ && !spec_ && batch_.empty() &&
+                       !tp_on() && C % 128 == 0;
       if (arm) {
         if (!gdn_cnt_ || gdn_cnt_n_ < C / 128) {
           const std::vector<int> z((size_t)C / 128, 0);
@@ -104,6 +104,12 @@
           set_args(ku, 0, bq, L.conv_state, C, Tq);
           run("conv_state_update", ku, 1, &g1, &l1);
         }
+      }
+      // (ARC_GDN_AHEAD: in pieces, their small products made ahead in big_, whose rows the conv and its history have
+      //  read. Not a batched pass: big_ holds the other sequences' rows)
+      if (gdna_ && fuse && batch_.empty() && Tq >= kGdnAheadMin) {
+        gdna_run(cq, C, gq, nk, nv, L.S, Tq, oq, L.dt_bias, L.ssm_a, big_, gdn_ahead());
+        return;
       }
       // (mode 3 without XMX, or its check failed: gdn_recur, not gdn_chunk, which the 125H runs 10-14x slower)
       if (gdn_chunk_on() && !spec_ && Tq >= kGdnChunkMin && (gdn_chunk_mode() != 3 || gdnx_)) {
@@ -204,9 +210,9 @@
       run("qsa", k, 1, &g1, &l1);
     }
   }
-  // The QSA 27B with drafting (verify / verify_done): the tails before a verification pass, put back with the
-  // accepted rows' keys when drafts are rejected (Flash Next does it in hc_spec_save / hc_rollback, with its PLE
-  // state). qsa_bak_ is a slot role: a slot's pass may be settled after other slots ran
+  // QSA 27B and non-PLE Flash Next / Qwen4 stages with drafting (verify / verify_done): the tails before a
+  // verification pass, put back with the accepted rows' keys when drafts are rejected (the PLE stage does it in
+  // hc_spec_save / hc_rollback). qsa_bak_ is a slot role: a slot's pass may be settled after other slots ran
   void qsa_spec_save() {
     const int qh = qsa_host();
     if (qh >= 0)
@@ -324,16 +330,30 @@
     }
     return true;
   }
-  // attention with the QSA masks: attn_q8 for prompt chunks, attn_decode row by row (key splits as attn_decode_rows)
-  void qsa_attention(Layer& L, int T, int pos0) {
+  // attn_q8 with the QSA masks of blocks of QR keys (ARC_KV_V4R: both of QSA's int8 kernels read V)
+  std::string qsa_att_opt(int QR) const { return " -DQSA -DQR=" + std::to_string(QR) + v4r_opt(); }
+  cl_kernel qsa_q8_kernel(int QR) {
+    return attn_q8_kernel([&](int tpw) {
+      return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
+             std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(256) + qsa_att_opt(QR);
+    });
+  }
+  // attention with the QSA masks: attn_q8 for prompt chunks (or kfx, attnfxq_kernel's), attn_decode row by row (key
+  // splits as attn_decode_rows)
+  void qsa_attention(Layer& L, int T, int pos0, cl_kernel kfx = nullptr) {
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
-    const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
+    const std::string q = qsa_att_opt(QR);
     int qmw = qsa_mask_words(ctx);
+    if (T > 8 && kfx) {
+      set_args(kfx, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, ctx, nh, pos0, T, o_, qsa_mask_, qmw);
+      size_t gws[2], lws[2];
+      attnfx_grid(T, nkv, gws, lws);
+      launch_bytes(attn_bytes(nkv, hd, pos0 + T, T, nh, 0), attn_ops(nh, hd, pos0, T, hp.qsa_topk), true);
+      run("attention", kfx, 2, gws, lws);
+      return;
+    }
     if (T > 8) {
-      cl_kernel k = attn_q8_kernel([&](int tpw) {
-        return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(attn_hs()) +
-               " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q;
-      });
+      cl_kernel k = qsa_q8_kernel(QR);
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
       const int tpw = attn_tpw(), lsz = attn_lsz();  // (the attention plan's: zero/gemm/attn_plan.h)
@@ -654,7 +674,7 @@
     }
     if (fcomb) {
       if (!fa_cnt_) {  // (a count per row (8 at most) and head group (nh at most), all 0)
-        std::vector<int> z((size_t)8 * hp.n_head, 0);
+        std::vector<int> z((size_t)8 * std::max(hp.n_head, mtp_g_nh_), 0);
         fa_cnt_ = buf(z.size() * sizeof(int), z.data());
       }
       set_args(k, qlist ? 16 : 14, fa_cnt_);
@@ -759,8 +779,9 @@
       const bool fg = ap.fa_fgate && v4r_opt().empty() && (hp.hc || !h8_out_ok(L.wo, nh * hd, Mp, T));
       gated = qsa_float_attention(L, T, pos, qsa, Mp, fg ? act32_for(true) : -1);
     } else if (qsa) {
-      attn_note(ar, T, "sparse masks");
-      qsa_attention(L, T, pos);
+      cl_kernel kfx = T > 8 ? attnfxq_kernel(L.qr) : nullptr;
+      attn_note(kfx ? gemm::AttnRoute::Fxq : ar, T, "sparse masks");
+      qsa_attention(L, T, pos, kfx);
     } else if (ar == gemm::AttnRoute::Dec) {
       // flash-decoding, token by token (single tokens and speculative verification): split the keys over many
       // sub-groups, then merge
@@ -829,7 +850,8 @@
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
-    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && L.up.N ? 1 : 0;  // (two passes: no fused epilogue)
+    // (two passes, or ARC_OUTCH's column: no fused epilogue)
+    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
     if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);

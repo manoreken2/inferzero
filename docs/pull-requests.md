@@ -20,10 +20,10 @@ to and the audit list. A new model follows CONTRIBUTING.md section 3 as well.
   passing its checks on its own.
 - **From an up-to-date `main`.** Rebase, don't merge `main` into your branch. Rebase again before the review and
   before the merge.
-- **The redesign:** one shared GEMM layer, the steps around it fused per GPU, and fewer switches are planned. They will
-  move how `zero/engine.h` calls the matrix products and how the kernel files are laid out. Keep new code behind the
-  engine's own calls (`matmul` / `matmul1` and the helpers) and in files of its own, so a rebase stays small. A pull
-  request that conflicts with the redesign is rebased before merging; ask in it if a conflict isn't clear.
+- **On the shared design:** matrix products, experts and attention are moving into one shared layer, `zero/gemm/`. Use
+  its calls (`linear`, `layer_moe`, the attention plan), and put how a product runs in the layer, not in a model's file
+  (CONTRIBUTING.md section 2). A pull request that conflicts with a move is rebased before merging; ask in it if a
+  conflict isn't clear.
 
 ## 3. What the pull request contains
 
@@ -63,6 +63,7 @@ The template GitHub shows when you open one asks for all of this:
 
 ## 6. Things that don't merge
 
+- a model's own route for a product, expert or attention that the shared layer already runs;
 - a new GEMM or GEMV kernel, or a copy of an existing kernel with small changes (add a `-D` option to the existing one);
 - a change to another model's or GPU kind's results that isn't the point of the pull request;
 - a kernel form that spills registers and has no measurement showing it is the faster one;

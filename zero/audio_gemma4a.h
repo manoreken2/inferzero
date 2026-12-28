@@ -403,18 +403,12 @@ class AudioGemma4A : public GemmaAudioEncoder {
   void gemm(cl_mem A, int lda, const FW& w, cl_mem C, int ldc, int c_off, int M, int n) {
     if (!path_said_) {  // (E0, 2026-11-21: what this encoder's GEMMs run on, said once)
       path_said_ = true;
-      zlog::eprintf("inferzero: the audio encoder (Gemma 4): f16 GEMMs (vit_gemm_f16, no XMX)\n");
+      zlog::eprintf("inferzero: the audio encoder (Gemma 4): %s\n", e_.f16_path_name().c_str());
     }
-    e_.gemm_body(gemm::OpKind::F16, "a4_gemm", gemm::Route::VitF16, [&] {  // (the shared layer, zero/gemm/layer.h)
-      cl_kernel k = e_.kernel("ops", "-DVIT -cl-intel-256-GRF-per-thread", "vit_gemm_f16");
-      int ld = lda, K = w.K, lc = ldc, co = c_off, ac = 0, mv = n;
-      set_args(k, 0, A, ld, w.w, K, C, lc, co, ac, mv);
-      const int tiles = M / 16;
-      int wgy = 8;
-      while (tiles % wgy) wgy /= 2;
-      size_t g[2] = {(size_t)w.N, (size_t)tiles}, lw[2] = {16, (size_t)wgy};
-      e_.run("a4_gemm", k, 2, g, lw);
-    });
+    gemm::F16In a;
+    a.A = A, a.lda = lda, a.w = w.w, a.K = w.K, a.N = w.N, a.C = C, a.ldc = ldc, a.c_off = c_off;
+    a.acc = false, a.M = M, a.n = n;
+    e_.linear_f16("a4_gemm", a);  // (the shared layer's f16 strategy, zero/gemm/strategies/f16.h)
   }
   void norm(cl_mem x, int E, cl_mem w, float lo, float hi, cl_mem out, int ldo, int n) {
     cl_kernel k = kern("g4v_norm");
