@@ -60,7 +60,7 @@
     static const int v = getenv("ARC_DS_LM") ? atoi(getenv("ARC_DS_LM")) : 0;
     return v;
   }
-  bool ds_lm_on() const { return hp.ds41 && ds_lm_env() > 0; }
+  bool ds_lm_on() const { return hp.ds41 && ds_lm_env() > 0 && !dsd_on(); }
   int ds_lm_seg() const { return ds_lm_env() == 1 ? 4096 : std::max(ds_lm_env(), 1); }
   struct DsChunkBufs {
     cl_mem rt[2] = {}, eng[2] = {}, mixF = nullptr, sel = nullptr, nsel = nullptr, cand = nullptr;
@@ -97,8 +97,9 @@
   // the clamped SwiGLU's define (empty for every other model)
   std::string ds_swi_defs() const { return hp.ds41 && ds_.clamp > 0 ? " -DSWI_CLAMP=" + flt_def(ds_.clamp) : std::string(); }
   // the router's selection bias: a chunk of image rows takes the vision one, when the file has it
-  cl_mem ds_ebias(int il) const {
-    const DsLayer& S = dsl_.at(il);
+  cl_mem ds_ebias(const Layer& L) const {
+    if (L.dsd) return L.dsd_ebias;  // (DeepSeek-V4.1 DSpark drafter's own MoE layer, engine_dspark_ds41.h)
+    const DsLayer& S = dsl_.at(L.il);
     return ds_img_ && S.ebias_vl ? S.ebias_vl : S.ebias;
   }
   static std::string flt_def(float v) {
@@ -216,7 +217,8 @@
     if (d.cand_k > 0 && (d.cand_src < 0 || d.cand_src >= hp.n_layer || !dsl_[d.cand_src].ix_own))
       throw std::runtime_error("deepseek41: the candidate source layer is not an index layer");
     // (multi-GPU: the routed experts split over the GPUs, the rest whole on each, zero/mgpu/engine_tp_shard.h tp_setup)
-    if (opt.slots > 1 || opt.mtp || !opt.dflash.empty())
+    // (DSpark: --dspark is allowed; slots > 1 and DFlash2 are not)
+    if (opt.slots > 1 || (opt.mtp && opt.dspark.empty()) || !opt.dflash.empty())
       throw std::runtime_error("DeepSeek-V4.1: slots and drafters are not supported yet");
   }
 
@@ -308,6 +310,7 @@
         if (d.primes[e * d.ncol + c] < 2 || d.offs[e * d.ncol + c] < 0 ||
             (uint64_t)(d.offs[e * d.ncol + c] + d.primes[e * d.ncol + c]) > ple_table_->dims[1])
           throw std::runtime_error("Engram hash columns past the table");
+    if (!opt.dspark.empty()) load_dspark_ds41(opt.dspark);  // (DeepSeek-V4.1 DSpark drafter, engine_dspark_ds41.h)
   }
 
   // GPU bytes of a c-token context, by the same formulas as the allocations (ctx_bytes / ctx_buf_bytes, --ctx auto):
@@ -390,6 +393,7 @@
         ds_cb_.push_back(b);
       }
     }
+    if (dsd_on()) dsd_alloc();  // (DeepSeek-V4.1 DSpark drafter buffers, engine_dspark_ds41.h)
   }
 
   // Per chunk (from embed): the RoPE tables of positions pos - kDsPad .. pos + T - 1 (window layers plain, compressed
@@ -492,16 +496,36 @@
   // compressed rows, the index keys) are not saved: every pass recounts them from pos (ds_layer: n0 = pos / rt),
   // so a rolled-back group is never read, and the next pass that completes that group writes it again — the same
   // argument ds_save's comment makes for a restore. ~6 MB on the real model, 40 layers.
-  cl_mem ds_spec_ = nullptr;
-  std::vector<int> ds_spec_hist_;
+  static constexpr int kDsSpecMaxT = 8;  // (1 + kMaxDrafts: the verification pass's rows)
+  cl_mem ds_spec_ = nullptr, ds_spec_cv_ = nullptr, ds_spec_acc_ = nullptr;
+  std::vector<int> ds_spec_hist_, ds_spec_toks_;
+  int ds_spec_pos_ = 0;
+  size_t ds_spec_cvlayer_bytes() const { return (size_t)2 * kDsSpecMaxT * hp.head_dim * 4; }
+  size_t ds_spec_cv_off(int il) const {
+    size_t off = 0;
+    for (int i = 0; i < il; ++i)
+      if (dsl_[i].kv_own && dsl_[i].rt > 1) off += ds_spec_cvlayer_bytes();
+    return off;
+  }
+  void ds_spec_stage_cv(int il, int T) {
+    if (!ds_spec_cv_) return;  // (a dry load)
+    const size_t half = (size_t)kDsSpecMaxT * hp.head_dim * 4, off = ds_spec_cv_off(il);
+    const size_t nb = (size_t)T * hp.head_dim * 4;
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_cv_, ds_spec_cv_, 0, off, nb, 0, nullptr, nullptr));
+    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_cg_, ds_spec_cv_, 0, off + half, nb, 0, nullptr, nullptr));
+  }
   void ds_spec_alloc() {
     if (ds_spec_) return;
-    size_t total = 0;
-    for (const DsLayer& L : dsl_)
+    size_t total = 0, ncv = 0;
+    for (const DsLayer& L : dsl_) {
       total += (size_t)ds_.W * hp.head_dim * ds_kvb() + (L.kv_own ? ds_pend_bytes(L) : 0);
+      if (L.kv_own && L.rt > 1) ncv += ds_spec_cvlayer_bytes();
+    }
     ds_spec_ = buf(total);
+    if (ncv) ds_spec_cv_ = buf(ncv);
+    ds_spec_acc_ = buf((size_t)dsl_.size() * kDsSpecMaxT * hp.head_dim * ds_kvb());
   }
-  void ds_spec_save() {
+  void ds_spec_save(const std::vector<int>& toks) {
     ds_spec_alloc();
     size_t off = 0;
     for (const DsLayer& L : dsl_) {
@@ -515,6 +539,8 @@
       }
     }
     ds_spec_hist_ = ds_hist_;
+    ds_spec_toks_ = toks;
+    ds_spec_pos_ = pos;
   }
   void ds_spec_restore() {
     size_t off = 0;
@@ -530,6 +556,53 @@
     }
     ds_hist_ = ds_spec_hist_;
   }
+  // verify_done with `accepted` drafts: keep the ring slots of the accepted positions (pos .. pos + accepted), restore
+  // the snapshot, put those slots back, rebuild the pending compressor rows of an incomplete group from the verification
+  // pass's cv / cg rows (ds_spec_stage_cv), and the Engram history of the accepted + anchor tokens.
+  void ds_spec_rollback(int accepted) {
+    const int P0 = ds_spec_pos_, A = accepted;
+    const size_t D = (size_t)hp.head_dim, slotb = D * ds_kvb();
+    if (!ds_spec_ || !ds_spec_acc_) return;  // (a dry load)
+    for (int l = 0; l < (int)dsl_.size(); ++l) {
+      const DsLayer& L = dsl_[l];
+      for (int i = 0; i <= A && i < kDsSpecMaxT; ++i) {
+        const size_t soff = ((size_t)(P0 + i) % (size_t)ds_.W) * slotb, aoff = ((size_t)l * kDsSpecMaxT + (size_t)i) * slotb;
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, L.ring, ds_spec_acc_, soff, aoff, slotb, 0, nullptr, nullptr));
+      }
+    }
+    ds_spec_restore();
+    for (int l = 0; l < (int)dsl_.size(); ++l) {
+      const DsLayer& L = dsl_[l];
+      for (int i = 0; i <= A && i < kDsSpecMaxT; ++i) {
+        const size_t soff = ((size_t)(P0 + i) % (size_t)ds_.W) * slotb, aoff = ((size_t)l * kDsSpecMaxT + (size_t)i) * slotb;
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_spec_acc_, L.ring, aoff, soff, slotb, 0, nullptr, nullptr));
+      }
+    }
+    const int P1 = P0 + A + 1;
+    for (int il = 0; il < (int)dsl_.size(); ++il) {
+      const DsLayer& L = dsl_[il];
+      if (!L.kv_own || L.rt <= 1 || P1 % L.rt == 0) continue;
+      const int rt = L.rt, group_start = (P1 / rt) * rt;
+      const int p_lo = std::max(P0, group_start), p_hi = P1 - 1;
+      if (p_lo > p_hi || !ds_spec_cv_) continue;
+      const size_t half = (size_t)kDsSpecMaxT * D * 4, off = ds_spec_cv_off(il);
+      for (int p = p_lo; p <= p_hi; ++p) {
+        const int k = p - group_start, srcrow = p - P0;
+        const size_t src_cv = off + (size_t)srcrow * D * 4, src_cg = off + half + (size_t)srcrow * D * 4;
+        const size_t dst_val = (size_t)(2 * k) * D * 4, dst_sc = (size_t)(2 * k + 1) * D * 4;
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_spec_cv_, L.pend, src_cv, dst_val, D * 4, 0, nullptr, nullptr));
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_spec_cv_, L.pend, src_cg, dst_sc, D * 4, 0, nullptr, nullptr));
+      }
+    }
+    const int ng = ds_.ngram;
+    std::vector<int> h(std::max(0, ng - 1), -1);
+    for (int k = 0; k < ng - 1; ++k) {
+      const int j = A - k;
+      if (j >= 0 && j < (int)ds_spec_toks_.size()) h[k] = ds_spec_toks_[j];
+      else if (j < 0 && -j - 1 < (int)ds_spec_hist_.size()) h[k] = ds_spec_hist_[-j - 1];
+    }
+    ds_hist_ = h;
+  }
   // The key caches in f16 (the window ring and the chunk's keys, the compressed rows, the index keys: half the
   // memory, ~325 MB at 128K of context on the real model; its reference simulates fp8 / fp4 there); ARC_DS_KV32=1: f32
   static bool ds_kv32() {
@@ -540,16 +613,22 @@
   static std::string ds_kv_defs() { return ds_kv32() ? std::string() : std::string(" -DDS_KVH"); }
   size_t ds_pend_bytes(const DsLayer& L) const { return (size_t)2 * hp.head_dim * 4 * std::max(1, L.rt - 1); }
 
-  // A saved conversation (save_state / load_state, format version 3): header [magic, 3, layers, embd, vocab, the
-  // model's DeepSeek shape (window, KV sources' ratios), pos, the Engram history], the snapshots [count, then per
-  // snapshot: pos, its history], the host snapshot's [pos, history]; then the device ranges (every layer's ring, every
-  // KV source's compressed rows and index keys below the highest saved position, its pending rows), then the
-  // snapshots' and the host snapshot's copies (ds_save's vectors, in order).
+  // A saved conversation (save_state / load_state, format version 3; 4 with a DeepSeek-V4.1 DSpark drafter, which
+  // adds its context ring and committed-position count): header [magic, version, layers, embd, vocab, the model's
+  // DeepSeek shape (window, KV sources' ratios), pos, the Engram history, (v4: dsd_cn)], the snapshots [count, then per
+  // snapshot: pos, its history, (v4: dsd_cn)], the host snapshot's [pos, history, (v4: dsd_cn)]; then the device
+  // ranges (every layer's ring, every KV source's compressed rows and index keys below the highest saved position, its
+  // pending rows, (v4: the drafter's ring)), then the snapshots' and the host snapshot's copies (ds_save's vectors, in
+  // order, (v4: the drafter's ring)).
+  int ds_fmt_ver() const { return dsd_on() ? 4 : 3; }
   int ds_shape_code() const {  // (unsigned arithmetic: it wraps on 40 layers; stored as its 32 bits)
     uint32_t c = (uint32_t)ds_.W * 31u + (uint32_t)ds_.ID;
     for (const DsLayer& L : dsl_) c = c * 7u + (L.kv_own ? 3u + (uint32_t)L.rt : 0u);
     // (f16 caches: another code, so a file saved with f32 caches does not load into them; f32: as before 2026-11-12)
-    return (int)(ds_kvb() == 4 ? c : c * 5u + 2u);
+    uint32_t code = ds_kvb() == 4 ? c : c * 5u + 2u;
+    if (dsd_on())  // (DSpark: its drafter's ring differs from a conversation without one)
+      code = code * 13u + 7u + (uint32_t)dsd_W_ * 3u + (uint32_t)dsd_B_ * 17u;
+    return (int)code;
   }
   int ds_saved_hi() const {
     int hi = pos;
@@ -566,44 +645,59 @@
       v.push_back({L.ic, 0, n * ds_.ID * ds_kvb()});
       v.push_back({L.pend, 0, ds_pend_bytes(L)});
     }
+    if (dsd_on()) v.push_back({dsd_ring_, 0, dsd_ring_bytes()});
     return v;
   }
   std::vector<int32_t> ds_header(bool host_snapshot) const {
-    std::vector<int32_t> h = {kStateMagic, 3, hp.n_layer, hp.n_embd, hp.n_vocab, ds_shape_code(), pos,
+    const bool dv = dsd_on();
+    std::vector<int32_t> h = {kStateMagic, dv ? 4 : 3, hp.n_layer, hp.n_embd, hp.n_vocab, ds_shape_code(), pos,
                               (int)ds_hist_.size()};
     h.insert(h.end(), ds_hist_.begin(), ds_hist_.end());
+    if (dv) h.push_back(dsd_cn_);
     h.push_back((int)snaps_.size());
     for (const Snap& s : snaps_) {
       h.push_back(s.pos);
       h.push_back(s.pos >= 0 ? (int)s.dsh.size() : 0);
       if (s.pos >= 0) h.insert(h.end(), s.dsh.begin(), s.dsh.end());
+      if (dv) h.push_back(s.pos >= 0 ? s.dsd_cn : 0);
     }
     const bool hs = host_snapshot && hsnap_.pos >= 0;
     h.push_back(hs ? hsnap_.pos : -1);
     h.push_back(hs ? (int)hsnap_.dsh.size() : 0);
     if (hs) h.insert(h.end(), hsnap_.dsh.begin(), hsnap_.dsh.end());
+    if (dv) h.push_back(hs ? hsnap_.dsd_cn : 0);
     return h;
   }
   size_t ds_saved_size() {
+    const bool dv = dsd_on();
     size_t n = ds_header(true).size() * 4;
     for (const Seg& s : ds_segs(ds_saved_hi())) n += s.n;
     for (const Snap& s : snaps_)
-      if (s.pos >= 0)
+      if (s.pos >= 0) {
         for (const auto& v : s.ds) n += v.size();
-    if (hsnap_.pos >= 0)
+        if (dv) n += s.dsd_ring.size();
+      }
+    if (hsnap_.pos >= 0) {
       for (const auto& v : hsnap_.ds) n += v.size();
+      if (dv) n += hsnap_.dsd_ring.size();
+    }
     return n;
   }
   bool ds_save_state(const Sink& out, bool host_snapshot) {
     clFinish(cl_.queue);
+    const bool dv = dsd_on();
     const std::vector<int32_t> h = ds_header(host_snapshot);
     const int hi = std::max({pos, host_snapshot ? hsnap_.pos : -1, [&] { int m = -1; for (const Snap& s : snaps_) m = std::max(m, s.pos); return m; }()});
     bool ok = out(h.data(), h.size() * 4) && segs_out(ds_segs(hi), out);
     for (const Snap& s : snaps_)
-      if (s.pos >= 0)
+      if (s.pos >= 0) {
         for (const auto& v : s.ds) ok = ok && out(v.data(), v.size());
-    if (host_snapshot && hsnap_.pos >= 0)
+        if (dv) ok = ok && out(s.dsd_ring.data(), s.dsd_ring.size());
+      }
+    if (host_snapshot && hsnap_.pos >= 0) {
       for (const auto& v : hsnap_.ds) ok = ok && out(v.data(), v.size());
+      if (dv) ok = ok && out(hsnap_.dsd_ring.data(), hsnap_.dsd_ring.size());
+    }
     return ok;
   }
   // (reset() and the snapshot drops have run: load_state)
@@ -614,6 +708,7 @@
       drop_host_snapshot();
       return false;
     };
+    const bool dv = dsd_on();
     const int nh = ds_.ngram - 1;
     auto hist = [&](std::vector<int>& hv) {  // (a history: its count, then the ids; -1 = none)
       int32_t c = -1;
@@ -625,11 +720,13 @@
       return true;
     };
     int32_t h[7];
-    if (!get(f, h, sizeof h) || h[0] != kStateMagic || h[1] != 3 || h[2] != hp.n_layer || h[3] != hp.n_embd ||
+    if (!get(f, h, sizeof h) || h[0] != kStateMagic || h[1] != (dv ? 4 : 3) || h[2] != hp.n_layer || h[3] != hp.n_embd ||
         h[4] != hp.n_vocab || h[5] != ds_shape_code() || h[6] < 0 || h[6] > ctx)
       return false;
     std::vector<int> hcur;
     if (!hist(hcur)) return false;
+    int32_t dcn = 0;
+    if (dv && (!get(f, &dcn, 4) || dcn < 0 || dcn > ctx)) return false;
     int32_t ns = 0;
     if (!get(f, &ns, 4) || ns < 0 || ns > 8) return false;
     snaps_.assign(ns, Snap());
@@ -638,6 +735,11 @@
       int32_t sp = -1;
       if (!get(f, &sp, 4) || sp < -1 || sp > ctx) return fail();
       if (!hist(s.dsh)) return fail();
+      if (dv) {
+        int32_t scn = 0;
+        if (!get(f, &scn, 4) || scn < 0 || scn > ctx) return fail();
+        s.dsd_cn = sp >= 0 ? scn : 0;
+      }
       s.pos = sp;
       hi = std::max(hi, sp);
     }
@@ -645,6 +747,8 @@
     if (!get(f, &hpos, 4) || hpos < -1 || hpos > ctx) return fail();
     std::vector<int> hh;
     if (!hist(hh)) return fail();
+    int32_t hdcn = 0;
+    if (dv && (!get(f, &hdcn, 4) || hdcn < 0 || hdcn > ctx)) return fail();
     hi = std::max(hi, (int)hpos);
     if (!segs_in(ds_segs(hi), f)) return fail();
     // the snapshots' copies: sizes as ds_save makes them on this model
@@ -661,15 +765,26 @@
       }
       return true;
     };
+    auto dsd_copy = [&](std::vector<uint8_t>& v) {
+      const size_t n = dsd_ring_bytes();
+      v.assign(n, 0);
+      return n == 0 || get(f, v.data(), n);
+    };
     for (Snap& s : snaps_)
-      if (s.pos >= 0 && !copies(s.ds)) return fail();
+      if (s.pos >= 0) {
+        if (!copies(s.ds)) return fail();
+        if (dv && !dsd_copy(s.dsd_ring)) return fail();
+      }
     if (hpos >= 0) {
       if (!copies(hsnap_.ds)) return fail();
+      if (dv && !dsd_copy(hsnap_.dsd_ring)) return fail();
       hsnap_.dsh = hh;
       hsnap_.pos = hpos;
+      if (dv) hsnap_.dsd_cn = hdcn;
     }
     ds_hist_ = hcur;
     pos = h[6];
+    if (dv) dsd_cn_ = dcn;
     return true;
   }
 
@@ -752,6 +867,7 @@
       size_t gws[2] = {256, (size_t)T * d.HC}, lws[2] = {256, 1};
       run("ds_engram", k, 2, gws, lws);
     }
+    if (dsd_on()) dsd_tap_hook(il, T);  // (DSpark: this target layer's residual mean for the drafter's context)
     // attention site
     ds_mix(L.hc_fn[0], L.hc_base[0], L.hc_scale[0], T, ds_mixA_);
     ds_collapse(ds_mixF_, il == 0 ? 1 : 0, L0.attn_norm, 0, T, Mp);
@@ -760,6 +876,7 @@
     if (L.kv_own) {
       linear("ds_comp_kv", L.comp_kv, Mp, ds_cv_, D, 0, 0, true);
       if (L.rt > 1) linear("ds_comp_gate", L.comp_gate, Mp, ds_cg_, D, 0, 0, true);
+      if (spec_ && L.rt > 1) ds_spec_stage_cv(il, T);  // (a verification pass: keep cv / cg for the rollback's pending rows)
     }
     if (L.ix_own) linear("ds_ix_proj", L.ix_proj, Mp, ds_iw_, d.IH, 0, 0, true);
     rmsnorm_quant(ds_qa_, 0, L.q_a_norm, d.QL, Mp, T, 1);

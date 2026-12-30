@@ -162,6 +162,8 @@
     bool i8 = true;             // Gemma 4: keeps the int8 K / V copy (only the layers the drafter reads)
     cl_mem router_bf16 = nullptr;  // Flash Next precise: the router rows in BF16 (read by gemv_bf16 with f32 inputs)
     bool router_w32 = false;       // (Qwen4: router_bf16 holds the file's F32 rows; gemv_bf16 -DW_F32)
+    bool dsd = false;              // DeepSeek-V4.1 DSpark drafter's MoE layer (engine_dspark_ds41.h)
+    cl_mem dsd_ebias = nullptr;    // (its exp_probs_b.bias)
     // Gemma 4 with experts: the dense FFN's output norm, the experts' input norm and output norm, the router's input
     // norm weights (its scale / sqrt(E)), the scale of each expert
     cl_mem post_ffw1 = nullptr, ffn_norm2 = nullptr, post_ffw2 = nullptr, rnorm = nullptr, escale = nullptr,
@@ -194,6 +196,8 @@
     bool ring_want = false;  // (to be taken before the rings overwrite it: ring_guard)
     std::vector<std::vector<uint8_t>> ds;  // DeepSeek-V4.1: the window rings and pending rows (ds_save)
     std::vector<int> dsh;                  // (and the Engram token history)
+    std::vector<uint8_t> dsd_ring;         // DeepSeek-V4.1 DSpark drafter: its context ring (dsd_snap_save)
+    int dsd_cn = 0;                        // (its context positions, dsd_cn_)
     int ink_dcn = 0;                       // Inkling 2: the drafter's context positions (DSpark, dsp_cn_)
   };
   std::vector<Snap> snaps_;
@@ -205,6 +209,8 @@
     std::vector<uint8_t> h;
     std::vector<std::vector<uint8_t>> ds;  // DeepSeek-V4.1 (ds_save)
     std::vector<int> dsh;
+    std::vector<uint8_t> dsd_ring;         // DeepSeek-V4.1 DSpark drafter: its context ring
+    int dsd_cn = 0;
     std::vector<std::vector<uint8_t>> ring;  // Inkling 2: the sliding rings' window before pos (ink_ring_segs)
     int ink_dcn = 0;
   };
@@ -215,6 +221,7 @@
   // inside them, the addresses the buffer objects were created with, the host state of the slots not bound
   struct SlotHost {
     int pos = 0, rope_shift = 0, written_hi = 0, swa_lo = 0, ple_prev[2] = {-1, -1};
+    int dsd_cn = 0;  // (DeepSeek-V4.1 DSpark drafter's context positions, dsd_cn_)
     std::vector<int> pend;
     std::vector<Snap> snaps;
     HostSnap hsnap;

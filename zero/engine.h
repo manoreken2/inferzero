@@ -781,9 +781,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (opt.mtp) zlog::eprintf("inferzero: --draft dflash without a DFlash2 drafter: the MTP block drafts\n");
       opt.mtp_block = true;
     }
-    if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
-      LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
-    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
+    if (!opt.dspark.empty() && !hp.inkling && !hp.ds41)  // (the DSpark drafter is Inkling 2's or DeepSeek-V4.1's: loaded only there)
+      LOG_WRN("--dspark: this model is not Inkling 2 or DeepSeek-V4.1; the drafter is not loaded\n");
+    if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default()
+                                           : !opt.dspark.empty() && hp.ds41 ? 5
+                                           : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
@@ -1136,6 +1138,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     pos = 0;
     ple_known_ = false;  // (the PLE state zeroed below: read back at the next forward)
     ds_hist_.clear();
+    if (hp.ds41) dsd_reset();  // (DSpark: its context ring and positions start again with the sequence)
     if (hp.inkling) ink_reset();  // (the slots' conv states)
     written_hi_ = 0;
     swa_lo_ = 0;
@@ -1174,6 +1177,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (auto& D : dfl_l_) { z(D.rk); z(D.rv); }
     for (auto& S : inks_) { z(S.kc); z(S.vc); }
     for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
+    if (dsd_on()) z(dsd_ring_);
     for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }
     clFinish(cl_.queue);
   }
@@ -1289,6 +1293,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       pos += T;
       x_rows_ = T;
+      if (hp.ds41 && dsd_on()) dsd_commit_forward(pos);  // (the chunk's taps into the drafter's context ring)
       if (!pp_last()) {  // (an earlier stage: its rows to the next one, no head)
         pp_save(c0, T, x_);
         if (profile) collect_profile();
@@ -1534,6 +1539,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       for (auto& L : layers_) run_layer(L, n, Mp);
     }
     pos += n;
+    if (hp.ds41 && dsd_on()) dsd_commit_forward(pos);  // (the image chunk's taps into the drafter's ring)
     if (!pp_last()) pp_save(0, n, x_);
     if (logits && pp_last()) {
       head(n);
@@ -1715,6 +1721,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       reset();
       warm_batch();
       dsp_stats_reset();
+      dsd_stats_reset();
       return false;
     }
     std::vector<int> t(std::max(nwarm, 8), tok);  // (the 2-8 row passes below read up to 8: a context under 20 made nwarm < 8)
@@ -1741,6 +1748,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     warm_batch();
     dsp_stats_reset();  // (DSpark: runz's counts are the run's, not the warm-up's drafts)
+    dsd_stats_reset();  // (DeepSeek-V4.1's DSpark drafter too)
     if (!marker.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(dir, ec);
@@ -1781,6 +1789,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  compressor rows and the Engram history are copied, ~10 MB on the real model)
     if (hp.ds41) {
       ds_save(s.ds, s.dsh);
+      if (dsd_on()) dsd_snap_save(s);
       s.pos = pos;
       return;
     }
@@ -1854,6 +1863,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (slot < (int)snaps_.size()) {
       snaps_[slot].pos = -1;
       if (hp.inkling) snaps_[slot].ring = {};  // (Inkling 2: its window's host copy, ~168 MB, freed with it)
+      if (hp.ds41) snaps_[slot].dsd_ring.clear();
     }
   }
   bool restore(int slot) {
@@ -1862,8 +1872,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (snapshot_pos(slot) < 0) return false;
     Snap& s = snaps_[slot];
     if (hp.ds41) {  // (see snapshot())
+      if (dsd_on() && s.dsd_ring.size() != dsd_ring_bytes()) return false;
       ds_load(s.ds, s.dsh);
       pos = s.pos;
+      if (dsd_on()) dsd_snap_load(s);
       return true;
     }
     if (hp.swa_rings && !s.ring_ok) {  // (no copy taken yet: the rings still hold its window, or it cannot be used)
@@ -2698,6 +2710,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "xe2/engine_moe_xw.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
+#include "engine_dspark_ds41.h"  // (DeepSeek-V4.1's DSpark drafter)
 
   // Final norm of rows [r0, r0 + n) of x_ (per-32 layout, as the GEMVs expect; the f32 rows are also written to
   // `hout` when given), then the lm_head: logits_ row i belongs to x_ row r0 + i.

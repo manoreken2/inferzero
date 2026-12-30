@@ -715,7 +715,7 @@ static int run_tp_spill_scan(const std::string& model, const EngineOptions& eo, 
 
 static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<int>& toks, int n_gen,
                   int bench_pp, const std::string& dump_logits, bool show, const std::string& kl_ref, int bench_batch,
-                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false, bool snap_test = false) {
   TpEngine tp(model, eo, gpus);
   Engine& e0 = tp.shard(0);
   Vocab vocab(e0.gguf());
@@ -746,6 +746,155 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     for (int i = 0; i < bench_pp; ++i) prompt[i] = 1000 + (i * 7919) % 50000;
   }
   if (prompt.empty()) { zlog::eprintf("no tokens\n"); return 1; }
+  // --snap-test on a tensor split (DeepSeek-V4.1): the same checks as the one-GPU path, snapshots mirrored on every
+  // shard and saved conversations kept one file per shard; the drafter's drafts after a restore must match the cold run
+  if (snap_test && e0.hp.ds41) {
+    tp.serve();  // (shard 0's snapshot / restore / draft calls mirrored on the other shards)
+    const int n = (int)toks.size(), a = std::max(1, n / 3) | 1;
+    const int mid = std::max(n / 3, e0.ds_window() + 2) / 2 * 2, tail = n - a - mid;
+    if (tail < 4) { zlog::eprintf("--snap-test: a prompt of at least %d tokens\n", a + mid + 4); return 1; }
+    auto feed = [&](const int* t, int nn) {
+      std::vector<float> l;
+      for (int p = 0; p < nn;) {
+        const int k = std::min(e0.max_chunk, nn - p);
+        l = e0.forward(t + p, k);
+        p += k;
+      }
+      return l;
+    };
+    auto eq = [](const std::vector<float>& x, const std::vector<float>& y) {
+      return x.size() == y.size() && (x.empty() || memcmp(x.data(), y.data(), x.size() * 4) == 0);
+    };
+    auto with_dev = [&](int r, auto&& fn) {
+      zrt::Dev* const saved = zrt::cur;
+      zrt::cur = zrt::devs[r];
+      const bool ok = fn(tp.shard(r));
+      zrt::cur = saved;
+      return ok;
+    };
+    const int nd = std::max(1, e0.opt.mtp_drafts);
+    std::vector<int> other(toks.rbegin(), toks.rbegin() + mid);
+    e0.reset();
+    feed(toks.data(), a);
+    const std::vector<int> want_drafts = e0.has_mtp ? e0.mtp_draft(toks[a], nd) : std::vector<int>();
+    const std::vector<float> want = feed(toks.data() + a, tail);
+    bool all = true;
+    for (int host = 0; host < 2; ++host) {
+      e0.reset();
+      feed(toks.data(), a);
+      if (host) e0.snapshot_host(); else e0.snapshot(0);
+      feed(other.data(), mid);
+      const bool ok = (host ? e0.restore_host() : e0.restore(0)) && e0.pos == a;
+      const std::vector<int> dr = ok && e0.has_mtp ? e0.mtp_draft(toks[a], nd) : std::vector<int>();
+      const std::vector<float> got = ok ? feed(toks.data() + a, tail) : std::vector<float>();
+      const bool same = ok && eq(got, want);
+      const bool dsame = !e0.has_mtp || dr == want_drafts;
+      printf("%s snapshot at %d, %d other tokens, restore %s; drafter drafts %s; the next %d tokens' logits %s\n",
+             host ? "host" : "device", a, mid, ok ? "ok" : "FAILED", dsame ? "equal" : "DIFFER", tail,
+             same ? "bit-identical" : "DIFFER");
+      fflush(stdout);
+      all = all && same && dsame;
+      if (host) e0.drop_host_snapshot(); else e0.drop_snapshot(0);
+    }
+    if (e0.has_mtp) {  // (verification after a restore, then the drafter's ring after its rollback and commit)
+      const std::vector<int> drafts{toks[a + 1]};
+      e0.reset();
+      feed(toks.data(), a);
+      const std::vector<float> cold = e0.verify(toks[a], drafts);
+      e0.verify_done(0);
+      const std::vector<int> cold_next = e0.mtp_draft(toks[a + 1], nd);
+      for (int host = 0; host < 2; ++host) {
+        e0.reset();
+        feed(toks.data(), a);
+        if (host) e0.snapshot_host(); else e0.snapshot(0);
+        feed(other.data(), mid);
+        const bool ok = (host ? e0.restore_host() : e0.restore(0)) && e0.pos == a;
+        const std::vector<float> back = ok ? e0.verify(toks[a], drafts) : std::vector<float>();
+        if (ok) e0.verify_done(0);
+        const std::vector<int> next = ok ? e0.mtp_draft(toks[a + 1], nd) : std::vector<int>();
+        const bool same = ok && eq(back, cold);
+        const bool dsame = ok && next == cold_next;
+        if (host) e0.drop_host_snapshot(); else e0.drop_snapshot(0);
+        printf("%s snapshot followed directly by verify: %s; the drafter after verify_done drafts %s\n",
+               host ? "host" : "device", same ? "bit-identical" : "DIFFER", dsame ? "equal" : "DIFFER");
+        fflush(stdout);
+        all = all && same && dsame;
+      }
+    }
+    if (!e0.hp.swa_rings) {  // (a saved conversation: one file per shard, restored into every shard)
+      e0.reset();
+      feed(toks.data(), a);
+      e0.snapshot(0);
+      const std::filesystem::path td = std::filesystem::temp_directory_path();
+      std::vector<std::string> files(gpus);
+      bool saved = true;
+      for (int r = 0; r < gpus; ++r) {
+        files[r] = (td / ("runz_snap_test." + std::to_string(r) + ".state")).string();
+        FILE* fo = fopen(files[r].c_str(), "wb");
+        const bool ok = fo && with_dev(r, [&](Engine& e) { return e.save_state(fo, a); });
+        if (fo) fclose(fo);
+        saved = saved && ok;
+      }
+      if (!saved) {
+        for (const std::string& f : files) std::remove(f.c_str());
+        printf("saved conversation: not supported here, skipped\n");
+        return all ? 0 : 1;
+      }
+      std::vector<int> scramble(toks.rbegin(), toks.rbegin() + std::min(n, a + mid));
+      e0.reset();
+      feed(scramble.data(), (int)scramble.size());
+      e0.reset();
+      e0.drop_snapshot(0);
+      bool cut_refused = false;
+      {  // (the first half of shard 0's file: refused, its engine left at position 0)
+        std::vector<char> all_bytes;
+        if (FILE* fr = fopen(files[0].c_str(), "rb")) {
+          char buf[65536];
+          for (size_t k; (k = fread(buf, 1, sizeof buf, fr)) > 0;) all_bytes.insert(all_bytes.end(), buf, buf + k);
+          fclose(fr);
+        }
+        const std::string half = files[0] + ".half";
+        if (FILE* fh = fopen(half.c_str(), "wb")) {
+          fwrite(all_bytes.data(), 1, all_bytes.size() / 2, fh);
+          fclose(fh);
+        }
+        FILE* fh = fopen(half.c_str(), "rb");
+        cut_refused = fh && !with_dev(0, [&](Engine& e) { return e.load_state(fh); }) && tp.shard(0).pos == 0;
+        if (fh) fclose(fh);
+        std::remove(half.c_str());
+      }
+      bool loaded = true;
+      for (int r = 0; r < gpus; ++r) {
+        FILE* fi = fopen(files[r].c_str(), "rb");
+        const bool ok = fi && with_dev(r, [&](Engine& e) { return e.load_state(fi) && e.pos == a; });
+        if (fi) fclose(fi);
+        std::remove(files[r].c_str());
+        loaded = loaded && ok;
+      }
+      const std::vector<int> load_dr = loaded && e0.has_mtp ? e0.mtp_draft(toks[a], nd) : std::vector<int>();
+      const bool load_dsame = !e0.has_mtp || load_dr == want_drafts;
+      const std::vector<float> g1 = loaded ? feed(toks.data() + a, tail) : std::vector<float>();
+      bool ok2 = false, dsame2 = !e0.has_mtp;
+      std::vector<float> g2;
+      if (loaded) {
+        feed(other.data(), mid);
+        ok2 = e0.restore(0) && e0.pos == a;
+        if (ok2) {
+          const std::vector<int> dr2 = e0.has_mtp ? e0.mtp_draft(toks[a], nd) : std::vector<int>();
+          dsame2 = !e0.has_mtp || dr2 == want_drafts;
+          g2 = feed(toks.data() + a, tail);
+        }
+      }
+      const bool s1 = loaded && eq(g1, want), s2 = ok2 && eq(g2, want);
+      printf("saved conversation at %d: half the file %s; load %s; drafter drafts %s; the next %d tokens %s; its snapshot "
+             "restored after %d other tokens %s, drafter drafts %s, the next tokens %s\n", a, cut_refused ? "refused" : "ACCEPTED",
+             loaded ? "ok" : "FAILED", load_dsame ? "equal" : "DIFFER", tail, s1 ? "bit-identical" : "DIFFER", mid,
+             ok2 ? "ok" : "FAILED", dsame2 ? "equal" : "DIFFER", s2 ? "bit-identical" : "DIFFER");
+      fflush(stdout);
+      all = all && s1 && s2 && cut_refused && load_dsame && dsame2;
+    }
+    return all ? 0 : 1;
+  }
   if (bench_batch > 1) {  // batched decoding over the split model's slots: bit-identical to each slot alone, then the speed
     const int NS = bench_batch, K = 8;
     if (!tp.batch_ok() || tp.slot_count() < NS) { zlog::eprintf("--bench-batch: no batched decoding for this model\n"); return 1; }
@@ -1241,7 +1390,7 @@ static int run_main(int argc, char** argv) {
     }
     else if (a == "--mtp") eo.mtp = true;
     else if (a == "--dflash") { eo.dflash = next(); eo.mtp = true; }  // DFlash2 drafter folder
-    else if (a == "--dspark") eo.dspark = next();  // Inkling 2's DSpark drafter (dspark-*.gguf): greedy drafting
+    else if (a == "--dspark") eo.dspark = next();  // Inkling 2's / DeepSeek-V4.1's DSpark drafter (dspark-*.gguf): greedy drafting
     else if (a == "--draft") {  // auto: DFlash2 and the MTP block, picked per step; mtp: the block only; dflash: DFlash2 only
       const std::string d = next();
       if (d == "mtp") eo.dflash.clear();
@@ -1422,7 +1571,8 @@ static int run_main(int argc, char** argv) {
   }
   if (gpus > 1) {
     if (bench_batch > 1) eo.slots = std::min(bench_batch, Engine::kMaxSlots);  // (a split model's slots: made at load)
-    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit);
+    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit,
+                  snap_test);
   }
   // (--bench-batch on one GPU: the engine sized for its slots at load, as the split model's above, so forward_batch's
   //  rows are not capped at 1 + drafts; add_slots below then finds them made. hibagus, #48, 2026-11-22)

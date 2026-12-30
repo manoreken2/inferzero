@@ -768,3 +768,107 @@ __kernel void ds_engram(__global float* x, __global const float* kv, __global co
   const float g = 1.0f / (1.0f + exp(-(dot >= 0.0f ? 1.0f : -1.0f) * sqrt(fmax(fabs(dot), 1e-6f))));
   for (int i = l; i < E; i += 256) xr[i] += g * vr[i];
 }
+
+// ---- DeepSeek-V4.1 DSpark drafter (zero/engine_dspark_ds41.h)
+// Mean over the HC residual streams of rows row_off .., each row written to dst[r][E]. grid (E, rows), local (256, 1).
+__kernel void dsd_tap_mean(__global const float* x, int row_off, int E, __global float* dst) {
+  const int i = get_global_id(0), r = get_group_id(1);
+  if (i >= E) return;
+  __global const float* xr = x + (size_t)(row_off + r) * DS_HC * E + i;
+  float s = 0.0f;
+#pragma unroll
+  for (int j = 0; j < DS_HC; ++j) s += xr[(size_t)j * E];
+  dst[(size_t)r * E + i] = s * (1.0f / (float)DS_HC);
+}
+// Concatenates the target taps (nt <= 4) of rows row_off .. into out[r][nt * E]. grid (256, rows), local (256, 1).
+__kernel void dsd_concat_taps(__global const float* t0, __global const float* t1, __global const float* t2,
+                              __global const float* t3, int nt, int E, int row_off, __global float* out) {
+  const int r = get_group_id(1), l = get_local_id(0), K = nt * E, sr = row_off + r;
+  __global float* o = out + (size_t)r * K;
+  for (int k = l; k < K; k += get_local_size(0)) {
+    const int j = k / E, i = k - j * E;
+    const size_t off = (size_t)sr * E + i;
+    float v = 0.0f;
+    if (j == 0) v = t0[off];
+    else if (j == 1) v = t1[off];
+    else if (j == 2) v = t2[off];
+    else if (j == 3) v = t3[off];
+    o[k] = v;
+  }
+}
+// Copies committed kv rows kvh[r] at positions p0 + r into ring slots p % W. grid (D, n).
+__kernel void dsd_ring_scatter(__global const float* kvh, __global float* ring, int W, int D, int p0, int n) {
+  const int d = get_global_id(0), r = get_global_id(1);
+  if (r >= n || d >= D) return;
+  const int p = p0 + r;
+  ring[(size_t)(p % W) * D + d] = kvh[(size_t)r * D + d];
+}
+// Non-causal block attention (draft block rows 0 .. B - 1 at positions pos .. pos + B - 1): keys = the ring's last
+// W committed positions max(0, pos - W) .. pos - 1 (the whole block shares the sliding window of its first query,
+// the anchor at pos; llama.cpp's DSpark loader adds 1 to n_swa so the anchor's mask row reaches W positions before
+// it), every block row (positions pos .. pos + B - 1), and the sink.
+// V = K, scale 1/sqrt(512), inverse plain RoPE (R = 64) of the output at the query position (tab: cos/sin of the
+// block's positions pos .. pos + B - 1, R/2 float2 a row), group-major store.
+// One sub-group per (row, head): lane l holds dims l*32 .. l*32 + 31. grid (16 * H, B), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void dsd_attn(__global const float* q, __global const float* kb, __global const float* ring,
+                       __global const float* sinks, __global const float2* tab, int W, int pos, int B, int H,
+                       int hpg, int Mp, __global float* att) {
+  const int h = get_global_id(0) / 16, t = get_group_id(1), l = get_sub_group_local_id();
+  const int D = 512;
+  float qv[32], o[32];
+  __global const float* qr = q + ((size_t)t * H + h) * D + l * 32;
+  for (int i = 0; i < 32; ++i) {
+    qv[i] = qr[i];
+    o[i] = 0.0f;
+  }
+  const float scale = rsqrt((float)D);
+  float m = sinks[h], z = 1.0f;
+  const int cnt = min(pos, W), k0 = pos - cnt;
+  for (int kk = k0; kk < pos + B; ++kk) {
+    __global const float* kr = kk < pos ? ring + (size_t)(kk % W) * D + l * 32
+                                        : kb + (size_t)(kk - pos) * D + l * 32;
+    float kv32[32], d = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      kv32[i] = kr[i];
+      d += qv[i] * kv32[i];
+    }
+    d = sub_group_reduce_add(d) * scale;
+    const float mn = fmax(m, d), cr = exp(m - mn), pe = exp(d - mn);
+    z = z * cr + pe;
+    for (int i = 0; i < 32; ++i) o[i] = o[i] * cr + pe * kv32[i];
+    m = mn;
+  }
+  const float iz = 1.0f / z;
+  for (int i = 0; i < 32; ++i) o[i] *= iz;
+  const int r0 = D - 64;
+  for (int i = 0; i < 32; i += 2) {
+    const int e = l * 32 + i;
+    if (e >= r0) {
+      const int j = (e - r0) / 2;
+      const float2 cs = tab[(size_t)t * 32 + j];
+      const float a = o[i], b = o[i + 1];
+      o[i] = a * cs.x + b * cs.y;
+      o[i + 1] = -a * cs.y + b * cs.x;
+    }
+  }
+  const int g = h / hpg;
+  __global float* out = att + ((size_t)g * Mp + t) * (hpg * D) + (h % hpg) * D + l * 32;
+  for (int i = 0; i < 32; ++i) out[i] = o[i];
+}
+// Un-normed collapse of the streams with the mix's pre weights (first HC entries): out[t][E]. grid (256, T), local (256, 1).
+__kernel void dsd_collapse_raw(__global const float* x, __global const float* mix, int E, __global float* out) {
+  const int t = get_group_id(1), l = get_local_id(0);
+  __global const float* xr = x + (size_t)t * DS_HC * E;
+  __global const float* mx = mix + (size_t)t * DS_MIX;
+  __global float* o = out + (size_t)t * E;
+  float pw[DS_HC];
+#pragma unroll
+  for (int j = 0; j < DS_HC; ++j) pw[j] = mx[j];
+  for (int i = l; i < E; i += get_local_size(0)) {
+    float y = 0.0f;
+#pragma unroll
+    for (int j = 0; j < DS_HC; ++j) y += pw[j] * xr[(size_t)j * E + i];
+    o[i] = y;
+  }
+}

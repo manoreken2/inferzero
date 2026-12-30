@@ -1376,7 +1376,7 @@ static int server_main(int argc, char** argv) {
     //  server only looks for an mtp-*.gguf in the model's folder. gee456, issue #31, 2026-11-17)
     else if (a == "--mtp-model") { so.eo.mtp_model = next(); so.eo.mtp = true; }
     else if (a == "--dflash") { so.eo.dflash = next(); so.eo.mtp = true; }
-    else if (a == "--dspark") so.eo.dspark = next();  // (Inkling 2: its DSpark drafter, zero/engine_dspark.h)
+    else if (a == "--dspark") so.eo.dspark = next();  // (Inkling 2 / DeepSeek-V4.1: its DSpark drafter, zero/engine_dspark*.h)
     else if (a == "--no-dflash") { so.eo.dflash.clear(); so.dflash_auto = false; }
     else if (a == "--draft") {  // (the drafter of the -nodf / -df variants)
       const std::string d = next();
@@ -1617,9 +1617,10 @@ static int server_main(int argc, char** argv) {
             "                        for the model in the Hugging Face cache or the extra model folders, if any\n"
             "                        (incoai Qwen3.8 Flash Next: with --dflash DIR only; no faster on an SSD-bound laptop)\n"
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
-            "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
-            "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"
-            "                        (temperature 0); a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
+            "  --dspark FILE         Inkling 2 / DeepSeek-V4.1: speculative decoding with its DSpark drafter\n"
+            "                        (unsloth's dspark-Inkling-2-Mini-Q8_0.gguf: 3 drafts per step;\n"
+            "                        dspark-DeepSeek-V4.1-Flash-*.gguf: 5), for greedy requests (temperature 0);\n"
+            "                        a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
             "  --draft auto|mtp|dflash  with --mtp and a DFlash2 drafter: both, picked per step (auto, default), the MTP\n"
             "                        block only (= --no-dflash), or DFlash2 only (the MTP block is not loaded: more\n"
             "                        expert cache); the catalog's -nodf / -df variants\n"

@@ -252,6 +252,7 @@
     if (hp.inkling) return ink_snapshot_host();  // (zero/engine_inkling.h)
     if (hp.ds41) {  // (DeepSeek-V4.1: see snapshot())
       ds_save(hsnap_.ds, hsnap_.dsh);
+      if (dsd_on()) dsd_snap_save(hsnap_);
       hsnap_.pos = pos;
       return;
     }
@@ -277,8 +278,10 @@
     if (hsnap_.pos < 0) return false;
     if (hp.inkling) return ink_restore_host();
     if (hp.ds41) {
+      if (dsd_on() && hsnap_.dsd_ring.size() != dsd_ring_bytes()) return false;
       ds_load(hsnap_.ds, hsnap_.dsh);
       pos = hsnap_.pos;
+      if (dsd_on()) dsd_snap_load(hsnap_);
       return true;
     }
     size_t k = 0;
@@ -351,7 +354,7 @@
   int ckpt_pos(int i) const { return ckpts_[i].pos; }
   template <class HS>  // (HostSnap: declared further down, zero/engine_sessions.h)
   static size_t host_snap_bytes(const HS& s) {
-    size_t n = s.h.size() + s.qtail.size();
+    size_t n = s.h.size() + s.qtail.size() + s.dsd_ring.size();
     for (const auto& v : s.S) n += v.size();
     for (const auto& v : s.ds) n += v.size();
     for (const auto& v : s.ring) n += v.size();
@@ -520,7 +523,8 @@
   //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
   //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    // (DeepSeek-V4.1 DSpark's taps and context ring are one global sequence: its slots run one at a time)
+    return !dsd_on() && (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
@@ -741,6 +745,7 @@
   void park() {
     SlotHost& h = slot_host_[slot_];
     h.pos = pos;
+    h.dsd_cn = dsd_cn_;
     h.rope_shift = rope_shift;
     h.written_hi = written_hi_;
     h.swa_lo = swa_lo_;
@@ -765,6 +770,7 @@
     ple_known_ = false;  // (another slot's PLE state bound: its pair read back at the next forward)
     SlotHost& g = slot_host_[s];
     pos = g.pos;
+    dsd_cn_ = g.dsd_cn;
     rope_shift = g.rope_shift;
     written_hi_ = g.written_hi;
     swa_lo_ = g.swa_lo;

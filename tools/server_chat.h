@@ -824,7 +824,7 @@
     //  token, and each verification runs its rows through the experts, so it decodes without drafts unless
     //  ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
     static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
-    const bool dsp_off = eng_.dsp_on() && sp.temperature > 0.0f && !dsp_sampled;
+    const bool dsp_off = (eng_.dsp_on() || eng_.dsd_on()) && sp.temperature > 0.0f && !dsp_sampled;
     if (dsp_off) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))

@@ -827,6 +827,7 @@
     const PartScope part(*this, kDraft);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    if (dsd_on()) return dsd_draft(tok, max_drafts);  // (DeepSeek-V4.1's DSpark drafter, zero/engine_dspark_ds41.h)
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);
@@ -915,7 +916,7 @@
     deferred_ = false;  // (engine_compact.h)
     if (dsp_) return dsp_verify(tok, drafts);
     const int T = 1 + (int)drafts.size();
-    if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
+    if ((drafts.empty() && !dsd_on()) || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
     if (pos + T > ctx) throw std::runtime_error("context overflow");
     if (!pp_last()) pp_out_->assign((size_t)T * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (has_mtp) flush_mtp_pending();
@@ -925,7 +926,8 @@
     vrows_ = false;
     if (hp.hc && hp.ple_layer >= 0) hc_spec_save(tok);  // (before embed: it advances the token ids)
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
-    else if (hp.ds41) ds_spec_save();                   // (DeepSeek-V4.1: the shadow of ds_save's state, engine_ds41.h)
+    else if (hp.ds41) ds_spec_save(toks);               // (DeepSeek-V4.1: the shadow of ds_save's state, engine_ds41.h)
+    if (dsd_on()) dsd_verify_begin(T);                  // (DeepSeek-V4.1 DSpark: its taps' commit at verify_done)
     ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
     if (pp_first()) embed(toks.data(), T, 16);
     else {  // (a layer split's later stage: the stage before's rows, as forward)
@@ -958,6 +960,7 @@
     TP_MIRROR(verify_done(accepted), TpMirror::kNone, 0);
     const PartScope part(*this, kSettle);
     if (dsp_) return dsp_verify_done(accepted);
+    if (dsd_on()) return dsd_verify_done(accepted);
     const size_t E4 = mtp_hw() * 4;  // (h rows: Flash Next hc * E)
     const cl_mem dfl_src = vrows_ ? dfl_vrows_ : nullptr;  // (a batched pass: the slot's own copy of its rows)
     vrows_ = false;
@@ -982,7 +985,7 @@
       }
     if (hp.hc && hp.ple_layer >= 0 && accepted < nd) hc_rollback(accepted + 1);
     else if (hp.qsa_own && accepted < nd) qsa_rollback(accepted + 1);
-    else if (hp.ds41 && accepted < nd) ds_spec_restore();  // (the shadow of the rings, the pending rows, the history)
+    else if (hp.ds41 && accepted < nd) ds_spec_rollback(accepted);  // (rings, pending rows, history: keep the accepted rows)
     if (accepted < nd) pos -= nd - accepted;
     if (!has_mtp) {
       last_drafts_.clear();

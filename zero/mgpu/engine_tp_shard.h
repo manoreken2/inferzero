@@ -62,6 +62,7 @@
   TpRange tpk_, tpkv_, tpf_, tpf_sh_, tpv_;  // this shard's heads, FFN / shared-expert columns, vocabulary
   TpRange tpe_{0, 0};               // (MoE) this shard's routed experts
   bool tp_sh_split_ = false;        // (ARC_TP_SH_SPLIT: shared expert columns divided by 256-column tiles)
+  bool tp_moe_off_ = false;         // (DeepSeek-V4.1 DSpark drafter: its whole experts on every shard, no split routing)
   bool tp_att_whole_ = false;       // (attention layers whole on every shard: fewer kv-heads than GPUs)
   // (fewer kv-heads than GPUs, but the GPUs divide them evenly and each kv-head's q-heads too: each shard holds a part
   //  of one kv-head's q-heads, that kv-head's K / V in full (on N / kv-heads shards), wo's columns of its q-heads, and
@@ -376,7 +377,7 @@
               r, N, tp_weights_label(N).c_str(), hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv, hp.n_ff, tpg_.ff, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
   }
   bool stream_experts_ok() const { return opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM"); }
-  bool tp_moe() const { return tp_on() && tpe_.second > tpe_.first; }
+  bool tp_moe() const { return tp_on() && !tp_moe_off_ && tpe_.second > tpe_.first; }
 
   // MoE hooks (layer_moe, zero/engine_moe.h; nothing when the model is not split). After moe_route: the other
   // shards' experts out of the counts; then tp_scatter instead of moe_scatter. After moe_route1: tp_tiles1.

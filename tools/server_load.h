@@ -530,7 +530,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
               L->tp || L->pp ? (", on " + std::to_string(so.gpus) + " GPUs").c_str() : "");
     // (Inkling 2's DSpark drafter: its first draft in a process costs ~150-200 ms, every start, the kernel cache
     //  warm or not (zero/engine_dspark.h, docs/inkling2.md): paid here, not by the first answer. runz keeps it)
-    if (eng.dsp_on() && eng.ctx > 16 && !hi.empty()) {
+    if ((eng.dsp_on() || eng.dsd_on()) && eng.ctx > 16 && !hi.empty()) {
       const int t = hi[0];
       eng.forward(&t, 1);
       const std::vector<int> d = eng.mtp_draft(t, eng.opt.mtp_drafts);
