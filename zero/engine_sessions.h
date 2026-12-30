@@ -965,7 +965,7 @@
     return hp.hc && block ? (size_t)hp.hce() : (size_t)hp.n_embd;
   }
   // MoE: router logits, routing, slots (token, expert pairs grouped by expert), expert activations and outputs
-  std::string moe_src_;
+  std::string moe_src_, stq_src_;
   cl_mem gmlp_ = nullptr, gmoe_ = nullptr;  // (Gemma 4 experts, see layer_gemma_ffn)
   cl_mem rl_ = nullptr, mids_ = nullptr, mwts_ = nullptr, sgate_ = nullptr, mcount_ = nullptr, moffs_ = nullptr,
          mcursor_ = nullptr, mtiles_ = nullptr, stok_ = nullptr, swt_ = nullptr, minv_ = nullptr, mh_ = nullptr,

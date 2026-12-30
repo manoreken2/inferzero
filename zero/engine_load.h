@@ -565,7 +565,8 @@
   //  and Q8_1, decoded on the CPU: QUEUE Q2. Since 2026-11-23 Q4_1, Q5_0 and Q8_1 run on the GPU itself, decode.cl
   //  decode32, #88)
   static bool float_type(uint32_t t) {
-    return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16;
+    // (MXFP8_BASALT / MXFP8: dense MXFP8 matrices requantized to Q8_0 at load like the float types, dequant_row reads them)
+    return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16 || t == GGML_MXFP8 || t == GGML_MXFP8_BASALT;
   }
   // a float matrix as the Q8_0 rows load_w would make of it (kept in `keep`), so that it can be stacked with others
   const GgufTensor& as_q8(const GgufTensor& t, GgufTensor& out, std::vector<uint8_t>& keep) {

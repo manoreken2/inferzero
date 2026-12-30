@@ -28,6 +28,9 @@ enum GgmlType : uint32_t {
   // bytes. Upstream ggml gives 43 to plain F8_E4M3 (1 byte a value, no scale), which no model this engine runs uses.
   GGML_MXFP8 = 43,
   GGML_Q2_0 = 42,  // blocks of 64: f16 scale + 2-bit codes, value (q - 1) * d (Qwen3.8 Flash Next down projections)
+  // basalt's MXFP8 (type_id 46, a .basalt pack's dense matrices): 128 values in four 32-value sub-blocks, 4 UE8M0 scale
+  // bytes then 128 E4M3 codes (132 bytes), src/basalt.h; decoded on the CPU at load (requantized to Q8_0)
+  GGML_MXFP8_BASALT = 46,
 };
 
 // The message for an AutoRound package (Intel's INT4 experts imported by setup -Models flash-ar4): support removed
@@ -50,6 +53,7 @@ inline const char* ggml_type_name(uint32_t t) {
     case GGML_IQ2_XXS: return "IQ2_XXS"; case GGML_IQ2_XS: return "IQ2_XS"; case GGML_IQ3_XXS: return "IQ3_XXS";
     case GGML_IQ1_S: return "IQ1_S"; case GGML_IQ3_S: return "IQ3_S"; case GGML_IQ2_S: return "IQ2_S"; case GGML_IQ1_M: return "IQ1_M";
     case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0";
+    case GGML_MXFP8_BASALT: return "MXFP8_BASALT";
     case GGML_NVFP4: return "NVFP4";
     case GGML_Q8_1: return "Q8_1"; case GGML_Q8_K: return "Q8_K"; case GGML_TQ1_0: return "TQ1_0"; case GGML_TQ2_0: return "TQ2_0";
     default: return "?";
@@ -85,6 +89,7 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_MXFP4: blk = 32; bytes = 17; return;
     case GGML_NVFP4: blk = 64; bytes = 36; return;
     case GGML_MXFP8: blk = 32; bytes = 33; return;
+    case GGML_MXFP8_BASALT: blk = 128; bytes = 132; return;
     case GGML_Q2_0: blk = 64; bytes = 18; return;
     // (known so a file holding them opens; Q8_1 decodes on the CPU at load, Q8_K / TQ1_0 / TQ2_0 are named in the error
     //  when a weight of theirs is used: QUEUE Q2 / Q4, 2026-11-21)
@@ -110,6 +115,11 @@ struct GgufTensor {
 using GgufValue = std::variant<int64_t, uint64_t, double, bool, std::string, std::vector<int64_t>, std::vector<double>,
                                std::vector<std::string>>;
 
+class GgufFile;
+// (src/basalt.h: fills a GgufFile from a .basalt pack; the dense tensors of its `gguf` section and its Engram table are
+// views of the mapping passed in, its routed experts stay STQ blobs in the `experts` section)
+inline void basalt_parse_into(GgufFile& f, const uint8_t* base, uint64_t size);
+
 class GgufFile {
  public:
   std::unordered_map<std::string, GgufValue> kv;
@@ -128,18 +138,23 @@ class GgufFile {
       if (mr == 1) throw std::runtime_error("CreateFileMapping failed");
       if (mr == 2) throw std::runtime_error("MapViewOfFile failed");
       base_ = fm_.data();
-      parse();
-      open_parts();
-      split_fused();
-      // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10, when AutoRound support was removed: refused
-      //  with the way out; the catalog lists it with this note, ModelInfo::note)
-      if (has("inferzero.autoround.model") || has("inferzero.autoround.revision"))
-        throw std::runtime_error(autoround_gone(path));
-      add_virtual();
-      // (a package or a GSQ conversion from before 2026-11-10, keyed arcinferzero.*: refused with the way out,
-      //  not loaded without its experts' format or with experts that are not there)
-      if (has("arcinferzero.package") || has("arcinferzero.expert_format") || has("arcinfer.expert_format"))
-        throw std::runtime_error("gguf: " + path + " was made before the project's rename (2026-11-10): its arcinferzero.* keys are no longer read. A package: delete its folder under %USERPROFILE%\\.inferzero\\zero\\models, then load the original GGUF, or make the package again with serverz --pack <the original GGUF>. A GSQ model: convert it again with bin\\convert_gsq.exe (setup -Models 35b-gsq does)");
+      if (size_ >= 8 && std::memcmp(base_, "BASALTMF", 8) == 0) {
+        basalt_parse_into(*this, base_, size_);
+        basalt_ = true;
+      } else {
+        parse();
+        open_parts();
+        split_fused();
+        // (an AutoRound package, setup -Models flash-ar4 until 2026-12-10, when AutoRound support was removed: refused
+        //  with the way out; the catalog lists it with this note, ModelInfo::note)
+        if (has("inferzero.autoround.model") || has("inferzero.autoround.revision"))
+          throw std::runtime_error(autoround_gone(path));
+        add_virtual();
+        // (a package or a GSQ conversion from before 2026-11-10, keyed arcinferzero.*: refused with the way out,
+        //  not loaded without its experts' format or with experts that are not there)
+        if (has("arcinferzero.package") || has("arcinferzero.expert_format") || has("arcinfer.expert_format"))
+          throw std::runtime_error("gguf: " + path + " was made before the project's rename (2026-11-10): its arcinferzero.* keys are no longer read. A package: delete its folder under %USERPROFILE%\\.inferzero\\zero\\models, then load the original GGUF, or make the package again with serverz --pack <the original GGUF>. A GSQ model: convert it again with bin\\convert_gsq.exe (setup -Models 35b-gsq does)");
+      }
     } catch (...) {
       close();
       throw;
@@ -226,6 +241,14 @@ class GgufFile {
     return it == kv.end() ? nullptr : std::get_if<std::vector<double>>(&it->second);
   }
 
+  // (a .basalt pack: src/basalt.h filled kv and the dense/Engram tensors from its meta, the routed experts are STQ
+  //  PAIR1 blobs and are not GGUF tensors)
+  bool is_basalt() const { return basalt_; }
+  void mark_basalt() { basalt_ = true; }
+  // (the whole file's read-only mapping: a .basalt pack's experts are read from it on demand, src/basalt.h)
+  const uint8_t* mapped_data() const { return base_; }
+  uint64_t mapped_size() const { return size_; }
+
   // (whether [p, p + n) lies in this file's mapping or one of its parts': zero/cpu/engine_hostcpu.h reads such rows
   //  for as long as the file is open)
   bool maps(const void* p, size_t n) const {
@@ -254,6 +277,7 @@ class GgufFile {
   plat::FileMap fm_;  // (the file and its read-only mapping, src/platform.h)
   const uint8_t* base_ = nullptr;
   uint64_t size_ = 0, pos_ = 0;
+  bool basalt_ = false;
 
   std::vector<std::unique_ptr<GgufFile>> parts_;  // the other parts of a split model
   // (split_fused's views: found by find / get like the file's tensors, but not in `tensors`, so whatever walks the
@@ -513,3 +537,5 @@ inline size_t enc_weight_bytes(const GgufFile& g, std::initializer_list<const ch
   }
   return b;
 }
+
+#include "basalt.h"  // (basalt_parse_into: after GgufFile's definition; src/basalt.h includes gguf.h back, skipped by #pragma once)

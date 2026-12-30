@@ -1759,6 +1759,17 @@ inline cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem b, cl_bool, size_t o
   zrt::sync();
   return CL_SUCCESS;
 }
+// (a copy from a persistent pinned host buffer (zrt::host_alloc): the caller already copied into it, so no bounce
+//  staging copy; the copy is awaited as clEnqueueWriteBuffer does.  Used by zero/engine_basalt.h's expert preload)
+inline cl_int clEnqueueWriteBufferPinned(cl_mem b, size_t off, size_t n, const void* host) {
+  zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);
+  if (out_of_bounds("write", b, off, n)) return -30;
+  const zrt::WhyDefault why("write");
+  const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
+  ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), b->ptr + off, host, n, nullptr, 0, nullptr));
+  zrt::sync();
+  return CL_SUCCESS;
+}
 inline cl_int clEnqueueFillBuffer(cl_command_queue, cl_mem b, const void* pattern, size_t ps, size_t off, size_t n,
                                   cl_uint, const cl_event*, cl_event* ev) {
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (a GPU buffer may change: the host CPU path's input copy is stale, engine_hostcpu.h)

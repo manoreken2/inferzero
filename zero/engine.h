@@ -72,6 +72,7 @@ struct Hparams {
   bool qwen3 = false;  // Qwen3 dense (qwen3 / qwen3vl, Qwen3-ASR's text model): full attention in every layer, no
                        // output gate, 128-dim heads with RoPE over all dims, SwiGLU FFN
   bool ds41 = false;  // DeepSeek-V4.1-Flash (deepseek41): zero/engine_ds41.h
+  bool basalt = false;  // (.basalt pack: dense weights as GGUF views, routed experts STQ-Trellis PAIR1 blobs, src/basalt.h)
   bool inkling = false;  // Inkling 2 (inkling2 / inkling2_loop): zero/engine_inkling.h
   bool swa_rings = false;  // sliding-window layers in ring caches (Gemma 4): no recurrent state, a cached
                           // prefix is reused by rewind() while the rings still hold it, per-layer KV geometry (kv_layers)
@@ -754,6 +755,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     ctx = (o.ctx + 15) / 16 * 16;
     adopt_mtp_file();  // (Flash Next's MTP head in a file of its own: before anything keeps a pointer into f_)
     load_hparams();
+    if (hp.basalt) basalt_.open(path_);  // (zero/engine_basalt.h: the routed experts' layout and blobs of a .basalt pack)
     batch_for_model();
     if (opt.no_weights && (hp.moe || hp.n_expert > 0)) opt.no_weights = false;  // (gemm_check's expert checks read the layers' own router and shared expert)
     // Flash Next precision includes attention: per-row int8 Q/K/V can amplify small errors through routing.
@@ -788,7 +790,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                            : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
-    stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM");
+    stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM") && !hp.basalt;
     if (f_.has("inferzero.package") && !stream_)  // (a package keeps its experts only in the expert file)
       throw std::runtime_error("this is an inferzero package: it runs with expert streaming only (no --no-stream)");
     if (stream_ && !opt.dry) {
@@ -2709,6 +2711,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "npu/engine_npu.h"  // (the NPU experiment: a share of the Qwen FFN's gate / up on the NPU, ARC_NPU=1)
 
 #include "xe2/engine_moe_xw.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
+#include "engine_basalt.h"  // (STQ-Trellis PAIR1 routed experts of a .basalt pack)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
 #include "engine_dspark_ds41.h"  // (DeepSeek-V4.1's DSpark drafter)
 

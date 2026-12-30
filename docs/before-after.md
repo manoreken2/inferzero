@@ -80,6 +80,21 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-31, `.basalt` DeepSeek-V4.1 packs with STQ-Trellis PAIR1 routed experts, one GPU**
+  (`src/basalt.h`, `src/stq_pair.h`, `zero/engine_basalt.h`, `zero/kernels/stq_pair.cl`, `src/gguf.h`, `src/quants.h`):
+  - New format, no before number. The pack's dense / Engram tensors are GGUF views; basalt MXFP8 type 46 is decoded on
+    the CPU and requantized to Q8_0 at load; routed experts are read on demand from the `experts` section and run by
+    the STQ PAIR1 kernels.
+  - Pro B60, `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` (40 layers, 384 experts, top-6), same protocol
+    (`Hello, world! --n 1 --ctx 128 --prof-gen`, `ARC_BASALT_PROF=1`): parallel expert reads into pinned host slots
+    and direct pinned uploads, plus parallel row-wise head requantization, cut load 68.8 s -> 66.3-66.6 s, prompt 4
+    tokens 5.17 s -> 2.47 s, and one generated token 1.90 s (0.53 tok/s) -> 0.71 s (1.41 tok/s); the T=32 prompt
+    layer wall fell 13.45 s -> 6.22 s. The expert-upload wait fell from 4.94 s to 0.79 s for the T=4 prompt and from
+    1.75 s to 0.27 s for the generated token (the remaining preload was 1.43 s and 0.29 s). A whole-layer OS prefetch
+    was tried first and dropped: layer wall rose from 2103 ms to 2581 ms.
+  - Check: the T > 1 prompt path and `--feed-step 1` (single-token path) give logits identical to every bit on
+    `Hello, world!` (max abs difference 0.0, including after the preload changes); one expert's GPU forward matches
+    the CPU reference with max error 7.3e-06 (RMS relative 1.4e-06), and `tests/test_stq_pair.cpp` passes.
 - **2026-12-16, the encoders' f16 products on the shared GEMM layer, with an XMX form (`ARC_VIT_XMX=1`, opt-in)**
   (`zero/gemm/strategies/f16.h`, `zero/kernels/vit_x.cl`, `zero/vision_qwen3vl.h`, `zero/vision_gemma4v.h`,
   `zero/audio_gemma4a.h`, `zero/audio_qwen3a.h`):

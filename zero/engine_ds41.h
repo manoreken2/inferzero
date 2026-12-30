@@ -124,6 +124,7 @@
       return *v;
     };
     hp.ds41 = hp.moe = hp.moe_std = true;
+    hp.basalt = f_.is_basalt();
     hp.full_attn_interval = 1;  // (no recurrent layers)
     hp.n_layer = I("block_count");
     hp.n_embd = I("embedding_length");
@@ -249,7 +250,7 @@
         const size_t rb = t.nbytes / ((size_t)d.G * d.OL);
         for (int g = 0; g < d.G; ++g) {
           const uint8_t* src = t.data + (size_t)g * d.OL * rb;
-          if (t.type == GGML_F32 || t.type == GGML_F16 || t.type == GGML_BF16) {
+          if (float_type(t.type)) {  // (F32 / F16 / BF16 / MXFP8: requantized to Q8_0)
             std::vector<float> v((size_t)d.OL * GK);
             dequant_row(t.type, src, (int)v.size(), v.data());
             auto q8 = quantize_rows_q8_0(v.data(), d.OL, GK);

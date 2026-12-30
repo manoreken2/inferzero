@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **`.basalt` DeepSeek-V4.1 packs with STQ-Trellis PAIR1 routed experts, one GPU** (route B: the `.basalt` reader plus
+  the STQ PAIR1 kernels). `GgufFile` recognizes the `BASALTMF` header and exposes the pack's `meta` keys and its dense /
+  Engram tensors as views of the mapping; basalt MXFP8 (type 46, 128-value blocks: 4 UE8M0 scales + 128 E4M3 codes)
+  is decoded on the CPU and requantized to Q8_0 at load. The routed experts stay STQ blobs in the `experts` section and
+  run through the new kernels `zero/kernels/stq_pair.cl` (PAIR1 decode-and-dot GEMV, 128-wide rotation, clamped SwiGLU,
+  weighted add) for single tokens and prompt chunks; the shared expert, attention, Engram and router are the existing
+  DeepSeek-V4.1 path. Multi-GPU is not added yet.
+  - Expert blobs are read into pinned host slots in parallel (up to 8 per batch, each split across 4 threads for more
+    outstanding NVMe reads) and copied directly to the GPU without the bounce staging copy; the output head's BF16 /
+    MXFP8 rows are requantized to Q8_0 in parallel, row by row, at load. A whole-layer OS prefetch was tried first and
+    dropped: it made the layer wall time worse.
+  - Measured on a Pro B60 (one GPU): 40 layers load in about 66 s (was about 69 s); on `Hello, world!` with 4 prompt
+    tokens, time to first token 2.47 s (was 5.17 s) and one generated token 0.71 s (1.41 tok/s, was 1.90 s / 0.53
+    tok/s) once the expert pages are in the OS cache. The prompt-chunk and token-by-token paths still give the same
+    logits bit for bit on `Hello, world!`.
 - **The image and audio encoders can use a card's XMX units, a switch to measure: `ARC_VIT_XMX=1`** (off by default).
   It concerns the encoders whose weights stay in f16: Qwen4, the Qwen3.6 35B, Flash Next and Gemma 4. The dense Qwen
   models' image encoder already runs on XMX. The switch works on the B-series, the iGPUs with XMX and Alchemist.

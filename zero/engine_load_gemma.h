@@ -258,15 +258,26 @@
       load_draft_head(want, qh.data(), qh.size());
       LOG_INF("output head: %s requantized to %s (ARC_HEAD_Q), %.2f GB\n", ggml_type_name(lt.type), ggml_type_name(want),
               qh.size() / 1e9);
-    } else if (lt.type == GGML_F32 || lt.type == GGML_F16 || lt.type == GGML_BF16) {
-      std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
-      dequant_row(lt.type, lt.data, (int)v.size(), v.data());
+    } else if (lt.type == GGML_F32 || lt.type == GGML_F16 || lt.type == GGML_BF16 || lt.type == GGML_MXFP8 ||
+               lt.type == GGML_MXFP8_BASALT) {
       const bool q4 = getenv("ARC_HEAD_Q4") != nullptr;
-      auto q8 = q4 ? quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K) : quantize_rows_q8_0(v.data(), lm_head_.N, lm_head_.K);
-      lm_head_.type = q4 ? GGML_Q4_0 : GGML_Q8_0;
-      lm_head_.raw = upload_padded(lm_head_.type, q8.data(), q8.size());
-      lm_head_.host = up_host_;  // (before load_draft_head's own upload)
-      load_draft_head(lm_head_.type, q8.data(), q8.size());  // (ARC_MTP_VOCAB: engine_drafters.h)
+      if (q4) {
+        std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
+        dequant_row(lt.type, lt.data, (int)v.size(), v.data());
+        auto q8 = quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K);
+        lm_head_.type = GGML_Q4_0;
+        lm_head_.raw = upload_padded(lm_head_.type, q8.data(), q8.size());
+        lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+        load_draft_head(lm_head_.type, q8.data(), q8.size());  // (ARC_MTP_VOCAB: engine_drafters.h)
+      } else {
+        // (requantized row by row, 1024 at a time: no N x K f32 copy in RAM and the rows decode in parallel; the same
+        //  Q8_0 blocks as dequantizing the whole head first, so the head's bytes are unchanged)
+        auto q8 = requant_rows_q8_0(lt.type, lt.data, lt.nbytes / (size_t)lm_head_.N, lm_head_.N, lm_head_.K);
+        lm_head_.type = GGML_Q8_0;
+        lm_head_.raw = upload_padded(lm_head_.type, q8.data(), q8.size());
+        lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+        load_draft_head(lm_head_.type, q8.data(), q8.size());  // (ARC_MTP_VOCAB: engine_drafters.h)
+      }
     } else {
       lm_head_.type = lt.type;
       lm_head_.raw = upload_padded(lt.type, lt.data, lt.nbytes);

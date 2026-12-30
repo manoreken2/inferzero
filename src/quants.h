@@ -428,8 +428,10 @@ inline void repack_rows(uint32_t type, const uint8_t* data, int K, int n0, int N
 
 // Quantizes f32 rows [N][K] to GGUF Q8_0 blocks (so small f32 matrices can use the int8 GEMM path).
 inline std::vector<uint8_t> quantize_rows_q8_0(const float* src, int N, int K) {
-  std::vector<uint8_t> out((size_t)N * (K / 32) * 34);
-  for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
+  const int64_t nb = (int64_t)N * (K / 32);
+  std::vector<uint8_t> out((size_t)nb * 34);
+#pragma omp parallel for schedule(static) if (nb > 4096)
+  for (int64_t b = 0; b < nb; ++b) {
     const float* v = src + b * 32;
     float amax = 0;
     for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(v[i]));
@@ -548,6 +550,24 @@ inline float e4m3fn_to_f32(uint8_t q) {
   const float v = ex == 0 ? std::ldexp((float)m, -9) : std::ldexp((float)(8 + m), ex - 10);  // (m/8 2^-6; (1+m/8) 2^(ex-7))
   return s ? -v : v;
 }
+// (the 256 E4M3 codes as floats, made once: MXFP8 dense weights of a .basalt pack are decoded per element)
+inline const float* e4m3fn_table() {
+  static const std::vector<float> tbl = [] {
+    std::vector<float> t(256);
+    for (int q = 0; q < 256; ++q) t[(size_t)q] = e4m3fn_to_f32((uint8_t)q);
+    return t;
+  }();
+  return tbl.data();
+}
+// (basalt's table: the two NaN codes 0x7F / 0xFF decode to 0, as basalt's dequant.hpp makes them)
+inline const float* e4m3fn_zero_nan_table() {
+  static const std::vector<float> tbl = [] {
+    std::vector<float> t(256);
+    for (int q = 0; q < 256; ++q) t[(size_t)q] = (q == 0x7F || q == 0xFF) ? 0.0f : e4m3fn_to_f32((uint8_t)q);
+    return t;
+  }();
+  return tbl.data();
+}
 
 // NVFP4 (ggml type 40, Inkling 2 Mini's experts): blocks of 64 values, 36 bytes: 4 UE4M3 scales (one per 16 values),
 // then 32 bytes of E2M1 codes, 8 bytes per 16 values (low nibbles values 0..7, high nibbles 8..15). A value is
@@ -622,10 +642,25 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
     return;
   }
   if (type == GGML_MXFP8) {  // blocks of 32: E8M0 scale, then 32 E4M3 (fn) codes
+    const float* tab = e4m3fn_table();
     for (int b = 0; b < K / 32; ++b) {
       const uint8_t* p = row + (size_t)b * 33;
       const float d = e8m0_to_f32(p[0]);
-      for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * e4m3fn_to_f32(p[1 + j]);
+      for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * tab[p[1 + j]];
+    }
+    return;
+  }
+  if (type == GGML_MXFP8_BASALT) {  // 128 values: 4 UE8M0 scales, then 4 x 32 E4M3 codes (basalt type 46)
+    const float* tab = e4m3fn_zero_nan_table();
+    for (int b = 0; b < K / 128; ++b) {
+      const uint8_t* p = row + (size_t)b * 132;
+      for (int s = 0; s < 4; ++s) {
+        const uint8_t e = p[s];
+        const float sc = e == 0xFF ? 0.0f : e8m0_to_f32(e);
+        const uint8_t* qs = p + 4 + 32 * s;
+        float* o = out + (size_t)b * 128 + 32 * s;
+        for (int j = 0; j < 32; ++j) o[j] = tab[qs[j]] * sc;
+      }
     }
     return;
   }
@@ -744,6 +779,7 @@ inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data
   std::vector<float> f((size_t)std::min(N, R) * K);
   for (int n0 = 0; n0 < N; n0 += R) {
     const int n = std::min(R, N - n0);
+#pragma omp parallel for schedule(static) if (n >= 8)
     for (int r = 0; r < n; ++r) dequant_row(type, data + (size_t)(n0 + r) * row_bytes, K, f.data() + (size_t)r * K);
     const std::vector<uint8_t> q = quantize_rows_q8_0(f.data(), n, K);
     out.insert(out.end(), q.begin(), q.end());

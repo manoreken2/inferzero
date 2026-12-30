@@ -522,6 +522,10 @@
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
     if (it != kcache_.end()) return it->second;
+    if (which == "stq" && stq_src_.empty()) {  // (STQ-Trellis PAIR1 experts of a .basalt pack, zero/kernels/stq_pair.cl)
+      stq_src_ = read_file(opt.kernel_dir + "/stq_pair.cl");
+      if (stq_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/stq_pair.cl");
+    }
     if (which == "asr" && asr_src_.empty()) {  // (the Qwen3-ASR encoder's kernels, zero/kernels/asr.cl: read when first used)
       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
@@ -599,6 +603,7 @@
       attnx_src_ = tile_src() + ax + "\n" + ops_.for_kernel("attn_q8");
     }
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
+                             : which == "stq" ? stq_src_
                              : which == "asr" ? asr_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ : which == "attnx" ? attnx_src_
                              : which == "attnfx" ? attnfx_src_ : which == "attnfxq" ? attnfxq_src_

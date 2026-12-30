@@ -76,6 +76,10 @@
       linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
     }
     if (gc_rl_) gc_route_set(rl, T, ldl);  // (tools/gemm_check.cpp: routings of its own, zero/gemm_check.h; null otherwise)
+    if (hp.basalt) {  // (.basalt pack: routed experts are STQ-Trellis PAIR1 blobs, zero/engine_basalt.h)
+      basalt_layer_moe(L, T, Mp, rl, gu);
+      return;
+    }
     // (ARC_XPREDICT: the next layer's router on this layer's input, engine_stream.h xpredict_*. The queue is in
     //  order, so the routing read below waits for it wherever it sits before that read: ~25 us a layer on the laptop)
     if (T == 1) xpredict_launch(L, Mp);

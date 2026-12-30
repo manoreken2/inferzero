@@ -1192,6 +1192,17 @@
     }
     const char* names[3] = {"gate", "up", "down"};
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
+    if (hp.basalt) {
+      // (.basalt: the routed experts are STQ-Trellis PAIR1 blobs in the pack's `experts` section, read by
+      //  Engine::basalt_layer_moe through src/basalt.h; no GGUF expert tensors are loaded or uploaded.  ex_type stays 0:
+      //  those ids are STQ types, not GGML types, and the shared GEMM plan / gemm_check must leave such layers out)
+      if (L.il >= 0 && L.il < basalt_.n_layer) {
+        const BasaltLayerLayout& bl = basalt_.layer(L.il);
+        if (bl.gu_type == 0 || bl.up_type == 0 || bl.d_type == 0)
+          throw std::runtime_error("basalt: layer " + std::to_string(L.il) + " has no expert layout");
+      }
+      return;
+    }
     if (hp.moe_std) {
       for (int i = 0; i < 3; ++i) {
         const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");

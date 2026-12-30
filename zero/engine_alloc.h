@@ -238,6 +238,7 @@
         stage_h_[r] = buf(stage_have_h_[r] = stage_need_h_[r]);
       }
     if (hp.ds41) alloc_ds41();
+    if (hp.basalt) basalt_stq_alloc();  // (zero/engine_basalt.h: STQ routing blob staging and expert scratch buffers)
     if (hp.inkling) alloc_inkling();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
     if (lm_stream_alloc() && !lm_late()) alloc_lm_stream();
