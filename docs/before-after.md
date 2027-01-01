@@ -80,6 +80,26 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, DeepSeek-V4.1 DSpark: the mask rows of the draft block are restored on the GPU each draft (WP6
+  reuse fix)** (`zero/engine_dspark_ds41.h`, `zero/kernels/ops_ds41.cl` `dsd_fill_mask`):
+  - Before: WP6 uploaded the mask token's embedding into the draft block's input `dsd_x_` only once and assumed the
+    rows stayed constant. The drafter block's `ds_expand` writes its residual stream back into `dsd_x_` in place for
+    all B=5 rows, so rows 1..4 (the mask rows) were overwritten by the first draft; every later draft ran with a
+    different, corrupted mask input (and snapshot restores produced different drafts even though the ring, position
+    and anchor were identical). Greedy output stayed correct because draft verification rejects mismatches, but the
+    draft acceptance rate was badly degraded.
+  - After: the mask rows are uploaded once into a persistent GPU buffer `dsd_x_mask_g_`; each draft restores rows
+    1..4 of `dsd_x_` from it with `dsd_fill_mask` (GPU copy, no host upload), then fills the anchor row with
+    `dsd_fill_anchor` as before.
+  - Check: tiny 4 GPU and real `.basalt` 4 GPU, fixed policy (`ARC_DSD_POLICY=0`), `--snap-test` (220 tokens):
+    device snapshot, host snapshot and saved conversation all `drafter drafts equal` and next tokens bit-identical.
+    Tiny plain/DSpark 1/4 GPU greedy still `219 311 46 264 441 103 288 370`; real 4 GPU short prompt greedy still
+    `11111 603 671 4787 13769 46012 54994 1060`. Long prompt `qwen-prose-3584.ids.txt`, DSpark, default adaptive
+    policy, `ARC_BASALT_CACHE_GB=auto`, Pro B60 x4, High performance, `--n 128`: before (same prompt, pre-fix build)
+    MTP 15 drafts / 7 accepted (46.7 %), 1.06 tokens per main-model pass (120 passes), generation 15558.3 ms
+    (8.23 tok/s); after MTP 83 drafts / 71 accepted (85.5 %), 2.25 tokens per pass (57 passes), generation
+    11675.7 ms (10.96 tok/s), drafting and verification 11636.9 ms, verify_done 32.5 ms; all 128 greedy tokens match
+    the pre-fix DSpark and plain runs, `pp3584` 47439.7 ms (75.5 tok/s) unchanged.
 - **2027-01-01, `.basalt` DeepSeek-V4.1 on 4 GPUs: dynamic routed-expert assignment as an opt-in
   (`ARC_BASALT_DYN=1`)** (`zero/engine_basalt.h`):
   - Before: each shard owned a static expert range (`tpe_`) filtered by `tp_moe_mask` / `tp_moe_scatter` /

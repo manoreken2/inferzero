@@ -921,6 +921,14 @@ __kernel void dsd_fill_anchor(__global float* x, __global const float* row, int 
   if (i < E) x[(size_t)c * E + i] = row[i];
 }
 
+// Restores the mask rows of the drafter block's input (rows HC .. B*HC-1 of x, flattening [row][HC][E]) from the
+// immutable mask copy kept on the GPU (WP6: the mask token embedding is uploaded once; the block's ds_expand
+// overwrites x in place, so the rows are copied back before each draft). grid (E, (B-1)*HC), local (256, 1).
+__kernel void dsd_fill_mask(__global float* x, __global const float* mask, int E, int row0) {
+  const int i = get_global_id(0), r = get_group_id(1);
+  if (i < E) x[(size_t)(row0 + r) * E + i] = mask[(size_t)r * E + i];
+}
+
 // Un-normed collapse of the streams with the mix's pre weights (first HC entries): out[t][E]. grid (256, T), local (256, 1).
 __kernel void dsd_collapse_raw(__global const float* x, __global const float* mix, int E, __global float* out) {
   const int t = get_group_id(1), l = get_local_id(0);

@@ -82,7 +82,7 @@
   // buffers
   cl_mem dsd_tap_ = nullptr, dsd_tapcat_ = nullptr, dsd_mainx_ = nullptr, dsd_ring_ = nullptr;
   std::vector<cl_mem> dsd_tapsub_;  // (each tap's [W][E] f32 region of dsd_tap_)
-  cl_mem dsd_x_ = nullptr, dsd_mixA_ = nullptr, dsd_mixF_ = nullptr, dsd_qa_ = nullptr, dsd_q_ = nullptr,
+  cl_mem dsd_x_ = nullptr, dsd_x_mask_g_ = nullptr, dsd_mixA_ = nullptr, dsd_mixF_ = nullptr, dsd_qa_ = nullptr, dsd_q_ = nullptr,
          dsd_kv_ = nullptr, dsd_kvh_ = nullptr, dsd_att_ = nullptr, dsd_oa_ = nullptr, dsd_ff_ = nullptr,
          dsd_hidden_ = nullptr, dsd_rt_ = nullptr, dsd_markov_g_ = nullptr, dsd_bias_g_ = nullptr,
          dsd_logits_ = nullptr, dsd_conf_out_g_ = nullptr, dsd_arg_id_g_ = nullptr, dsd_arg_val_g_ = nullptr,
@@ -168,6 +168,7 @@
       }
     }
     dsd_x_ = buf((size_t)dsd_B_ * hp.hc_n * E * 4);
+    if (dsd_B_ > 1) dsd_x_mask_g_ = buf((size_t)(dsd_B_ - 1) * hp.hc_n * E * 4);
     dsd_mixA_ = buf((size_t)maxB * ds_.MIX * 4);
     dsd_mixF_ = buf((size_t)maxB * ds_.MIX * 4);
     dsd_qa_ = buf((size_t)16 * dsd_QL_ * 4);
@@ -415,7 +416,8 @@
       }
     } xs(*this, dsd_x_, B);
     // block rows: token 0 = the anchor, 1 .. B - 1 = the mask token, each as HC copies of the target's token embedding.
-    // (WP6: the mask rows are constant, uploaded once; each draft uploads only the changing anchor row)
+    // (WP6: the mask rows are uploaded once into dsd_x_mask_g_; the drafter block's ds_expand overwrites dsd_x_ in
+    //  place, so each draft copies the mask rows back on the GPU and uploads only the changing anchor row)
     const size_t rowb = tok_embd_->nbytes / hp.n_vocab;
     const size_t anchor_n = (size_t)HC * E;
     if (dsd_x_anchor_h_.size() != anchor_n) dsd_x_anchor_h_.resize(anchor_n);
@@ -428,7 +430,7 @@
         for (int t = 1; t < dsd_B_; ++t)
           for (int c = 0; c < HC; ++c)
             std::copy(dsd_row_h_.begin(), dsd_row_h_.end(), dsd_x_mask_h_.begin() + ((size_t)(t - 1) * HC + c) * E);
-        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_x_, CL_TRUE, anchor_n * 4, dsd_x_mask_h_.size() * 4,
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_x_mask_g_, CL_TRUE, 0, dsd_x_mask_h_.size() * 4,
                                       dsd_x_mask_h_.data(), 0, nullptr, nullptr));
       }
       dsd_mask_ready_ = true;
@@ -443,6 +445,13 @@
       set_args(k, 0, dsd_x_, dsd_row_g_, EE);
       size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)HC}, lws[2] = {256, 1};
       run("dsd_fill_anchor", k, 2, gws, lws);
+    }
+    if (B > 1) {
+      cl_kernel k = kernel("ops", "", "dsd_fill_mask");
+      int EE = E, row0 = HC;
+      set_args(k, 0, dsd_x_, dsd_x_mask_g_, EE, row0);
+      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)(B - 1) * HC}, lws[2] = {256, 1};
+      run("dsd_fill_mask", k, 2, gws, lws);
     }
     dsd_upload_rope_table(pos, B);
     for (int il = 0; il < (int)dsd_l_.size(); ++il) {

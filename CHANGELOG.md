@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 DSpark: mask rows are restored on the GPU before every draft** (`zero/engine_dspark_ds41.h`,
+  `zero/kernels/ops_ds41.cl` `dsd_fill_mask`). WP6 uploaded the mask token embedding once into the draft block's
+  input `dsd_x_`, but the drafter block's `ds_expand` overwrites all B=5 rows of `dsd_x_` in place, so rows 1..4 were
+  corrupted after the first draft; later drafts (and snapshot restores) used different mask inputs. The mask rows now
+  live in a persistent GPU buffer `dsd_x_mask_g_` and `dsd_fill_mask` copies them back on the GPU each draft (host
+  upload still once). Tiny 4 GPU / real 4 GPU `--snap-test` with fixed policy: device snapshot, host snapshot and
+  saved conversation all have equal drafts and bit-identical logits. Long prompt `qwen-prose-3584` + 128 tokens,
+  DSpark adaptive, cache auto, Pro B60 x4, High performance: MTP 7/15 accepted (46.7 %), 120 passes, 15558.3 ms
+  (8.23 tok/s) → 71/83 accepted (85.5 %), 57 passes, 11675.7 ms (10.96 tok/s); greedy tokens unchanged.
 - **`.basalt` DeepSeek-V4.1 4-GPU routed experts: cache-unaware dynamic assignment as an opt-in
   (`ARC_BASALT_DYN=1`)** (`zero/engine_basalt.h`). All shards compute the same greedy assignment of each layer's
   selected expert groups (cost \(b_g + 2\times10^6 n_g\)) to the least loaded rank and build local jobs/`inv_host`

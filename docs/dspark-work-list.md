@@ -46,7 +46,7 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 - [x] Phase 5: 同一ビルドで fixed/adaptive policy の A/B を取り、window 別統計と no-draft を確認する
 - [ ] Phase 6: sampled request の stochastic drafting を必要に応じて実装する（休止方針を維持する場合は明文化する）— 保留（仕様差として明記）
 - [ ] Phase 7: 非同期 draft、batched multi-slot draft、command list 化を検討・実装する — 保留
-- [x] Phase 8: 1GPU/2GPU/4GPU、tiny/real、snapshot、cache、`ARC_TP_SH_SPLIT` を最終回帰し、docs を更新する（1GPU/4GPU と cache/policy は確認済み、2GPU/snapshot/SH_SPLIT は追加回帰待ち）
+- [x] Phase 8: 1GPU/2GPU/4GPU、tiny/real、snapshot、cache、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` を最終回帰し、docs を更新する（2GPU、snapshot、SH_SPLIT、host head も追加回帰済み）
 
 ## 3. 完了済み作業ログ
 
@@ -129,6 +129,7 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 ### WP6: mask/anchor 再利用
 
 - mask-token embedding 行を初回のみアップロードし、以後は anchor 行のみ更新。
+- **修正（2027-01-01）**: drafter block の `ds_expand` が `dsd_x_` の全 B=5 行を in-place で書き換えるため、1 回の draft 後に mask 行（rows 1..4）が壊れていた。mask 行を不変の GPU バッファ `dsd_x_mask_g_` に初回のみアップロードし、毎 draft に新カーネル `dsd_fill_mask` で GPU 上で復元するよう修正（ホスト upload は引き続き初回のみ、anchor は従来どおり `dsd_fill_anchor`）。詳細と計測は「2027-01-01: WP6 mask 行再利用の修正」を参照。
 - RoPE 表とホスト staging vector を再利用。
 - **未完了**: anchor 行の GPU 内生成、RoPE の非同期化、command list 化、別 stream オーバーラップ。
 
@@ -457,7 +458,7 @@ Phase 8: 最終回帰・ドキュメント
 
 - Phase 6（sampled request の stochastic drafting / lossless rejection verification）は未実装。既存の WP5 方針（sampled request は DSpark 休止、`ARC_DSP_SAMPLED=1` で token-match drafting を opt-in）を維持し、仕様差として明記する。
 - Phase 7（async draft、multi-slot batched draft、CUDA Graph 相当の command list 最適化）は未実装。Level Zero では CUDA Graph/PDL の直接移植ではなく、command list / event での代替が必要。
-- Phase 8 は tiny 1GPU/4GPU、real 1GPU/4GPU、plain/DSpark、fixed/adaptive、cache auto を確認。2GPU、snapshot、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` の追加回帰は今後実施する。
+- Phase 8 は tiny 1GPU/4GPU、real 1GPU/4GPU/2GPU、plain/DSpark、fixed/adaptive、cache auto、snapshot、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` を確認済み（詳細は「2027-01-01: WP6 mask 行再利用の修正と Phase 8 追加回帰」）。
 
 ### 2027-01-01: STQ prompt tiles と TP 合算二重バッファ
 
@@ -490,6 +491,21 @@ Phase 8: 最終回帰・ドキュメント
   - キャッシュ有効時は dynamic が prompt 約 15% 遅、生成約 30% 遅。キャッシュ所在を考慮せず expert をキャッシュのある shard から動かすため、読み込み・upload 増加が負荷分散の利得を上回る。
   - キャッシュ無効（`Hello, world! --n 1 --ctx 128`）: A pp4 352.2 / 350.5 ms、B pp4 452.3 / 455.1 ms で prompt は 22% 改善。ただし tg1 は A 413.7 / 364.8 ms、B 328.4 / 323.8 ms で悪化。
   - 以上から既定 off の opt-in とし、既定は静的範囲を維持する。キャッシュ考慮型の割り当てを入れるなら別途設計・検証が必要。
+
+### 2027-01-01: WP6 mask 行再利用の修正と Phase 8 追加回帰
+
+- 原因調査: `--snap-test`（固定 policy、`ARC_DSD_POLICY=0`）で device/host snapshot および saved conversation の後に drafter drafts が一致しない現象を確認。ドラフト ID と drafter block の hidden を一時デバッグ出力すると、ring のハッシュ・pos・cn・anchor token は同一なのに hidden が毎回変化していた。WP6 で mask 行を初回のみ `dsd_x_` にアップロードしていたが、drafter block の `ds_expand` が `dsd_x_` の全 B=5 行を in-place で書き換えるため、2 回目以降の draft は壊れた mask 行を使っていた。
+- 修正: mask 行は不変の GPU バッファ `dsd_x_mask_g_` に初回のみアップロードし、毎 draft に `dsd_fill_mask`（`zero/kernels/ops_ds41.cl`）で `dsd_x_` の rows 1..4 を GPU 上で復元。anchor は `dsd_fill_anchor` で従来どおり。ホストからの mask upload は初回のみのまま。
+- 検証:
+  - tiny 4GPU / real `.basalt` 4GPU、`ARC_DSD_POLICY=0`、220 トークン、`--snap-test`: device snapshot / host snapshot / saved conversation すべて `drafter drafts equal`、next tokens bit-identical、exit 0。
+  - tiny plain/DSpark 1GPU/4GPU greedy `219 311 46 264 441 103 288 370`、real 4GPU short prompt greedy `11111 603 671 4787 13769 46012 54994 1060` は従来と一致。
+  - 長 prompt（`qwen-prose-3584.ids.txt`）+ `--n 128`、DSpark、既定 adaptive、`ARC_BASALT_CACHE_GB=auto`、High performance:
+    - 修正前: MTP 15 drafts / 7 accepted (46.7%)、1.06 tokens/pass（120 passes）、drafting+verification 15526.8 ms、verify_done 27.7 ms、generation 15558.3 ms (8.23 tok/s)。
+    - 修正後: MTP 83 drafts / 71 accepted (85.5%)、2.25 tokens/pass（57 passes）、drafting+verification 11636.9 ms、verify_done 32.5 ms、generation 11675.7 ms (10.96 tok/s)。greedy 128 tokens は修正前 DSpark / plain と完全一致。pp3584 47439.7 ms (75.5 tok/s) は変わらず。
+- Phase 8 追加回帰（High performance、`ARC_BASALT_CACHE_GB=auto`、short prompt `The capital of France is --n 8`）:
+  - tiny: plain 1GPU/4GPU、DSpark 1GPU/4GPU、DSpark 4GPU `ARC_DSD_GPU_HEAD=0`、DSpark 4GPU fixed policy すべて greedy `219 311 46 264 441 103 288 370`。
+  - real `.basalt`: plain 4GPU、DSpark 4GPU、DSpark 4GPU `ARC_DSD_GPU_HEAD=0`、plain 2GPU、DSpark 2GPU すべて greedy `11111 603 671 4787 13769 46012 54994 1060`。`ARC_TP_SH_SPLIT=1` は旧 combine フォールバックで完走（既知の差 `11111 16 1`、仕様どおり）。
+  - real snapshot: plain 4GPU と DSpark 4GPU fixed policy の `--snap-test` がすべて成功（device/host/saved conversation、logits bit-identical、DSpark drafts equal）。
 
 ## 5. 未検証・残課題・リスク
 
