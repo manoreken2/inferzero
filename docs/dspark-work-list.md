@@ -3,7 +3,7 @@
 - 日付: 2027-01-01
 - 対象: `C:\work\inferzero-manoerken` の DeepSeek-V4.1-Flash DSpark
 - 参照仕様: `C:\work\basalt\src\models\deepseek41\dspark*.{cpp,hpp,cu}`、`C:\work\mgpu-bench\inferzero-dspark-speedup-work-2026-12-31.md`
-- 状態: 作業ブランチ `dsv41f_mmproj`（Phase 0〜6 はコミット済み、Phase 7 の一部変更は未コミット。プッシュは指示があるまで行わない）
+- 状態: 作業ブランチ `dsv41f_mmproj`（Phase 0〜7 の一部はコミット済み、最新コミット `985ebe26`。プッシュは指示があるまで行わない）
 
 ## 1. 目的と前提
 
@@ -25,7 +25,7 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 |---|---|---|---|
 | 5-row block | `kT=5` 固定、出力行のみ制限 | 5 行固定、`n_out` のみ制限 | 同等 |
 |  kept experts | 32/128 per stage、ranking/profile、router を kept 数で実行 | 32/128 per stage、profile 対応、bias 順 fallback、router を kept 数で実行 | 概ね同等（fallback 順序に細差） |
-| GPU head | fused Markov/confidence/argmax、draft IDs と confidences のみ host へ | Markov gather/conf/w2/argmax を GPU 化済み。head 出力は pinned staging へ非同期 read し draft ごとに `clFinish` 1 回（Phase 7）。4GPU では draft ごとの TP broadcast が残る | 部分同等 |
+| GPU head | fused Markov/confidence/argmax、draft IDs と confidences のみ host へ | Markov gather/conf/w2/argmax を GPU 化済み。head 出力は pinned staging へ非同期 read し draft ごとに `clFinish` 1 回（Phase 7）。4GPU では draft は owner で完結し、draft ID は verify 入力として配布（draft ごとの broadcast なし） | 部分同等 |
 | DraftPolicy | window/chance/round cost/no-draft、suffix/lookup 選択あり | window/chance/round cost/no-draft を移植。suffix は該当経路なしで省略 | 概ね同等 |
 | mask/anchor | mask 事前配置、device で block 入力生成 | mask は初回 upload + 毎 draft GPU 復元、anchor は GPU 複製、RoPE 周波数は static 初期化、staging 書き込みは非同期化 | 概ね同等 |
 | 4GPU drafter 配置 | 単一 GPU の drafter | owner GPU 0 に単一配置し、draft は owner で完結。draft ID は verify 入力として全 shard に配布（draft ごとの broadcast/barrier なし） | 概ね同等 |
@@ -34,7 +34,7 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 | sampled drafting | stochastic draw + lossless verification | owner GPU の stochastic draft head（top-k ≤ 64 の `q_ids` / `q_p`、splitmix64 draw） + host `Sampler::verify_draft` の lossless rejection sampling。既定有効、`ARC_DSD_STOCHASTIC=0` で旧休止、GPU head 必須（`ARC_DSD_GPU_HEAD=0` は休止） | 概ね同等（提案分布は top-k 64、検証は host） |
 | カーネル・重み形式 | MXFP4 grouped CUDA kernels | Q8_0 化した汎用 Intel/OpenCL GEMV / MoE 経路 | 実装差（ハードウェア差） |
 
-**結論**: アルゴリズム面の主要最適化は Basalt 相当に近づき、4GPU でも 1GPU と一致する出力まで検証済み。sampled request の stochastic drafting と lossless rejection sampling も実装・検証済み（Phase 6）。Phase 7 で DS41/DSpark の per-slot 状態分離、`--slots > 1` 対応、pinned staging による非同期 head read/write（`clFinish` 1 回/draft）、および owner draft ID の verify 入力への統合（`dsd_broadcast` 廃止）を追加し、tiny の slots 検査と実モデルの回帰・長 prompt 計測でも退行は見られない。ただし真の batched multi-slot forward/verify、TP 合算の同期削減、command list 化は未対応（command list は上流の `ARC_BATCH`/`ARC_REPLAY` が Pro B60 で効果なし〜悪化し replay が撤回済みのため低優先度）。
+**結論**: アルゴリズム面の主要最適化は Basalt 相当に近づき、4GPU でも 1GPU と一致する出力まで検証済み。sampled request の stochastic drafting と lossless rejection sampling も実装・検証済み（Phase 6）。Phase 7 で DS41/DSpark の per-slot 状態分離、`--slots > 1` 対応、pinned staging による非同期 head read/write（`clFinish` 1 回/draft）、および owner draft ID の verify 入力への統合（`dsd_broadcast` 廃止）を追加し、tiny の slots 検査と実モデルの回帰・長 prompt 計測でも退行は見られない。ただし真の batched multi-slot forward/verify は未対応で優先度を下げ（当面 time-sliced 維持）、TP 合算の同期削減も未対応。command list 化も未対応（上流の `ARC_BATCH`/`ARC_REPLAY` が Pro B60 で効果なし〜悪化し replay が撤回済みのため低優先度）。
 
 ## 2.5 これから行う作業（実行順チェックリスト）
 
@@ -45,8 +45,8 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 - [x] Phase 4: target expert cache と drafter の VRAM 会計を分離し、cache hit / tok/s を確認する
 - [x] Phase 5: 同一ビルドで fixed/adaptive policy の A/B を取り、window 別統計と no-draft を確認する
 - [x] Phase 6: sampled request の stochastic drafting と lossless rejection sampling を実装する（owner GPU head、proposal は top-k ≤ 64、host 検証、`ARC_DSD_STOCHASTIC=0` で旧休止）
-- [ ] Phase 7: 非同期 draft、batched multi-slot draft、command list 化を検討・実装する — 一部完了（Step A の DS41/DSpark per-slot 分離と `--slots > 1` 対応、pinned staging + `clFinish` 1 回/draft の host 同期削減、draft ID broadcast 廃止と verify 入力への配布統合を実装・検証済み。真の batched multi-slot forward/verify と command list 化は未実装）
-- [ ] Phase 8: 1GPU/2GPU/4GPU、tiny/real、snapshot、cache、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` を最終回帰し、docs を更新する（Phase 7 変更後の tiny slots/server/snapshot、real greedy 6 ケース、real snapshot、長 prompt 計測は実施済み。Phase 7 の残作業が完了したら最終確認する）
+- [ ] Phase 7: 非同期 draft、batched multi-slot draft、command list 化を検討・実装する — 一部完了（Step A の DS41/DSpark per-slot 分離と `--slots > 1` 対応、pinned staging + `clFinish` 1 回/draft の host 同期削減、draft ID broadcast 廃止と verify 入力への配布統合を実装・検証済み。**multi-slot 関連（真の batched multi-slot forward/verify、複数 session スループット計測、slots > 1 の追加最適化）は優先度を下げ、当面 time-sliced のまま維持**。command list 化も上流撤回経緯から低優先度）
+- [ ] Phase 8: 1GPU/2GPU/4GPU、tiny/real、snapshot、cache、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` を最終回帰し、docs を更新する（Phase 7 変更後の tiny slots/server/snapshot、real greedy 6 ケース、real snapshot、長 prompt 計測は実施済み。multi-slot は time-sliced の現状を回帰対象とし、Phase 7 の優先残作業が完了したら最終確認する）
 
 ## 3. 完了済み作業ログ
 
@@ -459,7 +459,7 @@ Phase 8: 最終回帰・ドキュメント
 ### Phase 6/7/8 の状態
 
 - Phase 6（sampled request の stochastic drafting / lossless rejection verification）は実装済み（詳細は「2027-01-01: Phase 6 stochastic drafting と lossless 検証」）。既定で sampled request（temperature > 0）も draft し、`ARC_DSD_STOCHASTIC=0` で従来の休止方針、`ARC_DSD_GPU_HEAD=0` や非 owner では休止する。`ARC_DSP_SAMPLED=1` は従来の token-match drafting の opt-in として残る。
-- Phase 7 は一部実装済み（詳細は「2027-01-01: Phase 7 Step A（DS41/DSpark の per-slot 分離）と host 同期削減」および「2027-01-01: DSpark TP draft の owner 完結と verify 入力への配布統合」）。Step A で DS41/DSpark の ring・spec shadow・host 状態・policy を slot ごとに分離し、`opt.slots > 1` の制限を解除した。slots > 1 は当面 time-sliced 動作（真の batched multi-slot forward/verify は未実装）。DSpark head 出力は pinned staging へ非同期 read し draft ごとに `clFinish` 1 回、anchor/RoPE/token write も非同期化した。`dsd_broadcast` と TpComm の draft 配布バッファ/barrier を廃止し、owner の draft を verify 入力として全 shard に渡す（serverz の mirror 経路と runz の TpEngine::draft_verify/draft_step）。command list 化は未実装：上流の `ARC_BATCH`（通常 command list）と `ARC_REPLAY`（mutable command list replay）は Pro B60 で効果なし〜悪化し、`ARC_REPLAY` は 2026-12-05 に撤回・削除済み。4GPU DSpark は TP 合算・host wait で列が切れるため、command list 化の見込みは小さい（0% 前後、場合により悪化）。
+- Phase 7 は一部実装済み（詳細は「2027-01-01: Phase 7 Step A（DS41/DSpark の per-slot 分離）と host 同期削減」および「2027-01-01: DSpark TP draft の owner 完結と verify 入力への配布統合」）。Step A で DS41/DSpark の ring・spec shadow・host 状態・policy を slot ごとに分離し、`opt.slots > 1` の制限を解除した。slots > 1 は当面 time-sliced 動作とし、**multi-slot 関連（真の batched multi-slot forward/verify、複数 session スループット計測、slots > 1 の追加最適化）は優先度を下げた**。DSpark head 出力は pinned staging へ非同期 read し draft ごとに `clFinish` 1 回、anchor/RoPE/token write も非同期化した。`dsd_broadcast` と TpComm の draft 配布バッファ/barrier を廃止し、owner の draft を verify 入力として全 shard に渡す（serverz の mirror 経路と runz の TpEngine::draft_verify/draft_step）。command list 化は未実装：上流の `ARC_BATCH`（通常 command list）と `ARC_REPLAY`（mutable command list replay）は Pro B60 で効果なし〜悪化し、`ARC_REPLAY` は 2026-12-05 に撤回・削除済み。4GPU DSpark は TP 合算・host wait で列が切れるため、command list 化の見込みは小さい（0% 前後、場合により悪化）。
 - Phase 8 は Phase 6 までで tiny 1GPU/4GPU、real 1GPU/4GPU/2GPU、plain/DSpark、fixed/adaptive、cache auto、snapshot、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` を確認済み（「2027-01-01: WP6 mask 行再利用の修正と Phase 8 追加回帰」）。Phase 7 変更後も tiny 1GPU `--slots-check`（plain / DSpark fixed / adaptive）、tiny 4GPU `serverz --slots 2`、tiny/real 4GPU `--snap-test`、tiny/real greedy 回帰 6 ケース、長 prompt 計測を再確認した。
 
 ### 2027-01-01: Phase 6 stochastic drafting と lossless 検証
@@ -537,6 +537,7 @@ Phase 8: 最終回帰・ドキュメント
 
 ### 2027-01-01: Phase 7 Step A（DS41/DSpark の per-slot 分離）と host 同期削減
 
+- コミット: `959d29a5`（per-slot 状態分離、`--slots > 1` 対応、非同期 draft staging、docs/CHANGELOG 更新）
 - 実装:
   - `zero/engine_sessions.h`: `SlotHost` に DS41/DSpark の host 状態（`ds_hist_`、spec 履歴・トークン・位置、`DsdDraftPolicy`）を追加。
   - `zero/engine_slots.h`: DS41 の slot 別 ring / pending / spec shadow / DSpark ring を roles に追加し、全 slot の policy を初期化。`slot_bytes()` に DS41 の per-slot バッファ（DSpark 使用時は drafter ring、`hlast_` / `hpend_` / `hver_`、snapshot 領域）を追加。`park()` / `unpark()` で DS41/DSpark の host 状態を保存・復元。`batch_ok()` は `hp.ds41` と `dsd_on()` を除外し、slots > 1 は time-sliced 経路とする。
@@ -557,12 +558,13 @@ Phase 8: 最終回帰・ドキュメント
     - Phase 6 最終（WP6 修正後）: pp3584 47439.7 ms (75.5 tok/s)、generation 11675.7 ms (10.96 tok/s)、MTP 83/71 (85.5%)、2.25 tokens/pass (57 passes)、drafting+verification 11636.9 ms、verify_done 32.5 ms、greedy 128 tokens 一致。
     - Phase 7 変更後: pp3584 47599.6 ms (75.3 tok/s)、generation 11667.4 ms (10.97 tok/s)、MTP 83/71 (85.5%)、2.25 tokens/pass (57 passes)、drafting+verification 11632.5 ms、verify_done 28.8 ms、greedy 128 tokens は Phase 6 と完全一致。単一リクエストの退行は誤差範囲。
 - 未完了・評価:
-  - 真の batched multi-slot forward/verify は未実装。`ds_layer` が `batch_` 非対応（scalar `pos`、per-slot の attention / compressor / indexer / Engram / rope / spec / tap が必要）で、大規模変更になる。
+  - 真の batched multi-slot forward/verify は未実装。`ds_layer` が `batch_` 非対応（scalar `pos`、per-slot の attention / compressor / indexer / Engram / rope / spec / tap が必要）で、大規模変更になる。**ユーザー指示により multi-slot 関連の優先度を下げ、当面は time-sliced のまま運用する**。
   - Level Zero command list 化は上流の失敗事例を踏まえ低優先度。`ARC_BATCH` は Pro B60 の 27B で同等、35B MoE で大幅悪化（78.77 → 49–51 tok/s）。`ARC_REPLAY` は Pro B60 で誤差範囲、Qwen4 2GPU/Pro B50 で 0.6–5% 遅、35B 旧版で 12% 遅く、2026-12-05 に全 GPU で既定 off、その後削除。DSpark への期待値は 0% 前後〜わずかな悪化。
   - 4GPU draft ごとの broadcast は廃止済み。TP 合算の同期と、複数 session でのスループット向上は未計測・調整余地あり。
 
 ### 2027-01-01: DSpark TP draft の owner 完結と verify 入力への配布統合
 
+- コミット: `985ebe26`（`dsd_broadcast` 廃止、owner draft 完結、`TpEngine::draft_verify` / `draft_step` の verify 入力統合、docs/CHANGELOG 更新）
 - 変更:
   - `zero/engine_dspark_ds41.h`: `dsd_draft()` から `dsd_broadcast` 呼び出しを削除。owner（rank 0）だけが `dsd_draft_owner()` を実行し、非 owner は空の draft を返す。
   - `zero/engine.h` / `zero/mgpu/engine_tp.h`: `dsd_broadcast`、`TpComm::dsd_n` / `dsd_ids` / `kDsdMaxDrafts` を削除。draft ごとの 2 回の barrier と共有バッファを廃止した。
@@ -579,13 +581,30 @@ Phase 8: 最終回帰・ドキュメント
     - broadcast 廃止後: pp3584 47509.1 ms (75.4 tok/s)、generation 11654.0 ms (10.98 tok/s)、MTP 83/71 (85.5%)、2.25 tokens/pass (57 passes)、drafting+verification 11620.6 ms、verify_done 27.5 ms、greedy 128 tokens は Phase 7 と完全一致。
     - 改善は約 13 ms（0.1%）でホスト barrier 削減分は小さく、主目的は構造の簡素化（draft は owner で完結、verify 入力へ統合）であり、性能は誤差範囲で退行なし。
 
+### 2027-01-01: plain vs DSpark 長 prompt ABBA 計測（Phase 7 ビルド）
+
+- 条件: real `.basalt` 4GPU、`ARC_BASALT_CACHE_GB=auto`、`bench\prompts\qwen-prose-3584.ids.txt`（3584 tokens）+ `--n 128`、DSpark は既定 adaptive policy、High performance、終了後 Power saver 復元確認。
+- 順序: A1 plain → B1 DSpark → B2 DSpark → A2 plain（ABBA）。
+- 生成 128 tokens:
+  - A1 plain: 14900.8 ms (8.59 tok/s)
+  - B1 DSpark: 11798.8 ms (10.85 tok/s)、MTP 83/71 (85.5%)、2.25 tokens/pass (57 passes)、drafting+verification 11749.0 ms、verify_done 43.9 ms
+  - B2 DSpark: 11626.7 ms (11.01 tok/s)、MTP 83/71 (85.5%)、2.25 tokens/pass (57 passes)、drafting+verification 11593.5 ms、verify_done 28.9 ms
+  - A2 plain: 14893.1 ms (8.59 tok/s)
+  - 平均: plain 14896.95 ms / 8.59 tok/s、DSpark 11712.75 ms / 10.93 tok/s
+  - DSpark は生成速度 **約 1.27 倍（+27.2% tok/s、時間 -21.4%）**。
+- Prompt 3584 tokens:
+  - A1 47564.5 ms (75.4 tok/s)、A2 47526.8 ms (75.4 tok/s)、平均 47545.65 ms
+  - B1 47536.8 ms (75.4 tok/s)、B2 47499.6 ms (75.5 tok/s)、平均 47518.2 ms
+  - plain / DSpark で差は誤差範囲（約 -0.06%）。
+- Greedy 128 tokens は 4 run すべて完全一致（比較文字列長 457）。
+
 ## 5. 未検証・残課題・リスク
 
 - WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は完了（上記 WP5 参照）。`serverz -m` は拡張子 `.gguf` のみ受け付けるため、`.basalt` を直接指定できるようにするかは別途検討。
 - WP3 の同一ビルドでの code/structured/chat/prose n=32 A/B 取り直しは未完了。
 - WP6 単独 A/B 速度検証は未完了。
 - `ARC_TP_SH_SPLIT=1` 時の挙動確認（旧 `tp_moe_combine` フォールバック）は必要に応じて追加検証。
-- Phase 7 の真の batched multi-slot forward/verify は未実装。現状の `--slots > 1` は slot 状態を独立保持する time-sliced 動作で、複数 session のスループット向上は未確認。
+- Phase 7 の真の batched multi-slot forward/verify は未実装。現状の `--slots > 1` は slot 状態を独立保持する time-sliced 動作で、複数 session のスループット向上は未確認。multi-slot 関連（batched multi-slot、複数 session スループット計測、slots > 1 の追加最適化）は優先度を下げ、当面 time-sliced を維持する。
 - VTune の `Cannot stop collection of GPU events` は DSpark 作業とは別件で未解消。
 - tiny GPU head の初回実行で 1 回だけ 120 秒タイムアウトが発生したが、以降の同一条件実行は成功しており再現せず、原因未確定。
 - sampled request の stochastic drafting は Phase 6 で実装済み。ただし 4GPU 実モデルでの sampled 速度改善は短い生成（96 tokens）で約 2.8%（固定 policy）の計測のみで、長 prompt での十分な A/B と adaptive policy 調整は未実施。GPU head 無効（`ARC_DSD_GPU_HEAD=0`）では sampled request は休止のまま。
