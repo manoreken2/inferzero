@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 DSpark on 4 GPUs: one owner GPU, GPU Markov chain, live-row skip**
+  (`zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/ops_ds41.cl`, `zero/runz.cpp`).
+  Only GPU 0 loads and runs the drafter (full vocabulary head and `markov_w2` live on the owner; the other shards
+  receive the draft IDs once per call). The Markov/confidence/argmax chain runs over the draft rows on the GPU with
+  one result copy, without a per-draft `mtp_global_argmax` or host read. The last stage skips the FFN/MoE rows the
+  head does not read, and the anchor embedding is uploaded once and replicated on the GPU. 4 GPU `runz --dspark`
+  now enters the speculative loop (`comm_.mtp_on` includes DSpark's `has_mtp`), which it previously skipped. On the
+  Pro B60 x4 with `.basalt` cache auto, 24 prose tokens: fixed policy 12619.5 ms (1.90 tok/s) -> adaptive 8323.7 ms
+  (2.88 tok/s), same greedy tokens; owner cache 10.85 GiB vs 13.92 GiB on each other GPU.
+- **Fixed: `.basalt` DeepSeek-V4.1 over 2 or 4 GPUs gave wrong text** (`zero/engine_basalt.h`,
+  `zero/mgpu/engine_tp_shard.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/tp.cl`). The split MoE combine summed each
+  GPU's partial vector in rank order; the rounding from that order changed the compressed-attention indexer's top-k
+  and later routing, giving `11111(0.9988)` and greedy `11111 16 1` on `The capital of France is`. The `.basalt`
+  split now gathers each selected expert's weighted row to host memory at its choice index and sums in choice order
+  (`tp_moe_combine_exact`), so 2 and 4 GPUs give the one-GPU top-10 and greedy tokens
+  (`11111(0.7474) ...`, `11111 603 671 ... 1060`). `ARC_TP_SH_SPLIT=1` keeps the old partial-sum path. 4 GPUs,
+  prose 8 tokens: 3658.8 ms (2.19 tok/s) plain, 3584.8 ms (2.23 tok/s) with DSpark, 8.41 / 10.77 GiB per GPU.
+- **DeepSeek-V4.1 DSpark: draft blocks stay the full 5 rows** (`zero/engine_dspark_ds41.h`). The drafter previously
+  shortened the non-causal block to `min(5, max_drafts, ctx - pos - 1)`, which changed all block rows' attention and
+  HC geometry for a 4-draft request or the warm-up's 1-draft call. The block now always runs 5 rows (matching Basalt's
+  `kT = 5`) and only the output rows are limited. Greedy output on the Pro B60 is unchanged.
+- **A small DeepSeek-V4.1 DSpark validation model**: `make_tiny_deepseek41 --dspark DRAFT.gguf` writes a tiny
+  `dflash` drafter beside the tiny target; run it with `ARC_DSD_TINY=1` (same kernels, small widths; ~1 s load).
+  Exercised on 1 and 4 GPUs with the tap / ring commit, 5-row block, GPU head, adaptive policy and acceptance paths.
+- **Faster `.basalt` / float-head model load**: `requant_rows_q8_0` now decodes MXFP8 / MXFP8_BASALT / BF16 / F16 / F32
+  and quantizes to Q8_0 in one fused pass instead of writing a decoded float matrix to RAM. Same bytes
+  (`tests/test_requant.cpp`); DeepSeek-V4.1 `.basalt` load on the Pro B60 fell 73.1 s to 50.7 s with
+  `ARC_LOAD_PROF=1` reporting requant 43.3 s -> 23.6 s and head 3.5 s -> 1.4 s.
 - **`.basalt` DeepSeek-V4.1 packs with STQ-Trellis PAIR1 routed experts, one GPU** (route B: the `.basalt` reader plus
   the STQ PAIR1 kernels). `GgufFile` recognizes the `BASALTMF` header and exposes the pack's `meta` keys and its dense /
   Engram tensors as views of the mapping; basalt MXFP8 (type 46, 128-value blocks: 4 UE8M0 scales + 128 E4M3 codes)

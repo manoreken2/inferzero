@@ -79,6 +79,7 @@
   bool tp_att_kv_ = false, tp_att_idle_ = false;
   TpRange tpq_{0, 0};  // (this shard's q-heads, global ids; with tp_att_qsplit_ only)
   cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr, k_tp_moe_combine_ = nullptr;
+  cl_kernel k_tp_moe_combine_exact_ = nullptr;
   // ARC_TP_WEIGHTS is rank ordered. An unset value deliberately keeps the old integer partition exactly.
   static const std::vector<double>& tp_weights(int N) {
     static const std::vector<double> weights = [&] {
@@ -320,7 +321,8 @@
          "attention heads");
     if (moe) {
       need(hp.n_expert >= N && hp.n_expert_used > 0, "experts");
-      if (!stream_experts_ok())
+      // (.basalt packs read their routed experts from the pack; they do not use the streaming expert cache)
+      if (!hp.basalt && !stream_experts_ok())
         throw std::runtime_error("multi-GPU MoE streams its experts (each GPU caches its own): run without --no-stream");
     } else {
       need(hp.n_ff % 256 == 0 && hp.n_ff / 256 >= N, "FFN width");
@@ -412,6 +414,11 @@
     if (hp.hc || hp.ds41) tp_reduce_hc(T);
     else tp_reduce(T);
   }
+  // The ordered MoE combine (.basalt): inv_host[i] >= 0 is the slot in this shard's my_ of the expert selected at
+  // choice i = t * NU + k, and is -1 on the other shards. Each shard copies its owned expert rows to host memory at
+  // their choice index, then every shard sums the rows in choice order and adds the shared expert, as moe_combine
+  // (z = 1) does on one GPU. Defined in engine_tp.h (TpComm complete there).
+  void tp_moe_combine_exact(int T, const int* inv_host);
 
   // rows `rows` (empty: all) and columns `cols` (empty: all; whole blocks of the type) of a 1-D or 2-D tensor
   const GgufTensor& tp_slice(const GgufTensor& t, const TpRuns& rows, const TpRuns& cols) {
@@ -667,6 +674,7 @@
     k_tp_moe_scatter_ = cl_.kernel(p, "tp_moe_scatter");
     k_tp_moe_tiles1_ = cl_.kernel(p, "tp_moe_tiles1");
     k_tp_moe_combine_ = cl_.kernel(p, "tp_moe_combine");
+    k_tp_moe_combine_exact_ = cl_.kernel(p, "tp_moe_combine_exact");
   }
   // after load_weights: the cut tensors are on the GPU; their host copies go (27B over 2 GPUs: ~7.5 GB of RAM each)
   void tp_loaded() {

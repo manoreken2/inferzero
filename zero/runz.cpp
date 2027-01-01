@@ -627,9 +627,20 @@ static int run_tp_spill_scan(const std::string& model, const EngineOptions& eo, 
                              bool scan_slots, bool spill_dry, std::vector<std::string> not_reached) {
   TpEngine tp(model, eo, gpus);
   Engine& e0 = tp.shard(0);
+  double gmax = 0.0, gmin = 1e30;
+  for (int r = 0; r < gpus; ++r) {
+    const double gb = tp.shard(r).gpu_bytes / 1073741824.0;
+    gmax = std::max(gmax, gb);
+    gmin = std::min(gmin, gb);
+  }
   printf("loaded: %d GPUs, %d layers, n_embd %d, vocab %d | GPU buffers %.2f GiB per GPU | W8 %s | chunk %d | ctx %d | load %.0f ms (GPU 0)\n",
-         gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), e0.gpu_bytes / 1073741824.0,
+         gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), gmax,
          e0.w8_resident ? "resident" : "just-in-time", e0.max_chunk, e0.ctx, e0.load_ms);
+  if (gmax - gmin > 0.05) {
+    printf("GPU buffers per shard:");
+    for (int r = 0; r < gpus; ++r) printf(" %d: %.2f", r, tp.shard(r).gpu_bytes / 1073741824.0);
+    printf(" GiB\n");
+  }
   zrt::spill_scan_phase = 1;
   if (spill_dry) printf("spill-scan: passes run (--spill-dry: not on a split model, its sums run between the kernels)\n");
   const int vmax = std::min(e0.hp.n_vocab, 50000);
@@ -719,9 +730,20 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   TpEngine tp(model, eo, gpus);
   Engine& e0 = tp.shard(0);
   Vocab vocab(e0.gguf());
+  double gmax = 0.0, gmin = 1e30;
+  for (int r = 0; r < gpus; ++r) {
+    const double gb = tp.shard(r).gpu_bytes / 1073741824.0;
+    gmax = std::max(gmax, gb);
+    gmin = std::min(gmin, gb);
+  }
   printf("loaded: %d GPUs, %d layers, n_embd %d, vocab %d | GPU buffers %.2f GiB per GPU | W8 %s | chunk %d | ctx %d | load %.0f ms (GPU 0)\n",
-         gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), e0.gpu_bytes / 1073741824.0,
+         gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), gmax,
          e0.w8_resident ? "resident" : "just-in-time", e0.max_chunk, e0.ctx, e0.load_ms);
+  if (gmax - gmin > 0.05) {
+    printf("GPU buffers per shard:");
+    for (int r = 0; r < gpus; ++r) printf(" %d: %.2f", r, tp.shard(r).gpu_bytes / 1073741824.0);
+    printf(" GiB\n");
+  }
   print_tp_block_bytes(tp, gpus);
   fflush(stdout);
   {  // (as one GPU's check: a line per GPU that does not fit; --must-fit exits with code 6 then)
@@ -1077,7 +1099,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   const uint64_t b0 = read_bytes();
   const auto [w0, n0] = syncs();
   const auto t1 = std::chrono::steady_clock::now();
-  if (eo.mtp && tp.mtp_drafting() && bench_pp <= 0) {
+  if ((eo.mtp || tp.shard(0).has_mtp) && tp.mtp_drafting() && bench_pp <= 0) {
     // Speculative decoding with GPU 0's MTP block, verified by one pass of every shard.
     std::vector<int> hist(prompt.begin(), prompt.end());
     const int nd = std::max(1, tp.shard(0).opt.mtp_drafts);  // (--mtp-drafts, or the count GPU 0 chose for the model)
@@ -1149,9 +1171,12 @@ int main(int argc, char** argv) {
     _Exit(gpufail::Other);
   };
   try {
-    return leave(run_main(argc, argv));
+    const int rc = run_main(argc, argv);
+    if (!tp_gave_up().load()) zrt::drain_all();  // (the engines' destructors have run: leave every GPU queue idle)
+    return leave(rc);
   } catch (const std::exception& e) {
     zlog::eprintf("error: %s\n", e.what());
+    if (!tp_gave_up().load()) zrt::drain_all();
     return leave(1);
   }
 }
@@ -2770,6 +2795,7 @@ static int run_main(int argc, char** argv) {
     // (the experts line and its host times after --bench-pp too, as after a text prompt: a MoE model's cache hits,
     //  reads and ARC_XCPU's times; the Researcher, #57, 2026-11-22)
     if (!eng.expert_stats().empty()) printf("%s\n", eng.expert_stats().c_str());
+    if (!eng.basalt_cache_stats().empty()) printf("%s\n", eng.basalt_cache_stats().c_str());
   } else {
     if (toks.empty()) { zlog::eprintf("no tokens\n"); return 1; }
     if (kl_decode && getenv("ARC_KL_SAVE")) {
@@ -3066,6 +3092,7 @@ static int run_main(int argc, char** argv) {
       print_step_waits(g_why0, (int)gen.size());
     }
     if (!eng.expert_stats().empty()) printf("%s\n", eng.expert_stats().c_str());
+    if (!eng.basalt_cache_stats().empty()) printf("%s\n", eng.basalt_cache_stats().c_str());
     {
       const double gb = (eng.rd_bytes - rb0) / 1e9;
       printf("weights read: %.0f MB per pass, %.1f GB/s%s (drafter weights not counted)\n",

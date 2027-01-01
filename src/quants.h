@@ -773,9 +773,75 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
 // quantizing it (each Q8_0 row stands alone), at a peak of ~1,024 x K floats instead of N x K (a vocab-sized output head
 // of 248,320 x 5,120 was 5.1 GB at once; the Researcher's review, 2026-11-21). row_bytes: the source's bytes a row
 inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {
+  const int64_t nb = (int64_t)N * (K / 32);
+  std::vector<uint8_t> out((size_t)nb * 34);
+  // (The float types read here are decoded and quantized in one pass per 32-value output block: the old path wrote
+  //  N x K floats and read them back, which was most of the model load's CPU time. The arithmetic is the same:
+  //  decode as dequant_row, then the same amax / d / inv / lrintf as quantize_rows_q8_0.)
+  if ((type == GGML_MXFP8 || type == GGML_BF16 || type == GGML_F16 || type == GGML_F32 ||
+       (type == GGML_MXFP8_BASALT && K % 128 == 0))) {
+    const int bpr = K / 32;
+    const bool basalt = type == GGML_MXFP8_BASALT;
+    const float* tab = basalt ? e4m3fn_zero_nan_table() : e4m3fn_table();
+    auto quant_block = [&](const float* v, uint8_t* blk) {
+      float amax = 0.0f;
+      for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(v[i]));
+      const float d = amax / 127.0f, inv = d > 0 ? 1.0f / d : 0.0f;
+      const uint16_t dh = f32_to_fp16(d);
+      memcpy(blk, &dh, 2);
+      for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t)(int8_t)std::lrintf(v[i] * inv);
+    };
+    if (basalt) {
+      // (one 128-value group -> its four 32-value Q8_0 blocks: 4 UE8M0 scales then 4 x 32 E4M3 codes)
+      const int64_t ng = (int64_t)N * (K / 128);
+#pragma omp parallel for schedule(static) if (ng > 1024)
+      for (int64_t g = 0; g < ng; ++g) {
+        const uint8_t* p = data + (size_t)g * 132;
+        for (int s = 0; s < 4; ++s) {
+          const uint8_t e = p[s];
+          const float sc = e == 0xFF ? 0.0f : e8m0_to_f32(e);
+          const uint8_t* qs = p + 4 + 32 * s;
+          float v[32];
+          for (int j = 0; j < 32; ++j) v[j] = tab[qs[j]] * sc;
+          quant_block(v, out.data() + ((size_t)g * 4 + s) * 34);
+        }
+      }
+    } else {
+#pragma omp parallel for schedule(static) if (nb > 4096)
+      for (int64_t b = 0; b < nb; ++b) {
+        const size_t row = (size_t)(b / bpr);
+        const int bi = (int)(b % bpr);
+        const uint8_t* p = data + row * row_bytes;
+        float v[32];
+        if (type == GGML_MXFP8) {
+          const uint8_t* q = p + (size_t)bi * 33;
+          const float sc = e8m0_to_f32(q[0]);
+          for (int j = 0; j < 32; ++j) v[j] = sc * tab[q[1 + j]];
+        } else if (type == GGML_BF16) {
+          const uint8_t* q = p + (size_t)bi * 64;
+          for (int j = 0; j < 32; ++j) {
+            uint16_t h;
+            memcpy(&h, q + 2 * j, 2);
+            v[j] = bf16_to_f32(h);
+          }
+        } else if (type == GGML_F16) {
+          const uint8_t* q = p + (size_t)bi * 64;
+          for (int j = 0; j < 32; ++j) {
+            uint16_t h;
+            memcpy(&h, q + 2 * j, 2);
+            v[j] = fp16_to_f32(h);
+          }
+        } else {  // GGML_F32
+          memcpy(v, p + (size_t)bi * 128, 128);
+        }
+        quant_block(v, out.data() + (size_t)b * 34);
+      }
+    }
+    return out;
+  }
   const int R = 1024;
-  std::vector<uint8_t> out;
-  out.reserve((size_t)N * (K / 32) * 34);
+  out.clear();
+  out.reserve((size_t)nb * 34);
   std::vector<float> f((size_t)std::min(N, R) * K);
   for (int n0 = 0; n0 < N; n0 += R) {
     const int n = std::min(R, N - n0);

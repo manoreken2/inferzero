@@ -19,8 +19,17 @@
 
  public:
   bool dsd_on() const { return hp.ds41 && dsd_; }
+  // (WP5: a sampled server request decodes without drafts; switch the drafter's taps, commits and draft work
+  //  off for that request so the loaded drafter does not tax the target's prompt/generation.  Logits are unchanged.)
+  bool dsd_runtime_enabled() const { return dsd_runtime_; }
+  void dsd_set_runtime(bool on) { dsd_runtime_ = on; }
   uint64_t dsd_drafted_ = 0, dsd_accepted_ = 0, dsd_steps_ = 0;
-  void dsd_stats_reset() { dsd_drafted_ = dsd_accepted_ = dsd_steps_ = 0; }
+  uint64_t dsd_policy_rounds_ = 0, dsd_policy_nodraft_ = 0;
+  void dsd_stats_reset() {
+    dsd_drafted_ = dsd_accepted_ = dsd_steps_ = 0;
+    dsd_policy_rounds_ = dsd_policy_nodraft_ = 0;
+    dsd_policy_reset();
+  }
 
  private:
   struct DsdLayer {
@@ -34,28 +43,54 @@
   };
   std::unique_ptr<GgufFile> dsd_f_;
   bool dsd_ = false;
+  // (4GPU: only GPU 0 owns the drafter weights, ring and head; the other shards only receive the draft IDs)
+  bool dsd_owner() const { return opt.tp_size <= 1 || opt.tp_rank == 0; }
   std::vector<DsdLayer> dsd_l_;
   std::vector<int> dsd_tl_;      // (the target layers whose residual means feed fc, in order)
   std::vector<int> dsd_tapidx_;  // (target layer -> tap index, -1 elsewhere)
   int dsd_B_ = 5, dsd_W_ = 128, dsd_R_ = 256, dsd_mask_ = 128799;
-  int dsd_QL_ = 1280, dsd_G_ = 8, dsd_OL_ = 1024;
+  int dsd_QL_ = 1280, dsd_G_ = 8, dsd_OL_ = 1024, dsd_F_ = 2304;
+  int dsd_keep_ = 32;         // (routed experts kept a stage; ARC_DSD_KEEP, 128 = the whole drafter)
+  size_t dsd_weight_bytes_ = 0;
+  bool dsd_policy_on_ = true, dsd_policy_timed_ = true;
+  double dsd_policy_margin_ = 0.05;
+  DsdDraftPolicy dsd_policy_;
+  void dsd_policy_reset() {
+    dsd_policy_ = DsdDraftPolicy(std::clamp(dsd_B_, 1, 5) + 1, dsd_policy_margin_, dsd_policy_timed_, 1.0, true);
+    dsd_round_active_ = false;
+    dsd_round_drafted_ = false;
+    dsd_round_t_ = 1;
+    dsd_round_chance_.clear();
+  }
+  bool dsd_runtime_ = true;
+  bool dsd_round_active_ = false, dsd_round_drafted_ = false;
+  int dsd_round_t_ = 1;
+  std::vector<float> dsd_round_chance_;
+  std::chrono::steady_clock::time_point dsd_round_t0_;
   double dsd_base0_ = 10000.0;
   int dsd_cn_ = 0;            // (the context positions already committed to the ring: 0 .. dsd_cn_ - 1)
   int dsd_nloc_ = 0;          // (this shard's output head rows: n_logits())
   // weights / host tensors
   GpuWeight dsd_fc_;
-  cl_mem dsd_enc_onorm_ = nullptr, dsd_onorm_ = nullptr, dsd_w2_ = nullptr;  // (w2: this shard's BF16 rows)
-  std::vector<float> dsd_conf_h_;  // (conf_proj: E hidden | R markov, host)
+  GpuWeight dsd_head_;  // (owner's full-vocabulary head for the drafter; not the target's vocabulary slice)
+  cl_mem dsd_enc_onorm_ = nullptr, dsd_onorm_ = nullptr, dsd_w2_ = nullptr;  // (owner: full BF16 markov_w2)
+  std::vector<float> dsd_conf_h_;  // (conf_proj: E hidden | R markov, host fallback)
   const GgufTensor* dsd_w1_ = nullptr;  // (markov_w1 in the drafter's mapping: R BF16 values a token)
   size_t dsd_w1_rb_ = 0;
+  bool dsd_gpu_head_ = true;  // (ARC_DSD_GPU_HEAD=0: the old host Markov/confidence/argmax chain, for comparison)
+  cl_mem dsd_w1_g_ = nullptr, dsd_conf_g_ = nullptr;  // (w1 full BF16 table and conf weights on the GPU)
   // buffers
   cl_mem dsd_tap_ = nullptr, dsd_tapcat_ = nullptr, dsd_mainx_ = nullptr, dsd_ring_ = nullptr;
   std::vector<cl_mem> dsd_tapsub_;  // (each tap's [W][E] f32 region of dsd_tap_)
   cl_mem dsd_x_ = nullptr, dsd_mixA_ = nullptr, dsd_mixF_ = nullptr, dsd_qa_ = nullptr, dsd_q_ = nullptr,
          dsd_kv_ = nullptr, dsd_kvh_ = nullptr, dsd_att_ = nullptr, dsd_oa_ = nullptr, dsd_ff_ = nullptr,
          dsd_hidden_ = nullptr, dsd_rt_ = nullptr, dsd_markov_g_ = nullptr, dsd_bias_g_ = nullptr,
-         dsd_logits_ = nullptr;
+         dsd_logits_ = nullptr, dsd_conf_out_g_ = nullptr, dsd_arg_id_g_ = nullptr, dsd_arg_val_g_ = nullptr,
+         dsd_tok_g_ = nullptr, dsd_row_g_ = nullptr;
   std::vector<float> dsd_logits_h_, dsd_hidden_h_, dsd_markov_h_, dsd_bias_h_;
+  // (WP6: the mask rows are uploaded once, the anchor row and RoPE table use reused host staging)
+  bool dsd_mask_ready_ = false;
+  std::vector<float> dsd_x_anchor_h_, dsd_x_mask_h_, dsd_row_h_, dsd_rope_h_;
   // taps / verification
   bool dsd_pend_ = false;  // (a normal forward chunk's taps await dsd_commit_forward at its end)
   int dsd_pend_T_ = 0;
@@ -67,21 +102,22 @@
     Engine& e;
     int n_expert, n_expert_used, n_ff_exp, n_ff_shexp, n_ff_exp_pad;
     float eps, wscale, clamp;
-    bool tp_off;
+    bool tp_off, basalt;
     std::unique_ptr<XCache> xc;
     DsdScope(Engine& en)
         : e(en), n_expert(en.hp.n_expert), n_expert_used(en.hp.n_expert_used), n_ff_exp(en.hp.n_ff_exp),
           n_ff_shexp(en.hp.n_ff_shexp), n_ff_exp_pad(en.hp.n_ff_exp_pad), eps(en.hp.eps), wscale(en.ds_.wscale),
-          clamp(en.ds_.clamp), tp_off(en.tp_moe_off_), xc(std::move(en.xc_)) {
-      e.hp.n_expert = 128;
+          clamp(en.ds_.clamp), tp_off(en.tp_moe_off_), basalt(en.hp.basalt), xc(std::move(en.xc_)) {
+      e.hp.n_expert = e.dsd_keep_;
       e.hp.n_expert_used = 3;
-      e.hp.n_ff_exp = 2304;
-      e.hp.n_ff_shexp = 2304;
-      e.hp.n_ff_exp_pad = 2304;
+      e.hp.n_ff_exp = e.dsd_F_;
+      e.hp.n_ff_shexp = e.dsd_F_;
+      e.hp.n_ff_exp_pad = e.dsd_F_;
       e.hp.eps = 1e-20f;
       e.ds_.wscale = 1.5f;
       e.ds_.clamp = 10.0f;
       e.tp_moe_off_ = true;
+      e.hp.basalt = false;  // (the drafter's own Q8 routed experts, not the target's .basalt STQ blobs)
     }
     ~DsdScope() {
       e.hp.n_expert = n_expert;
@@ -93,6 +129,7 @@
       e.ds_.wscale = wscale;
       e.ds_.clamp = clamp;
       e.tp_moe_off_ = tp_off;
+      e.hp.basalt = basalt;
       e.xc_ = std::move(xc);
     }
     DsdScope(const DsdScope&) = delete;
@@ -100,7 +137,7 @@
   };
 
   void dsd_alloc() {
-    if (!dsd_on() || dsd_x_) return;
+    if (!dsd_on() || !dsd_owner() || dsd_x_) return;
     const int E = hp.n_embd, D = hp.head_dim, H = hp.n_head;
     const int nt = (int)dsd_tl_.size(), nl = (int)dsd_l_.size();
     const int maxB = std::max(dsd_B_, 16);
@@ -145,28 +182,40 @@
     dsd_markov_g_ = buf((size_t)dsd_R_ * 4);
     dsd_bias_g_ = buf((size_t)dsd_nloc_ * 4);
     dsd_logits_ = buf((size_t)16 * dsd_nloc_ * 4);
+    dsd_conf_out_g_ = buf(16 * 4);
+    dsd_arg_id_g_ = buf(16 * 4);
+    dsd_arg_val_g_ = buf(16 * 4);
+    dsd_tok_g_ = buf(4);
+    dsd_row_g_ = buf((size_t)E * 4);
     dsd_logits_h_.assign((size_t)16 * dsd_nloc_, 0.0f);
     dsd_hidden_h_.assign((size_t)16 * E, 0.0f);
     dsd_markov_h_.assign((size_t)dsd_R_, 0.0f);
     dsd_bias_h_.assign((size_t)dsd_nloc_, 0.0f);
+    dsd_x_anchor_h_.resize((size_t)hp.hc_n * E);
+    dsd_row_h_.resize((size_t)E);
+    dsd_rope_h_.resize((size_t)dsd_B_ * hp.n_rot);
+    dsd_x_mask_h_.clear();
+    dsd_mask_ready_ = false;
     if (!ds_mixp_) ds_mixp_ = buf((size_t)max_chunk * 16 * (ds_.MIX + 1) * 4);
   }
 
-  size_t dsd_ring_bytes() const { return dsd_ ? (size_t)dsd_l_.size() * dsd_W_ * hp.head_dim * 4 : 0; }
+  size_t dsd_ring_bytes() const {
+    return dsd_ && dsd_owner() ? (size_t)dsd_l_.size() * dsd_W_ * hp.head_dim * 4 : 0;
+  }
   template <class S>
   void dsd_snap_save(S& s) {
-    if (!dsd_) return;
+    if (!dsd_ || !dsd_owner()) return;
     s.dsd_ring = read_buf(dsd_ring_, dsd_ring_bytes());
     s.dsd_cn = dsd_cn_;
   }
   template <class S>
   void dsd_snap_load(S& s) {
-    if (!dsd_ || s.dsd_ring.size() != dsd_ring_bytes()) return;
+    if (!dsd_ || !dsd_owner() || s.dsd_ring.size() != dsd_ring_bytes()) return;
     write_buf(dsd_ring_, s.dsd_ring);
     dsd_cn_ = s.dsd_cn;
   }
   void dsd_reset() {
-    if (!dsd_on()) return;
+    if (!dsd_on() || !dsd_owner()) return;
     if (dsd_ring_) fill(dsd_ring_, dsd_ring_bytes());
     dsd_cn_ = 0;
     dsd_pend_ = false;
@@ -174,13 +223,15 @@
     dsd_verify_pending_ = false;
     dsd_verify_nd_ = 0;
     dsd_verify_pos0_ = 0;
+    dsd_policy_reset();
   }
 
   // (cos, sin) of positions p0 .. p0 + n - 1 for the drafter's plain rope (theta 10000), row stride R floats
   // ((R / 2) float2 a row), into dsd_rt_ (ds_rt_[0] is pointed at it while the drafter runs).
   void dsd_upload_rope_table(int p0, int n) {
     const int R = hp.n_rot;
-    std::vector<float> tab((size_t)n * R);
+    if ((int)dsd_rope_h_.size() < n * R) dsd_rope_h_.resize((size_t)n * R);
+    float* tab = dsd_rope_h_.data();
     double f[32];
     for (int i = 0; i < R / 2; ++i) f[i] = std::pow(dsd_base0_, -2.0 * i / R);
     for (int r = 0; r < n; ++r) {
@@ -191,14 +242,14 @@
       }
     }
     if (dsd_rt_ && n > 0)
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_rt_, CL_TRUE, 0, tab.size() * 4, tab.data(), 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_rt_, CL_TRUE, 0, (size_t)n * R * 4, tab, 0, nullptr, nullptr));
   }
 
   // Target layer il's taps (after Engram, before the HC mix): the last min(T, W) rows of a normal forward chunk
   // (rows 0 .. n - 1 of the tap buffer, committed at the chunk's end), or all T rows of a verification pass (rows
   // 0 .. T - 1; verify_done commits the accepted + anchor rows).
   void dsd_tap_hook(int il, int T) {
-    if (!dsd_on() || T <= 0 || il < 0 || il >= (int)dsd_tapidx_.size()) return;
+    if (!dsd_on() || !dsd_owner() || !dsd_runtime_ || T <= 0 || il < 0 || il >= (int)dsd_tapidx_.size()) return;
     const int j = dsd_tapidx_[il];
     if (j < 0) return;
     int n, row_off;
@@ -228,7 +279,7 @@
   }
 
   void dsd_commit_forward(int pos_after) {
-    if (!dsd_on()) return;
+    if (!dsd_on() || !dsd_owner() || !dsd_runtime_) return;
     if (!dsd_pend_) return;
     const int T = dsd_pend_T_, n = std::min(T, dsd_W_), p0 = pos_after - n;
     dsd_pend_ = false;
@@ -239,7 +290,7 @@
   // Commit rows 0 .. n - 1 of the tap buffers (positions p0 .. p0 + n - 1) to the drafter's context ring: the
   // taps concatenated, fc, enc.output_norm, each layer's attn_kv -> kv norm + RoPE -> the ring slot p % W.
   void dsd_commit_rows(int p0, int n) {
-    if (!dsd_on() || n <= 0) return;
+    if (!dsd_on() || !dsd_owner() || n <= 0) return;
     const int E = hp.n_embd, D = hp.head_dim, nt = (int)dsd_tl_.size(), nl = (int)dsd_l_.size();
     DsdScope env(*this);
     struct RtScope {
@@ -285,24 +336,65 @@
   // verify_done for the drafter: keep the accepted positions' target state, commit the accepted + anchor taps
   // (rows 0 .. accepted of the verification pass) to the ring, and start the next position after them.
   void dsd_verify_done(int accepted) {
+    if (!dsd_on()) return;
     if (!dsd_verify_pending_) throw std::logic_error("DSpark: verify_done without a verification pass");
     const int nd = dsd_verify_nd_, P0 = dsd_verify_pos0_;
     const int a = std::clamp(accepted, 0, nd);
+    const bool own = dsd_owner();
+    if (own && dsd_policy_on_ && dsd_round_active_) {
+      const double round_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dsd_round_t0_).count();
+      const int t = std::clamp(dsd_round_t_, 1, dsd_policy_.max_t());
+      const bool drafted = dsd_round_drafted_;
+      const float* chance = drafted && t > 1 && (int)dsd_round_chance_.size() >= t - 1 ? dsd_round_chance_.data() : nullptr;
+      dsd_policy_.observe_round(drafted, drafted, t, a + 1, round_ms);
+      dsd_policy_.observe_window(chance, drafted ? t : 1, drafted && t > 1 ? std::min(a, t - 1) : 0, round_ms);
+      if (drafted && t > 1)
+        ++dsd_policy_rounds_;
+      else if (!drafted)
+        ++dsd_policy_nodraft_;
+      dsd_round_active_ = false;
+    }
+    // (all shards roll back the target state and advance pos; only the owner keeps the drafter's ring and stats)
     if (a < nd) ds_spec_rollback(a);
     pos = P0 + a + 1;
-    dsd_commit_rows(P0, a + 1);
-    dsd_steps_++;
-    dsd_drafted_ += (uint64_t)nd;
-    dsd_accepted_ += (uint64_t)a;
+    if (own) {
+      dsd_commit_rows(P0, a + 1);
+      dsd_steps_++;
+      dsd_drafted_ += (uint64_t)nd;
+      dsd_accepted_ += (uint64_t)a;
+    }
     dsd_verify_pending_ = false;
     last_drafts_.clear();
   }
 
   std::vector<int> dsd_draft(int tok, int max_drafts) {
+    if (!dsd_on()) return {};
+    const bool own = dsd_owner();
+    std::vector<int> drafts = own ? dsd_draft_owner(tok, max_drafts) : std::vector<int>();
+    if (tp_on() && tp_ && opt.tp_size > 1) dsd_broadcast(own, drafts);
+    return drafts;
+  }
+
+  std::vector<int> dsd_draft_owner(int tok, int max_drafts) {
     std::vector<int> drafts;
-    if (!dsd_on() || max_drafts <= 0 || tok < 0 || tok >= hp.n_vocab || pos < 0 || pos + 1 >= ctx) return drafts;
-    int B = std::min({dsd_B_, max_drafts, ctx - pos - 1});
-    if (B <= 0) return drafts;
+    if (!dsd_on() || !dsd_owner() || !dsd_runtime_ || max_drafts <= 0 || tok < 0 || tok >= hp.n_vocab ||
+        pos < 0 || pos + 1 >= ctx)
+      return drafts;
+    // (the block always runs full dsd_B_ rows, as Basalt's kT: only the number of head rows read is limited)
+    const int n_out = std::min({dsd_B_, max_drafts, ctx - pos - 1});
+    if (n_out <= 0) return drafts;
+    const int B = dsd_B_;
+    const bool use_policy = dsd_policy_on_;
+    if (use_policy) {
+      dsd_round_active_ = true;
+      dsd_round_drafted_ = false;
+      dsd_round_t_ = 1;
+      dsd_round_chance_.clear();
+      dsd_round_t0_ = std::chrono::steady_clock::now();
+      if (!dsd_policy_.draft_next()) return drafts;
+      dsd_round_drafted_ = true;
+    }
     const int E = hp.n_embd, D = hp.head_dim, H = hp.n_head, HC = hp.hc_n;
     const int G = dsd_G_, OL = dsd_OL_, QL = dsd_QL_, GK = H / G * D;
     const int Mp = 16;
@@ -322,17 +414,36 @@
         e.cur_T_ = T;
       }
     } xs(*this, dsd_x_, B);
-    // block rows: token 0 = the anchor, 1 .. B - 1 = the mask token, each as HC copies of the target's token embedding
+    // block rows: token 0 = the anchor, 1 .. B - 1 = the mask token, each as HC copies of the target's token embedding.
+    // (WP6: the mask rows are constant, uploaded once; each draft uploads only the changing anchor row)
     const size_t rowb = tok_embd_->nbytes / hp.n_vocab;
-    std::vector<float> host((size_t)B * HC * E), row(E);
-    for (int t = 0; t < B; ++t) {
-      const int id = t == 0 ? tok : dsd_mask_;
-      if (id < 0 || id >= hp.n_vocab) throw std::runtime_error("DSpark: mask token out of the vocabulary");
-      dequant_row(tok_embd_->type, tok_embd_->data + (size_t)id * rowb, E, row.data());
-      for (int c = 0; c < HC; ++c)
-        std::copy(row.begin(), row.end(), host.begin() + ((size_t)t * HC + c) * E);
+    const size_t anchor_n = (size_t)HC * E;
+    if (dsd_x_anchor_h_.size() != anchor_n) dsd_x_anchor_h_.resize(anchor_n);
+    if (dsd_row_h_.size() != (size_t)E) dsd_row_h_.resize((size_t)E);
+    if (!dsd_mask_ready_) {
+      if (dsd_B_ > 1) {
+        if (dsd_mask_ < 0 || dsd_mask_ >= hp.n_vocab) throw std::runtime_error("DSpark: mask token out of the vocabulary");
+        dsd_x_mask_h_.resize((size_t)(dsd_B_ - 1) * anchor_n);
+        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)dsd_mask_ * rowb, E, dsd_row_h_.data());
+        for (int t = 1; t < dsd_B_; ++t)
+          for (int c = 0; c < HC; ++c)
+            std::copy(dsd_row_h_.begin(), dsd_row_h_.end(), dsd_x_mask_h_.begin() + ((size_t)(t - 1) * HC + c) * E);
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_x_, CL_TRUE, anchor_n * 4, dsd_x_mask_h_.size() * 4,
+                                      dsd_x_mask_h_.data(), 0, nullptr, nullptr));
+      }
+      dsd_mask_ready_ = true;
     }
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_x_, CL_TRUE, 0, host.size() * 4, host.data(), 0, nullptr, nullptr));
+    dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tok * rowb, E, dsd_row_h_.data());
+    // (upload the anchor once; the GPU replicates it into the HC streams of block row 0)
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_row_g_, CL_TRUE, 0, (size_t)E * 4, dsd_row_h_.data(), 0, nullptr,
+                                  nullptr));
+    {
+      cl_kernel k = kernel("ops", "", "dsd_fill_anchor");
+      int EE = E;
+      set_args(k, 0, dsd_x_, dsd_row_g_, EE);
+      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)HC}, lws[2] = {256, 1};
+      run("dsd_fill_anchor", k, 2, gws, lws);
+    }
     dsd_upload_rope_table(pos, B);
     for (int il = 0; il < (int)dsd_l_.size(); ++il) {
       DsdLayer& L = dsd_l_[il];
@@ -359,9 +470,11 @@
       linear("dsd_out_b", L.out_b, Mp, dsd_ff_, E, 0, 0, true);
       ds_expand(dsd_ff_, dsd_mixA_, B);
       ds_mix(L.hc_fn[1], L.hc_base[1], L.hc_scale[1], B, dsd_mixF_);
-      ds_collapse(dsd_mixA_, 0, L.ffn_norm, 0, B, Mp);
-      layer_moe(L.moe, B, Mp);
-      ds_expand(hco_, dsd_mixF_, B);
+      // (the last stage's rows >= n_out feed only the unused output rows of the head; skip their FFN/MoE work)
+      const int live = il == (int)dsd_l_.size() - 1 ? n_out : B;
+      ds_collapse(dsd_mixA_, 0, L.ffn_norm, 0, live, Mp);
+      layer_moe(L.moe, live, Mp);
+      ds_expand(hco_, dsd_mixF_, live);
     }
     {
       cl_kernel k = kernel("ops", "", "dsd_collapse_raw");
@@ -370,42 +483,97 @@
       size_t gws[2] = {256, (size_t)B}, lws[2] = {256, 1};
       run("dsd_collapse_raw", k, 2, gws, lws);
     }
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_hidden_, CL_TRUE, 0, (size_t)B * E * 4, dsd_hidden_h_.data(), 0,
-                                 nullptr, nullptr));
+    if (!dsd_gpu_head_)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_hidden_, CL_TRUE, 0, (size_t)B * E * 4, dsd_hidden_h_.data(), 0,
+                                   nullptr, nullptr));
     rmsnorm_quant(dsd_hidden_, 0, dsd_onorm_, E, Mp, B, 1);
     const int nloc = dsd_nloc_;
-    linear("dsd_base", lm_head_, Mp, dsd_logits_, nloc, 0, 0, true);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_logits_, CL_TRUE, 0, (size_t)B * nloc * 4, dsd_logits_h_.data(), 0,
-                                 nullptr, nullptr));
+    linear("dsd_base", dsd_head_, Mp, dsd_logits_, nloc, 0, 0, true);
     int prev = tok;
-    std::vector<float> markov(dsd_R_);
-    for (int i = 0; i < B; ++i) {
-      dequant_row(dsd_w1_->type, dsd_w1_->data + (size_t)prev * dsd_w1_rb_, dsd_R_, markov.data());
-      const float* hid = &dsd_hidden_h_[(size_t)i * E];
-      double dot = 0.0;
-      for (int j = 0; j < E; ++j) dot += (double)dsd_conf_h_[j] * (double)hid[j];
-      for (int j = 0; j < dsd_R_; ++j) dot += (double)dsd_conf_h_[E + j] * (double)markov[j];
-      const float conf = (float)(1.0 / (1.0 + std::exp(-dot)));
-      if (opt.mtp_min_p > 0.0f && conf < opt.mtp_min_p) break;
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_markov_g_, CL_TRUE, 0, (size_t)dsd_R_ * 4, markov.data(), 0, nullptr,
-                                    nullptr));
-      gemm::F32In a;
-      a.in = dsd_markov_g_, a.ld_in = dsd_R_, a.K = dsd_R_, a.w = dsd_w2_, a.wtype = (int)GGML_BF16, a.N = nloc,
-      a.C = dsd_bias_g_, a.ldc = nloc, a.T = 1, a.Mp = 1, a.tiles_from = INT_MAX;
-      linear_f32("dsd_markov", a);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_bias_g_, CL_TRUE, 0, (size_t)nloc * 4, dsd_bias_h_.data(), 0,
-                                    nullptr, nullptr));
-      const float* base = &dsd_logits_h_[(size_t)i * nloc];
-      int local_id = 0;
-      float local_max = -INFINITY;
-      for (int j = 0; j < nloc; ++j) {
-        const float v = base[j] + dsd_bias_h_[j];
-        if (v > local_max) local_max = v, local_id = j;
+    std::vector<float> confs;
+    confs.reserve(n_out);
+    if (dsd_gpu_head_) {
+      // (WP2: Markov row, confidence and argmax stay on the GPU; the Markov chain runs over the rows on the device
+      //  and only the draft IDs and confidences come back once, with no host sync per draft row)
+      cl_kernel kg = kernel("ops", "", "dsd_markov_gather");
+      cl_kernel ka = kernel("ops", "", "dsd_argmax_bias");
+      const int tk0 = prev;
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_tok_g_, CL_TRUE, 0, 4, &tk0, 0, nullptr, nullptr));
+      for (int i = 0; i < n_out; ++i) {
+        int RR = dsd_R_, EE = E, rw = i;
+        set_args(kg, 0, dsd_w1_g_, dsd_tok_g_, RR, EE, dsd_conf_g_, dsd_hidden_, rw, dsd_markov_g_, dsd_conf_out_g_,
+                 i);
+        size_t g1 = 256, l1 = 256;
+        run("dsd_conf", kg, 1, &g1, &l1);
+        gemm::F32In a;
+        a.in = dsd_markov_g_, a.ld_in = dsd_R_, a.K = dsd_R_, a.w = dsd_w2_, a.wtype = (int)GGML_BF16, a.N = nloc,
+        a.C = dsd_bias_g_, a.ldc = nloc, a.T = 1, a.Mp = 1, a.tiles_from = INT_MAX;
+        linear_f32("dsd_markov", a);
+        int rarg = i, NL = nloc;
+        set_args(ka, 0, dsd_logits_, rarg, NL, dsd_bias_g_, dsd_arg_id_g_, i, dsd_tok_g_, dsd_arg_val_g_, i);
+        run("dsd_argmax", ka, 1, &g1, &l1);
       }
-      const int d = tp_on() ? mtp_global_argmax(local_max, local_id, false) : local_id;
-      if (d < 0 || d >= hp.n_vocab) break;
-      drafts.push_back(d);
-      prev = d;
+      std::vector<int> ids_h((size_t)n_out, 0);
+      std::vector<float> confs_h((size_t)n_out, 0.0f);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_arg_id_g_, CL_TRUE, 0, (size_t)n_out * 4, ids_h.data(), 0, nullptr,
+                                   nullptr));
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_conf_out_g_, CL_TRUE, 0, (size_t)n_out * 4, confs_h.data(), 0,
+                                   nullptr, nullptr));
+      for (int i = 0; i < n_out; ++i) {
+        const float conf = confs_h[(size_t)i];
+        if (opt.mtp_min_p > 0.0f && conf < opt.mtp_min_p) break;
+        const int d = ids_h[(size_t)i];  // (owner has the full vocabulary; no per-draft TP argmax)
+        if (d < 0 || d >= hp.n_vocab) break;
+        drafts.push_back(d);
+        confs.push_back(conf);
+      }
+    } else {
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_logits_, CL_TRUE, 0, (size_t)B * nloc * 4, dsd_logits_h_.data(), 0,
+                                   nullptr, nullptr));
+      std::vector<float> markov(dsd_R_);
+      for (int i = 0; i < n_out; ++i) {
+        dequant_row(dsd_w1_->type, dsd_w1_->data + (size_t)prev * dsd_w1_rb_, dsd_R_, markov.data());
+        const float* hid = &dsd_hidden_h_[(size_t)i * E];
+        double dot = 0.0;
+        for (int j = 0; j < E; ++j) dot += (double)dsd_conf_h_[j] * (double)hid[j];
+        for (int j = 0; j < dsd_R_; ++j) dot += (double)dsd_conf_h_[E + j] * (double)markov[j];
+        const float conf = (float)(1.0 / (1.0 + std::exp(-dot)));
+        if (opt.mtp_min_p > 0.0f && conf < opt.mtp_min_p) break;
+        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_markov_g_, CL_TRUE, 0, (size_t)dsd_R_ * 4, markov.data(), 0, nullptr,
+                                      nullptr));
+        gemm::F32In a;
+        a.in = dsd_markov_g_, a.ld_in = dsd_R_, a.K = dsd_R_, a.w = dsd_w2_, a.wtype = (int)GGML_BF16, a.N = nloc,
+        a.C = dsd_bias_g_, a.ldc = nloc, a.T = 1, a.Mp = 1, a.tiles_from = INT_MAX;
+        linear_f32("dsd_markov", a);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_bias_g_, CL_TRUE, 0, (size_t)nloc * 4, dsd_bias_h_.data(), 0,
+                                      nullptr, nullptr));
+        const float* base = &dsd_logits_h_[(size_t)i * nloc];
+        int local_id = 0;
+        float local_max = -INFINITY;
+        for (int j = 0; j < nloc; ++j) {
+          const float v = base[j] + dsd_bias_h_[j];
+          if (v > local_max) local_max = v, local_id = j;
+        }
+        const int d = local_id;  // (owner has the full vocabulary; no per-draft TP argmax)
+        if (d < 0 || d >= hp.n_vocab) break;
+        drafts.push_back(d);
+        confs.push_back(conf);
+        prev = d;
+      }
+    }
+    if (use_policy) {
+      const int n = (int)drafts.size();
+      const int t = n > 0 ? std::min(dsd_policy_.window(confs.data(), n), n + 1) : 1;
+      if (t <= 1) {
+        drafts.clear();
+        confs.clear();
+        dsd_round_t_ = 1;
+      } else {
+        drafts.resize((size_t)(t - 1));
+        confs.resize((size_t)(t - 1));
+        dsd_round_t_ = t;
+      }
+      dsd_round_chance_ = std::move(confs);
     }
     return drafts;
   }
@@ -437,13 +605,22 @@
     const auto* cs = d.get_floats("dflash.swiglu_clamp_shexp");
     const auto* cr = d.get_ints("dflash.attention.compress_ratios");
     const auto* tl = d.get_ints("dflash.target_layers");
-    bool ok = nl == 3 && dE == E && dF == 2304 && dH == 64 && dHKV == 1 && dD == 512 && D == 512 && dRot == 64 &&
-              R == 64 && std::fabs(dBase - 10000.0) <= 1e-3 && std::fabs(dEps - 1e-20) <= 1e-25 && dQL == 1280 &&
-              dW == 128 && dNE == 128 && dNU == 3 && dFExp == 2304 && dSh == 1 && std::fabs(dWs - 1.5) <= 1e-6 &&
-              wnorm && gating == 4 && dHC == 4 && hp.hc_n == 4 && dIt == 20 && std::fabs(dHcEps - 1e-6) <= 1e-12 &&
-              spass && dG == 8 && dOL == 1024 && dBS == 5 && sfa && hconf && dMask >= 0 && dMask < hp.n_vocab &&
+    const bool tiny = getenv("ARC_DSD_TINY") && atoi(getenv("ARC_DSD_TINY")) != 0;
+    bool ok = nl == 3 && dE == E && dD == 512 && D == 512 && dRot == 64 && R == 64 &&
+              std::fabs(dBase - 10000.0) <= 1e-3 && std::fabs(dEps - 1e-20) <= 1e-25 && dNU == 3 && dSh == 1 &&
+              std::fabs(dWs - 1.5) <= 1e-6 && wnorm && gating == 4 && dHC == 4 && hp.hc_n == 4 && dIt == 20 &&
+              std::fabs(dHcEps - 1e-6) <= 1e-12 && spass && dBS == 5 && sfa && hconf && dMask >= 0 && dMask < hp.n_vocab &&
               ce && cs && (int)ce->size() >= nl && (int)cs->size() >= nl && cr && (int)cr->size() >= nl && tl && !tl->empty() &&
-              tl->size() <= 4 && E % 256 == 0 && H % dG == 0;
+              tl->size() <= 4 && E % 256 == 0 && dG > 0 && H % dG == 0 && dF > 0;
+    if (ok && tiny) {
+      // (ARC_DSD_TINY=1: a small synthetic DSpark drafter from make_tiny_deepseek41 --dspark, same kernels and
+      //  block shape, small widths; the real model's exact shape check stays the default)
+      ok = dF == dFExp && dF % 256 == 0 && dH == H && dHKV == 1 && dQL > 0 && dQL % 256 == 0 && dW > 0 && dNE > 0 &&
+           dOL > 0 && (dG * dOL) % 256 == 0;
+    } else if (ok) {
+      ok = dF == 2304 && dH == 64 && dHKV == 1 && dQL == 1280 && dW == 128 && dNE == 128 && dFExp == 2304 &&
+           dG == 8 && dOL == 1024;
+    }
     if (ok) {
       for (int i = 0; i < nl; ++i) {
         ok = ok && std::fabs((*ce)[i] - 10.0) <= 1e-6 && std::fabs((*cs)[i] - 10.0) <= 1e-6 && (*cr)[i] == 0;
@@ -463,6 +640,7 @@
     dsd_G_ = dG;
     dsd_OL_ = dOL;
     dsd_base0_ = dBase;
+    dsd_F_ = dF;
     dsd_tl_.clear();
     dsd_tapidx_.assign(hp.n_layer, -1);
     for (int64_t v : *tl) {
@@ -472,6 +650,12 @@
       dsd_tl_.push_back((int)v);
     }
     const int nt = (int)dsd_tl_.size();
+    if (!dsd_owner()) {
+      // (4GPU: only GPU 0 loads the drafter; the other shards just know DSpark is active and receive draft IDs)
+      has_mtp = true;
+      dsd_ = true;
+      return;
+    }
 
     auto load_vec = [&](const std::string& name, int n) -> cl_mem {
       const GgufTensor& t = d.get(name);
@@ -499,6 +683,26 @@
     dsd_fc_ = load_w("fc.weight", E, nt * E);
     dsd_enc_onorm_ = load_vec("enc.output_norm.weight", E);
     dsd_onorm_ = load_vec("output_norm.weight", E);
+    if (opt.tp_size <= 1 && lm_head_.N == hp.n_vocab) {
+      dsd_head_ = lm_head_;  // (one GPU: the target's head already holds every vocabulary row)
+    } else {
+      const GgufTensor& lt = f_.find("output.weight") ? f_.get("output.weight") : *tok_embd_;
+      if (lt.dims.size() < 2 || (int)lt.dims[0] != E || (int)lt.dims[1] != hp.n_vocab)
+        throw std::runtime_error("DSpark: the output head does not match the drafter's vocabulary");
+      const int V = hp.n_vocab;
+      dsd_head_.N = V;
+      dsd_head_.K = E;
+      const uint32_t ht = lt.type;
+      if (ht == GGML_F32 || ht == GGML_F16 || ht == GGML_BF16 || ht == GGML_MXFP8 || ht == GGML_MXFP8_BASALT) {
+        auto q8 = requant_rows_q8_0(ht, lt.data, lt.nbytes / (size_t)V, V, E);
+        dsd_head_.type = GGML_Q8_0;
+        dsd_head_.raw = upload_padded(GGML_Q8_0, q8.data(), q8.size());
+      } else {
+        dsd_head_.type = ht;
+        dsd_head_.raw = upload_padded(ht, lt.data, lt.nbytes);
+      }
+      dsd_head_.host = up_host_;
+    }
     {
       const GgufTensor& cp = d.get("conf_proj.weight");
       if (cp.nelements() != (uint64_t)(E + dsd_R_))
@@ -506,6 +710,12 @@
       dsd_conf_h_.resize((size_t)E + dsd_R_);
       dequant_row(cp.type, cp.data, (int)dsd_conf_h_.size(), dsd_conf_h_.data());
     }
+    dsd_gpu_head_ = !getenv("ARC_DSD_GPU_HEAD") || atoi(getenv("ARC_DSD_GPU_HEAD")) != 0;
+    dsd_policy_on_ = !getenv("ARC_DSD_POLICY") || atoi(getenv("ARC_DSD_POLICY")) != 0;
+    dsd_policy_timed_ = !getenv("ARC_DSD_POLICY_TIMED") || atoi(getenv("ARC_DSD_POLICY_TIMED")) != 0;
+    dsd_policy_margin_ = getenv("ARC_DSD_POLICY_MARGIN") ? atof(getenv("ARC_DSD_POLICY_MARGIN")) : 0.05;
+    dsd_policy_reset();
+    if (dsd_gpu_head_) dsd_conf_g_ = buf(dsd_conf_h_.size() * 4, dsd_conf_h_.data());
     {
       const GgufTensor& w1 = d.get("markov_w1.weight");
       if (w1.type != GGML_BF16 || w1.dims.size() < 2 || w1.dims[0] != (uint64_t)dsd_R_ ||
@@ -513,29 +723,94 @@
         throw std::runtime_error("DSpark: unexpected tensor shape/type: markov_w1.weight");
       dsd_w1_ = &w1;
       dsd_w1_rb_ = (size_t)(w1.nbytes / w1.dims[1]);
+      if (dsd_gpu_head_) dsd_w1_g_ = buf(w1.nbytes, w1.data);
     }
     {
       const GgufTensor& w2 = d.get("markov_w2.weight");
       if (w2.type != GGML_BF16 || w2.dims.size() < 2 || w2.dims[0] != (uint64_t)dsd_R_ ||
           w2.dims[1] != (uint64_t)hp.n_vocab || w2.nbytes != w2.nelements() * 2)
         throw std::runtime_error("DSpark: unexpected tensor shape/type: markov_w2.weight");
-      const int nloc = lm_head_.N;
-      const int r0 = tp_on() ? (int)tpv_.first : 0, r1 = tp_on() ? (int)tpv_.second : hp.n_vocab;
+      const int nloc = hp.n_vocab;  // (owner runs the drafter's head on the full vocabulary)
       const size_t rb2 = (size_t)(w2.nbytes / w2.dims[1]);
-      if (nloc <= 0 || r1 - r0 != nloc || rb2 != (size_t)dsd_R_ * 2)
+      if (nloc <= 0 || rb2 != (size_t)dsd_R_ * 2)
         throw std::runtime_error("DSpark: markov_w2 does not match the output head's vocabulary rows");
-      std::vector<uint8_t> slice((size_t)nloc * rb2);
-      memcpy(slice.data(), w2.data + (size_t)r0 * rb2, slice.size());
-      dsd_w2_ = buf(slice.size(), slice.data());
+      dsd_w2_ = buf(w2.nbytes, w2.data);
       dsd_nloc_ = nloc;
     }
 
-    const int F = 2304, Fs = F * dSh, HC = 4, MIX = (2 + HC) * HC, GK = H / dG * D;
+    const int F = dF, Fs = F * dSh, HC = 4, MIX = (2 + HC) * HC, GK = H / dG * D;
+    // Kept routed experts, as Basalt's DeepSeek-V4.1 DSpark: a stage loads its selected experts in ascending order and
+    // runs the router over just those rows (the full router with the others' bias at -infinity is equivalent). A
+    // Basalt expert profile (ARC_DSD_RANKING) gives the rank; without one, the router bias orders the experts so the
+    // kept set is not simply the lowest index range.
+    dsd_keep_ = std::min(32, dNE);
+    if (const char* ks = getenv("ARC_DSD_KEEP")) {
+      const int v = atoi(ks);
+      if (v > 0) dsd_keep_ = std::clamp(v, 1, std::min(128, dNE));
+    }
+    struct DsdRank {
+      std::vector<std::pair<int, int>> pairs;
+      bool ok = false;
+    } rank;
+    if (const char* rp = getenv("ARC_DSD_RANKING"); rp && *rp) {
+      std::ifstream rf(rp, std::ios::binary);
+      uint32_t hdr[5] = {};
+      if (rf.read((char*)hdr, sizeof hdr) && hdr[1] == (uint32_t)nl && hdr[2] == (uint32_t)dNE &&
+          hdr[4] <= hdr[3] && hdr[4] <= (uint32_t)(nl * dNE)) {
+        std::vector<uint16_t> raw((size_t)hdr[4] * 2);
+        if (raw.empty() || rf.read((char*)raw.data(), (std::streamsize)(raw.size() * 2))) {
+          bool good = true;
+          std::vector<uint8_t> seen((size_t)nl * dNE, 0);
+          for (uint32_t i = 0; i < hdr[4]; ++i) {
+            const int l = raw[(size_t)i * 2], e = raw[(size_t)i * 2 + 1];
+            if (l < 0 || l >= nl || e < 0 || e >= dNE || seen[(size_t)l * dNE + e]) {
+              good = false;
+              break;
+            }
+            seen[(size_t)l * dNE + e] = 1;
+            rank.pairs.emplace_back(l, e);
+          }
+          rank.ok = good;
+        }
+      }
+      if (!rank.ok) LOG_WRN("DSpark: ARC_DSD_RANKING=%s is not a %dx%d expert profile; ordering by router bias\n", rp, nl, dNE);
+    }
+    std::vector<std::vector<int>> kept((size_t)nl);
+    for (int il = 0; il < nl; ++il) {
+      std::vector<uint8_t> used((size_t)dNE, 0);
+      if (rank.ok) {
+        for (const auto& [l, e] : rank.pairs)
+          if (l == il && !used[e] && (int)kept[il].size() < dsd_keep_) {
+            used[e] = 1;
+            kept[il].push_back(e);
+          }
+      }
+      if ((int)kept[il].size() < dsd_keep_) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const GgufTensor& b = d.get(p + "exp_probs_b.bias");
+        if (b.nelements() != (uint64_t)dNE) throw std::runtime_error("DSpark: unexpected tensor shape: " + b.name);
+        std::vector<float> bv((size_t)dNE);
+        dequant_row(b.type, b.data, dNE, bv.data());
+        std::vector<int> order((size_t)dNE);
+        for (int e = 0; e < dNE; ++e) order[(size_t)e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int c) {
+          return bv[(size_t)a] != bv[(size_t)c] ? bv[(size_t)a] > bv[(size_t)c] : a < c;
+        });
+        for (int e : order)
+          if (!used[e] && (int)kept[il].size() < dsd_keep_) {
+            used[e] = 1;
+            kept[il].push_back(e);
+          }
+      }
+      std::sort(kept[il].begin(), kept[il].end());
+    }
+    const size_t dsd_g0 = gpu_bytes;
     dsd_l_.clear();
     dsd_l_.resize(nl);
     for (int il = 0; il < nl; ++il) {
       DsdLayer& L = dsd_l_[il];
       const std::string p = "blk." + std::to_string(il) + ".";
+      const std::vector<int>& kp = kept[(size_t)il];
       L.q_a = load_w(p + "attn_q_a.weight", dQL, E);
       L.q_a_norm = load_vec(p + "attn_q_a_norm.weight", dQL);
       L.q_b = load_w(p + "attn_q_b.weight", H * D, dQL);
@@ -544,7 +819,14 @@
       L.sinks = load_vec(p + "attn_sinks.weight", H);
       L.attn_norm = load_vec(p + "attn_norm.weight", E);
       L.ffn_norm = load_vec(p + "ffn_norm.weight", E);
-      L.ebias = load_vec(p + "exp_probs_b.bias", dNE);
+      {
+        const GgufTensor& b = d.get(p + "exp_probs_b.bias");
+        if (b.nelements() != (uint64_t)dNE) throw std::runtime_error("DSpark: unexpected tensor shape: " + b.name);
+        std::vector<float> full((size_t)dNE), bv((size_t)kp.size());
+        dequant_row(b.type, b.data, dNE, full.data());
+        for (size_t i = 0; i < kp.size(); ++i) bv[i] = full[(size_t)kp[i]];
+        L.ebias = buf(bv.size() * 4, bv.data());
+      }
       {
         const GgufTensor& t = d.get(p + "attn_output_a.weight");
         if (t.dims.size() < 2 || (int)t.dims[0] != GK || (int)t.dims[1] != dG * dOL ||
@@ -579,13 +861,15 @@
       M.il = il;
       M.dsd = true;
       M.dsd_ebias = L.ebias;
-      const int NR = (dNE + 1 + 15) / 16 * 16;
+      const int NR = ((int)kp.size() + 1 + 15) / 16 * 16;
       {
         const GgufTensor& r = d.get(p + "ffn_gate_inp.weight");
-        if (r.dims.size() < 2 || (int)r.dims[0] != E || (int)r.dims[1] != dNE)
+        if (r.dims.size() < 2 || (int)r.dims[0] != E || (int)r.dims[1] != dNE || r.nbytes % (size_t)dNE)
           throw std::runtime_error("DSpark: unexpected tensor shape: " + r.name);
+        const size_t rb = (size_t)(r.nbytes / (size_t)dNE);
         std::vector<float> rv((size_t)NR * E, 0.0f);
-        dequant_row(r.type, r.data, dNE * E, rv.data());
+        for (size_t i = 0; i < kp.size(); ++i)
+          dequant_row(r.type, r.data + (size_t)kp[i] * rb, E, &rv[i * E]);
         M.router_bf16 = buf(rv.size() * 4, rv.data());
         M.router_w32 = true;
       }
@@ -600,16 +884,31 @@
         if (t.dims.size() != 3 || t.dims[2] != (uint64_t)dNE || t.nelements() != per * dNE ||
             K != (uint64_t)(i == 2 ? F : E) || N != (uint64_t)(i == 2 ? E : F) || !is_w8_type(t.type))
           throw std::runtime_error("DSpark: unexpected expert tensor: " + t.name);
+        if (t.nbytes % dNE) throw std::runtime_error("DSpark: unexpected expert tensor bytes: " + t.name);
+        const size_t one = (size_t)(t.nbytes / dNE);
         M.ex_type[i] = t.type;
-        M.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
+        if (kp.size() == (size_t)dNE) {
+          M.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
+        } else if (opt.dry) {
+          M.ex_q[i] = upload_padded(t.type, nullptr, one * kp.size());
+        } else {
+          std::vector<uint8_t> sub(one * kp.size());
+          for (size_t j = 0; j < kp.size(); ++j)
+            memcpy(sub.data() + j * one, t.data + (size_t)kp[j] * one, one);
+          M.ex_q[i] = upload_padded(t.type, sub.data(), sub.size());
+        }
       }
       clFinish(cl_.queue);
     }
+    dsd_weight_bytes_ = gpu_bytes - dsd_g0;
     has_mtp = true;
     dsd_ = true;
     clFinish(cl_.queue);
+    const bool ranked = rank.ok;
     zlog::eprintf("inferzero: DeepSeek-V4.1 DSpark drafter %s: %d layers, taps %d,%d,%d, %d drafts, window %d, %d "
-                  "vocabulary rows a GPU\n",
+                  "vocabulary rows (owner GPU %d), %d of %d experts a stage (%s), %.2f GiB weights, %s head, %s policy\n",
                   path.c_str(), nl, dsd_tl_[0], nt > 1 ? dsd_tl_[1] : -1, nt > 2 ? dsd_tl_[2] : -1, dsd_B_, dsd_W_,
-                  dsd_nloc_);
+                  dsd_nloc_, opt.tp_rank, (int)kept[0].size(), dNE, ranked ? "profile" : "bias order",
+                  dsd_weight_bytes_ / 1073741824.0, dsd_gpu_head_ ? "GPU" : "host",
+                  dsd_policy_on_ ? (dsd_policy_timed_ ? "adaptive" : "adaptive-untimed") : "fixed");
   }

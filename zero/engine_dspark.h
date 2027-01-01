@@ -25,6 +25,9 @@
 
  public:
   bool dsp_on() const { return dsp_; }
+  // (WP5: sampled server requests decode without drafts; switch Inkling's DSpark taps/commits/drafts off for them)
+  bool dsp_runtime_enabled() const { return dsp_runtime_; }
+  void dsp_set_runtime(bool on) { dsp_runtime_ = on; }
   // (runz: the draft steps' acceptance, per step and over the run)
   uint64_t dsp_drafted_ = 0, dsp_accepted_ = 0, dsp_steps_ = 0;
   // (the counts to zero: after Engine::warm_up_once, whose drafts (a marker missing: the first start after an update or
@@ -45,6 +48,7 @@
   bool dsp_ = false;
   std::vector<DspLayer> dsp_l_;
   std::vector<int> dsp_taps_;
+  bool dsp_runtime_ = true;
   int dsp_H_ = 0, dsp_HKV_ = 0, dsp_F_ = 0, dsp_R_ = 0, dsp_B_ = 8, dsp_win_ = 0, dsp_nvis_ = 0;
   float dsp_eps_ = 1e-6f, dsp_base_ = 1e6f;
   std::vector<cl_mem> dsp_fuse_;      // (layers + 1 rows of the softmaxed fuse weights, one buffer each)
@@ -424,6 +428,7 @@
   cl_mem dsp_save(const InkSlot& S, int c) const { return dsp_ && spec_ ? S.save[c] : nullptr; }
   // the stream as visit v starts, a tap's rows
   void dsp_tap(int v, int T) {
+    if (!dsp_runtime_) return;
     for (size_t j = 0; j < dsp_taps_.size(); ++j)
       if (dsp_taps_[j] == v)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ink_cur_, dsp_tapsub_[j], 0, 0, (size_t)T * hp.n_embd * 4, 0, nullptr, nullptr));
@@ -431,6 +436,7 @@
   // after ink_forward: the last tap, the head's input (output_norm of x_); outside verification the chunk's rows join
   // the drafter's context (verification commits its accepted rows in dsp_verify_done)
   void dsp_after_forward(int T) {
+    if (!dsp_runtime_) return;
     if (dsp_taps_.back() == dsp_nvis_) ink_rmsnorm(x_, hp.n_embd, out_norm_, dsp_tapsub_.back(), T);
     if (!spec_) dsp_commit(0, T, pos);
   }
@@ -476,6 +482,7 @@
 
   // one draft step: the block, the base logits of its 7 mask rows, then the Markov chain (greedy)
   std::vector<int> dsp_draft(int tok, int max_drafts) {
+    if (!dsp_runtime_) return {};
     const int E = hp.n_embd, D = hp.head_dim, B = dsp_B_, QW = dsp_H_ * D, KG = dsp_HKV_ * D, F = dsp_F_, R = dsp_R_;
     const int saved = cur_T_, nl = n_logits(), nv = ink_.nv, nd = B - 1;
     max_drafts = std::clamp(max_drafts, 1, std::min(nd, std::max(1, ctx - pos - 1)));

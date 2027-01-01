@@ -1004,6 +1004,20 @@ inline void list_wait(ze_command_list_handle_t l) {
   const WhyDefault why("list wait");
   wait_guarded([l](uint64_t t) { return zeCommandListHostSynchronize(l, t); });
 }
+// (a process leaving normally: every GPU it opened has finished its immediate list, and its copy lists too, before the
+//  process exits.  Profilers that stop a GPU event stream at process end see all the queues idle and closed in order)
+inline void drain_all() {
+  if (!ctx) return;
+  Dev* const saved = cur;
+  for (Dev* d : devs) {
+    if (!d) continue;
+    cur = d;
+    sync();
+    if (d->cl_tp) list_wait(d->cl_tp);
+    if (d->cl_copy) list_wait(d->cl_copy);
+  }
+  cur = saved;
+}
 // A second immediate command list for copies that run while `cl` executes kernels (the expert cache's prompt
 // prefetch, xcache.h): on a copy engine when the device has one, else on another queue of the compute group.
 inline ze_command_list_handle_t new_copy_list(const char** kind, int* ord_out, int* idx_out);
@@ -1760,15 +1774,20 @@ inline cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem b, cl_bool, size_t o
   return CL_SUCCESS;
 }
 // (a copy from a persistent pinned host buffer (zrt::host_alloc): the caller already copied into it, so no bounce
-//  staging copy; the copy is awaited as clEnqueueWriteBuffer does.  Used by zero/engine_basalt.h's expert preload)
-inline cl_int clEnqueueWriteBufferPinned(cl_mem b, size_t off, size_t n, const void* host) {
+//  staging copy.  The Async form leaves the copy on the queue (a batch is followed by one zrt::sync); the plain form
+//  awaits it as clEnqueueWriteBuffer does.  Used by zero/engine_basalt.h's expert preload)
+inline cl_int clEnqueueWriteBufferPinnedAsync(cl_mem b, size_t off, size_t n, const void* host) {
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);
   if (out_of_bounds("write", b, off, n)) return -30;
   const zrt::WhyDefault why("write");
   const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
   ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), b->ptr + off, host, n, nullptr, 0, nullptr));
-  zrt::sync();
   return CL_SUCCESS;
+}
+inline cl_int clEnqueueWriteBufferPinned(cl_mem b, size_t off, size_t n, const void* host) {
+  const cl_int rc = clEnqueueWriteBufferPinnedAsync(b, off, n, host);
+  if (rc == CL_SUCCESS) zrt::sync();
+  return rc;
 }
 inline cl_int clEnqueueFillBuffer(cl_command_queue, cl_mem b, const void* pattern, size_t ps, size_t off, size_t n,
                                   cl_uint, const cl_event*, cl_event* ev) {

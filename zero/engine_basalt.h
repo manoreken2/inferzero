@@ -4,29 +4,41 @@
 // the engine's own moe_route / moe_scan / moe_scatter; every selected expert's blob is read from the pack's `experts`
 // section, uploaded once per expert for the chunk, and its gate / up / clamped SwiGLU / down run on zero/kernels/
 // stq_pair.cl (the same formulas as src/stq_pair.h).  The weighted rows go into my_ (slot rows), and the engine's
-// swiglu_quant + shared-expert down + moe_combine finish the layer as for any DeepSeek-V4.1 MoE layer.
+// swiglu_quant + shared-expert down + moe_combine finish the layer as for any DeepSeek-V4.1 MoE layer.  Under a
+// tensor split, each shard runs the selected experts in its own range (the same tp_moe_tiles1 / tp_moe_mask /
+// tp_moe_scatter path as the other MoE models; every shard can read any blob from the pack), and the combine becomes
+// tp_moe_combine's sum.
 
   BasaltFile basalt_;
   std::vector<uint8_t> stq_host_;
   size_t stq_blob_cap_ = 0;
-  uint8_t* stq_pin_ = nullptr;  // (kStqBatch pinned host slots, each stq_blob_cap_ bytes; in host_ptrs_)
-  static constexpr int kStqBatch = 8;
-  static constexpr int kStqSplit = 4;  // (threads a blob's read is split into: more outstanding NVMe reads)
+  uint8_t* stq_pin_ = nullptr;  // (stq_batch_ pinned host slots, each stq_blob_cap_ bytes; in host_ptrs_)
+  int stq_batch_ = 8, stq_split_ = 4;  // (ARC_BASALT_BATCH / ARC_BASALT_SPLIT: read tuning, see basalt_stq_alloc)
+  size_t stq_blob_stride_ = 0;  // (aligned bytes per expert slot in the GPU batch buffer)
   cl_mem stq_blob_ = nullptr, stq_xg_ = nullptr, stq_xu_ = nullptr, stq_zg_ = nullptr, stq_zu_ = nullptr,
          stq_g_ = nullptr, stq_u_ = nullptr, stq_h_ = nullptr, stq_xd_ = nullptr, stq_zd_ = nullptr, stq_y_ = nullptr;
-  // (ARC_BASALT_PROF=1: host-side expert staging / routing waits and layer wall time, summed over one forward)
-  double stq_prof_write_ms_ = 0, stq_prof_preload_ms_ = 0, stq_prof_route_ms_ = 0, stq_prof_layer_ms_ = 0;
-  uint64_t stq_prof_experts_ = 0, stq_prof_bytes_ = 0;
-
+  // (WP4 / 4-GPU VRAM: optional LRU cache of selected routed experts on this GPU, each in one stq_blob_stride_ slot)
+  std::vector<cl_mem> basalt_cache_chunks_;  // (each under 2 GiB: the STQ kernel offsets are 32-bit)
+  int basalt_cache_slots_ = 0, basalt_cache_next_ = 0, basalt_cache_chunk_slots_ = 0;
+  size_t basalt_cache_stride_ = 0;
+  std::vector<int> basalt_cache_slot_, basalt_cache_key_;  // ([layer*n_expert] -> slot, [slot] -> key)
+  std::vector<uint64_t> basalt_cache_use_;
+  uint64_t basalt_cache_clock_ = 0, basalt_cache_hits_ = 0, basalt_cache_misses_ = 0;
   void basalt_stq_alloc() {
     if (!hp.basalt || opt.dry || stq_blob_) return;
+    // (On a tensor split each shard has one to a few experts a layer: a batch of 1 lets the CPU preload the next
+    //  expert while the GPU runs the current one.  One GPU keeps batches of 8: its prompt chunks have many experts.)
+    if (const char* e = getenv("ARC_BASALT_BATCH")) stq_batch_ = std::clamp(atoi(e), 1, 32);
+    else if (tp_on()) stq_batch_ = 1;
+    if (const char* e = getenv("ARC_BASALT_SPLIT")) stq_split_ = std::clamp(atoi(e), 1, 16);
     uint64_t max_blob = 0;
     for (const BasaltLayerLayout& l : basalt_.layers)
       if (l.slot_bytes > max_blob) max_blob = l.slot_bytes;
     const int E = hp.n_embd, F = hp.n_ff_exp;
     stq_blob_cap_ = (size_t)max_blob;
-    stq_blob_ = buf(stq_blob_cap_);
-    stq_pin_ = (uint8_t*)zrt::host_alloc((size_t)kStqBatch * stq_blob_cap_);
+    stq_blob_stride_ = (stq_blob_cap_ + 63) / 64 * 64;
+    stq_blob_ = buf(stq_blob_stride_ * (size_t)stq_batch_);  // (a batch's expert slots on the GPU)
+    stq_pin_ = (uint8_t*)zrt::host_alloc((size_t)stq_batch_ * stq_blob_cap_);
     host_ptrs_.push_back(stq_pin_);
     stq_xg_ = buf((size_t)E * 4);
     stq_xu_ = buf((size_t)E * 4);
@@ -40,17 +52,107 @@
     stq_y_ = buf((size_t)E * 4);
   }
 
+  // Allocate the .basalt routed-expert cache in the free VRAM left after the model, context and buffers. On a tensor
+  // split every shard has its own cache on its own GPU, so the caches together use all four cards' spare memory.
+  // ARC_BASALT_CACHE_GB=N sets each shard's cache size; =auto uses the spare room after the model. Unset: off
+  // (opt-in; the hit path was verified bit for bit against the uncached run).
+  void basalt_cache_alloc() {
+    if (!hp.basalt || opt.dry || !stq_blob_stride_ || !basalt_cache_chunks_.empty()) return;
+    const double GiB = 1073741824.0;
+    size_t bytes = 0;
+    const char* env = getenv("ARC_BASALT_CACHE_GB");
+    if (!env) return;
+    if (std::string(env) == "auto") {
+      const double mine = (double)plan_dev_->device_bytes.load() - dev_bytes0_;
+      const double used = std::max((double)gpu_bytes, mine);
+      const double room = (double)device_mem() - driver_slack() - used - 0.5 * GiB -
+                          (double)snapshot_bytes() * std::max(opt.slots, 1) - (double)opt.reserve_here();
+      bytes = room > 0 ? (size_t)room : 0;
+    } else {
+      const double gb = atof(env);
+      bytes = gb > 0 ? (size_t)(gb * GiB) : 0;
+    }
+    int slots = (int)(bytes / stq_blob_stride_);
+    const int all = (int)(basalt_.n_layer * basalt_.n_expert);
+    slots = std::min(slots, all);
+    if (slots <= 0) return;
+    basalt_cache_stride_ = stq_blob_stride_;
+    basalt_cache_chunk_slots_ =
+        (int)std::max<size_t>(1, ((size_t)2 << 30) / basalt_cache_stride_);
+    for (int s0 = 0; s0 < slots; s0 += basalt_cache_chunk_slots_) {
+      const int n = std::min(basalt_cache_chunk_slots_, slots - s0);
+      basalt_cache_chunks_.push_back(buf((size_t)n * basalt_cache_stride_));
+    }
+    basalt_cache_slots_ = slots;
+    basalt_cache_next_ = 0;
+    basalt_cache_slot_.assign((size_t)all, -1);
+    basalt_cache_key_.assign((size_t)slots, -1);
+    basalt_cache_use_.assign((size_t)slots, 0);
+    zlog::eprintf("inferzero: .basalt expert cache on GPU %d: %.2f GiB, %d slots of %.1f MiB in %zu chunks%s\n",
+                  opt.tp_rank, (double)slots * basalt_cache_stride_ / GiB, slots, basalt_cache_stride_ / 1048576.0,
+                  basalt_cache_chunks_.size(), tp_on() ? " (one cache a shard: all cards' spare VRAM)" : "");
+  }
+  int basalt_cache_key(int layer, int expert) const { return layer * (int)basalt_.n_expert + expert; }
+  cl_mem basalt_cache_mem(int slot) const {
+    return basalt_cache_chunks_[(size_t)(slot / basalt_cache_chunk_slots_)];
+  }
+  size_t basalt_cache_off(int slot) const {
+    return (size_t)(slot % basalt_cache_chunk_slots_) * basalt_cache_stride_;
+  }
+  int basalt_cache_find(int layer, int expert) {
+    if (basalt_cache_slots_ <= 0) return -1;
+    const int key = basalt_cache_key(layer, expert);
+    const int s = basalt_cache_slot_[(size_t)key];
+    if (s >= 0) {
+      basalt_cache_use_[(size_t)s] = ++basalt_cache_clock_;
+      ++basalt_cache_hits_;
+    }
+    return s;
+  }
+  int basalt_cache_put(int layer, int expert) {
+    const int key = basalt_cache_key(layer, expert);
+    int s;
+    if (basalt_cache_next_ < basalt_cache_slots_) {
+      s = basalt_cache_next_++;
+    } else {
+      s = 0;
+      uint64_t oldest = basalt_cache_use_[0];
+      for (int i = 1; i < basalt_cache_slots_; ++i)
+        if (basalt_cache_use_[(size_t)i] < oldest) oldest = basalt_cache_use_[(size_t)i], s = i;
+    }
+    const int old = basalt_cache_key_[(size_t)s];
+    if (old >= 0) basalt_cache_slot_[(size_t)old] = -1;
+    basalt_cache_key_[(size_t)s] = key;
+    basalt_cache_slot_[(size_t)key] = s;
+    basalt_cache_use_[(size_t)s] = ++basalt_cache_clock_;
+    ++basalt_cache_misses_;
+    return s;
+  }
+ public:
+  std::string basalt_cache_stats() const {
+    if (basalt_cache_slots_ <= 0) return "";
+    char b[200];
+    const uint64_t n = basalt_cache_hits_ + basalt_cache_misses_;
+    snprintf(b, sizeof b, ".basalt expert cache: %llu hits / %llu misses (%.1f %% hit), %d slots of %.1f MiB",
+             (unsigned long long)basalt_cache_hits_, (unsigned long long)basalt_cache_misses_,
+             n ? 100.0 * (double)basalt_cache_hits_ / (double)n : 0.0, basalt_cache_slots_,
+             basalt_cache_stride_ / 1048576.0);
+    return b;
+  }
+ private:
+
   // One (token, expert) pair on the expert blob already uploaded to stq_blob_ at offset 0.  `x_off` is the token row's
   // float offset in hco_ (token * E); the weighted output is written to my_[out_slot * E .. +E).
   void basalt_stq_expert_run(const BasaltExpertLayout& be, const stq::ExpertRef& f, int x_off, int out_slot,
-                             float weight) {
+                             float weight, size_t blob_off, cl_mem blob) {
     const int E = hp.n_embd, F = hp.n_ff_exp;
     cl_kernel kr = kernel("stq", "", "stq_rot128");
     cl_kernel kg = kernel("stq", "", "stq_pair_gemv");
     cl_kernel ks = kernel("stq", "", "stq_swiglu");
     cl_kernel ka = kernel("stq", "", "stq_axpy");
+    const int blob_half = (int)(blob_off / 2);
     auto rot = [&](cl_mem in, int xoff, int soff, int len, int mode, cl_mem out) {
-      set_args(kr, 0, in, stq_blob_, xoff, soff, len, mode, out);
+      set_args(kr, 0, in, blob, xoff, soff + blob_half, len, mode, out);
       size_t gws = (size_t)len, lws = 128;
       run("stq_rot128", kr, 1, &gws, &lws);
     };
@@ -58,7 +160,7 @@
       const int n = stq::pair_n(type);
       const stq::PairRow& pr = stq::pair_row(n);
       const cl_uint cw_mask = stq::pair_window(type) == 18 ? 0x3ffffu : 0xffffu;
-      set_args(kg, 0, stq_blob_, (int)(woff_bytes / 4), n, nin, nout, (cl_uint)pr.mult, (cl_uint)pr.rot,
+      set_args(kg, 0, blob, (int)((blob_off + woff_bytes) / 4), n, nin, nout, (cl_uint)pr.mult, (cl_uint)pr.rot,
                (cl_uint)pr.mask0, (cl_uint)pr.mask1, cw_mask, xr, z);
       size_t lws = 32, gws = (size_t)nout;
       run("stq_pair_gemv", kg, 1, &gws, &lws);
@@ -92,17 +194,13 @@
     const int E = hp.n_embd, F = hp.n_ff_exp, Fs = hp.n_ff_shexp, NR = hp.router_rows(), NU = hp.n_expert_used;
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=16 -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale);
-    static const bool bprof = getenv("ARC_BASALT_PROF") && atoi(getenv("ARC_BASALT_PROF")) != 0;
     const auto t_layer = std::chrono::steady_clock::now();
-    if (bprof && L.il == 0) {
-      stq_prof_write_ms_ = stq_prof_preload_ms_ = stq_prof_route_ms_ = stq_prof_layer_ms_ = 0;
-      stq_prof_experts_ = stq_prof_bytes_ = 0;
-    }
     struct Job {
       int expert, token, slot;
       float weight;
     };
     std::vector<Job> jobs;
+    std::vector<int> inv_host;  // (multi-GPU ordered combine: choice index -> slot in my_, or -1)
     const auto t_route = std::chrono::steady_clock::now();
     if (T == 1) {
       cl_kernel k = kernel("moe", defs, "moe_route1");
@@ -110,12 +208,21 @@
       if (hp.ds41) set_args(k, 6, ds_ebias(L));
       size_t g1 = 16, l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
+      if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this shard's expert tiles only; inv[s] = -1 for the others)
       std::vector<int> tl(1 + 3 * (size_t)NU);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
       std::vector<float> wt((size_t)NU);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, swt_, CL_TRUE, 0, wt.size() * 4, wt.data(), 0, nullptr, nullptr));
+      if (tp_moe()) {
+        inv_host.resize((size_t)NU);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
+                                      nullptr));
+      }
       const int nt = std::min(tl[0], NU);
-      for (int kk = 0; kk < nt; ++kk) jobs.push_back(Job{tl[1 + 3 * kk], 0, tl[2 + 3 * kk], wt[(size_t)kk]});
+      for (int kk = 0; kk < nt; ++kk) {
+        const int slot = tl[2 + 3 * kk];
+        jobs.push_back(Job{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
+      }
     } else {
       const int n = T * NU;
       cl_kernel k = kernel("moe", defs, "moe_route");
@@ -123,23 +230,32 @@
       if (hp.ds41) set_args(k, 7, ds_ebias(L));
       size_t gws[2] = {16, (size_t)T}, lws[2] = {16, 1};
       run("moe_route", k, 2, gws, lws);
+      if (tp_moe()) tp_moe_mask();  // (multi-GPU: the other shards' experts get no slots)
       cl_kernel kscan = kernel("moe", defs, "moe_scan");
       set_args(kscan, 0, mcount_, moffs_, mcursor_, mtiles_, mtstart_);
       size_t g1 = (size_t)hp.n_expert, l1 = (size_t)hp.n_expert;
       run("moe_scan", kscan, 1, &g1, &l1);
-      cl_kernel ksc = kernel("moe", defs, "moe_scatter");
-      set_args(ksc, 0, mids_, mwts_, n, mcursor_, stok_, swt_, minv_);
-      size_t g2 = ((size_t)n + 255) / 256 * 256, l2 = 256;
-      run("moe_scatter", ksc, 1, &g2, &l2);
-      std::vector<int> inv((size_t)n), ids((size_t)n);
+      if (tp_moe()) {
+        tp_moe_scatter(n);  // (this shard's (token, expert) pairs, inv[i] = their slot or -1)
+      } else {
+        cl_kernel ksc = kernel("moe", defs, "moe_scatter");
+        set_args(ksc, 0, mids_, mwts_, n, mcursor_, stok_, swt_, minv_);
+        size_t g2 = ((size_t)n + 255) / 256 * 256, l2 = 256;
+        run("moe_scatter", ksc, 1, &g2, &l2);
+      }
+      std::vector<int> ids((size_t)n);
+      inv_host.resize((size_t)n);
       std::vector<float> wts((size_t)n);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv.size() * 4, inv.data(), 0, nullptr, nullptr));
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mwts_, CL_TRUE, 0, wts.size() * 4, wts.data(), 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
+                                    nullptr));
       jobs.reserve((size_t)n);
-      for (int i = 0; i < n; ++i) jobs.push_back(Job{ids[(size_t)i], i / NU, inv[(size_t)i], wts[(size_t)i]});
+      for (int i = 0; i < n; ++i)
+        if (inv_host[(size_t)i] >= 0)
+          jobs.push_back(Job{ids[(size_t)i], i / NU, inv_host[(size_t)i], wts[(size_t)i]});
     }
-    if (bprof) stq_prof_route_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_route).count();
+    if (hprof_.active) hprof_.route_ms += HostProf::ms(t_route, std::chrono::steady_clock::now());
     // Group the jobs by expert: one blob read and upload per expert (a prompt chunk's repeated experts read once).
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.expert < b.expert; });
     struct Group {
@@ -175,45 +291,142 @@
       i = j;
     }
     // Read the layer's expert blobs into pinned host slots in parallel (the OS overlaps the page faults of several
-    // experts instead of faulting them one at a time), then upload each from its own pinned slot to the GPU staging
+    // experts instead of faulting them one at a time), then upload a batch from its pinned slots to the GPU batch
     // buffer (no second bounce copy).  The order of the experts' kernels and their results are unchanged.
-    for (size_t g0 = 0; g0 < groups.size(); g0 += (size_t)kStqBatch) {
-      const size_t gn = std::min((size_t)kStqBatch, groups.size() - g0);
-      if (mapped) {
-        const auto t_ld = std::chrono::steady_clock::now();
-        const int nthr = std::min(32, (int)gn * kStqSplit);
-#pragma omp parallel for schedule(static) num_threads(nthr)
-        for (int t = 0; t < (int)gn * kStqSplit; ++t) {
-          const size_t k = (size_t)t / kStqSplit;
-          const size_t part = (size_t)t % kStqSplit;
-          const Group& g = groups[g0 + k];
-          const size_t nb = (size_t)g.be->bytes;
-          const size_t beg = nb * part / kStqSplit, end = nb * (part + 1) / kStqSplit;
-          if (end > beg)
-            std::memcpy(stq_pin_ + k * stq_blob_cap_ + beg, g.mapped_src + beg, end - beg);
+    // (ARC_BASALT_SPLIT overrides the threads a blob's read is split into; a tensor split now reads one expert a batch,
+    //  so the default 4 lets each shard's team fill its share of the CPU without oversubscribing the others.)
+    const int split = stq_split_;
+    if (basalt_cache_slots_ > 0) {
+      // (cached experts: hits run from their LRU slot, misses read and upload into a slot; kernels stay in group order)
+      const int batch = std::max(1, std::min(stq_batch_, basalt_cache_slots_));
+      size_t g = 0;
+      while (g < groups.size()) {
+        const int hit = basalt_cache_find(L.il, groups[g].expert);
+        if (hit >= 0) {
+          const Group& gr = groups[g];
+          for (size_t q = gr.ib; q < gr.ie; ++q)
+            basalt_stq_expert_run(*gr.be, gr.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
+                                  basalt_cache_off(hit), basalt_cache_mem(hit));
+          ++g;
+          continue;
         }
-        if (bprof) stq_prof_preload_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld).count();
-      }
-      for (size_t k = 0; k < gn; ++k) {
-        const Group& g = groups[g0 + k];
-        const size_t nb = (size_t)g.be->bytes;
-        const uint8_t* src = nullptr;
+        std::vector<size_t> mg;
+        std::vector<int> ms;
+        mg.reserve((size_t)batch);
+        ms.reserve((size_t)batch);
+        while (g < groups.size() && (int)mg.size() < batch) {
+          if (!mg.empty() &&
+              basalt_cache_slot_[(size_t)basalt_cache_key(L.il, groups[g].expert)] >= 0)
+            break;
+          mg.push_back(g);
+          ms.push_back(basalt_cache_put(L.il, groups[g].expert));
+          ++g;
+        }
+        const size_t gn = mg.size();
         if (mapped) {
-          src = stq_pin_ + k * stq_blob_cap_;
+          const auto t_ld = std::chrono::steady_clock::now();
+          const int nthr = std::min(64, (int)gn * split);
+#pragma omp parallel for schedule(static) num_threads(nthr)
+          for (int t = 0; t < (int)gn * split; ++t) {
+            const size_t k = (size_t)t / split;
+            const size_t part = (size_t)t % split;
+            const Group& gr = groups[mg[k]];
+            const size_t nb = (size_t)gr.be->bytes;
+            const size_t beg = nb * part / split, end = nb * (part + 1) / split;
+            if (end > beg)
+              std::memcpy(stq_pin_ + k * stq_blob_cap_ + beg, gr.mapped_src + beg, end - beg);
+          }
+          if (hprof_.active) hprof_.preload_ms += HostProf::ms(t_ld, std::chrono::steady_clock::now());
+          const auto t_wr = std::chrono::steady_clock::now();
+          for (size_t k = 0; k < gn; ++k) {
+            const Group& gr = groups[mg[k]];
+            CL_CHECK(clEnqueueWriteBufferPinnedAsync(basalt_cache_mem(ms[k]), basalt_cache_off(ms[k]),
+                                                     (size_t)gr.be->bytes, stq_pin_ + k * stq_blob_cap_));
+          }
+          zrt::sync();
+          if (hprof_.active) {
+            hprof_.upload_ms += HostProf::ms(t_wr, std::chrono::steady_clock::now());
+            hprof_.experts += gn;
+            for (size_t k = 0; k < gn; ++k) hprof_.bytes += (size_t)groups[mg[k]].be->bytes;
+          }
         } else {
-          basalt_.read_expert(L.il, g.expert, stq_host_);
-          src = stq_host_.data();
+          for (size_t k = 0; k < gn; ++k) {
+            const Group& gr = groups[mg[k]];
+            const size_t nb = (size_t)gr.be->bytes;
+            basalt_.read_expert(L.il, gr.expert, stq_host_);
+            const auto t_wr = std::chrono::steady_clock::now();
+            CL_CHECK(clEnqueueWriteBuffer(cl_.queue, basalt_cache_mem(ms[k]), CL_TRUE,
+                                          basalt_cache_off(ms[k]), nb, stq_host_.data(), 0, nullptr, nullptr));
+            if (hprof_.active) {
+              hprof_.upload_ms += HostProf::ms(t_wr, std::chrono::steady_clock::now());
+              ++hprof_.experts;
+              hprof_.bytes += nb;
+            }
+          }
         }
-        const auto t_wr = std::chrono::steady_clock::now();
-        if (mapped) CL_CHECK(clEnqueueWriteBufferPinned(stq_blob_, 0, nb, src));
-        else CL_CHECK(clEnqueueWriteBuffer(cl_.queue, stq_blob_, CL_TRUE, 0, nb, src, 0, nullptr, nullptr));
-        if (bprof) {
-          stq_prof_write_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wr).count();
-          ++stq_prof_experts_;
-          stq_prof_bytes_ += nb;
+        for (size_t k = 0; k < gn; ++k) {
+          const Group& gr = groups[mg[k]];
+          for (size_t q = gr.ib; q < gr.ie; ++q)
+            basalt_stq_expert_run(*gr.be, gr.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
+                                  basalt_cache_off(ms[k]), basalt_cache_mem(ms[k]));
         }
-        for (size_t q = g.ib; q < g.ie; ++q)
-          basalt_stq_expert_run(*g.be, g.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight);
+      }
+    } else {
+      for (size_t g0 = 0; g0 < groups.size(); g0 += (size_t)stq_batch_) {
+        const size_t gn = std::min((size_t)stq_batch_, groups.size() - g0);
+        if (mapped) {
+          const auto t_ld = std::chrono::steady_clock::now();
+          const int nthr = std::min(64, (int)gn * split);
+#pragma omp parallel for schedule(static) num_threads(nthr)
+          for (int t = 0; t < (int)gn * split; ++t) {
+            const size_t k = (size_t)t / split;
+            const size_t part = (size_t)t % split;
+            const Group& g = groups[g0 + k];
+            const size_t nb = (size_t)g.be->bytes;
+            const size_t beg = nb * part / split, end = nb * (part + 1) / split;
+            if (end > beg)
+              std::memcpy(stq_pin_ + k * stq_blob_cap_ + beg, g.mapped_src + beg, end - beg);
+          }
+          if (hprof_.active) hprof_.preload_ms += HostProf::ms(t_ld, std::chrono::steady_clock::now());
+        }
+        if (mapped) {
+          const auto t_wr = std::chrono::steady_clock::now();
+          for (size_t k = 0; k < gn; ++k) {
+            const Group& g = groups[g0 + k];
+            const size_t nb = (size_t)g.be->bytes;
+            CL_CHECK(clEnqueueWriteBufferPinnedAsync(stq_blob_, k * stq_blob_stride_, nb,
+                                                     stq_pin_ + k * stq_blob_cap_));
+          }
+          zrt::sync();
+          if (hprof_.active) {
+            hprof_.upload_ms += HostProf::ms(t_wr, std::chrono::steady_clock::now());
+            hprof_.experts += gn;
+            for (size_t k = 0; k < gn; ++k) hprof_.bytes += (size_t)groups[g0 + k].be->bytes;
+          }
+          for (size_t k = 0; k < gn; ++k) {
+            const Group& g = groups[g0 + k];
+            for (size_t q = g.ib; q < g.ie; ++q)
+              basalt_stq_expert_run(*g.be, g.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
+                                    k * stq_blob_stride_, stq_blob_);
+          }
+        } else {
+          for (size_t k = 0; k < gn; ++k) {
+            const Group& g = groups[g0 + k];
+            const size_t nb = (size_t)g.be->bytes;
+            basalt_.read_expert(L.il, g.expert, stq_host_);
+            const auto t_wr = std::chrono::steady_clock::now();
+            CL_CHECK(clEnqueueWriteBuffer(cl_.queue, stq_blob_, CL_TRUE, k * stq_blob_stride_, nb, stq_host_.data(), 0,
+                                          nullptr, nullptr));
+            if (hprof_.active) {
+              hprof_.upload_ms += HostProf::ms(t_wr, std::chrono::steady_clock::now());
+              ++hprof_.experts;
+              hprof_.bytes += nb;
+            }
+            for (size_t q = g.ib; q < g.ie; ++q)
+              basalt_stq_expert_run(*g.be, g.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
+                                    k * stq_blob_stride_, stq_blob_);
+          }
+        }
       }
     }
     // The shared expert's down projection: swiglu_quant on its gate / up (gu = big_), then gemm_down_sh into msh_.
@@ -226,19 +439,18 @@
       linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
     }
     // Combine: hco_ = sum_k my_[inv[k]] + sgate * msh_ (z = 1 reads the block output as zero, as DeepSeek-V4.1's).
-    {
+    if (tp_moe()) {
+      tp_build();  // (the dynamic assignment above skipped tp_moe_mask/scatter/tiles1, which build tp.cl)
+      if (!tp_sh_split_)
+        tp_moe_combine_exact(T, inv_host.data());  // (choice-order sum, bit for bit the one-GPU combine)
+      else
+        tp_moe_combine(T);  // (shared columns divided over the GPUs: the shared part is a sum of their parts)
+    } else {
       cl_kernel k = kernel("moe", defs, "moe_combine");
       const int z = 1;
       set_args(k, 0, hco_, msh_, sgate_, my_, minv_, E, z);
       size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
       run("moe_combine", k, 2, gws, lws);
     }
-    if (bprof) {
-      stq_prof_layer_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_layer).count();
-      if (L.il == hp.n_layer - 1)
-        zlog::eprintf("basalt-prof: T=%d layers=%d experts=%llu bytes=%.2f GB, preload=%.1f ms upload(wait)=%.1f ms "
-                      "route(read wait)=%.1f ms layer wall=%.1f ms\n",
-                      T, hp.n_layer, (unsigned long long)stq_prof_experts_, stq_prof_bytes_ / 1e9, stq_prof_preload_ms_,
-                      stq_prof_write_ms_, stq_prof_route_ms_, stq_prof_layer_ms_);
-    }
+    if (hprof_.active) hprof_.basalt_layer_ms += HostProf::ms(t_layer, std::chrono::steady_clock::now());
   }

@@ -887,6 +887,7 @@
     const auto h1 = hclk::now();
     const double sync_ms = std::chrono::duration<double, std::milli>(h1 - h0).count();
     hst_sync_ms_ += sync_ms;
+    if (hprof_.active) hprof_.route_ms += sync_ms;
     // (Inkling: whether this layer runs again in this forward, a later loop pass: its experts kept at the list's front)
     //  (cleared on every way out, an ensure() that throws included: the Researcher's review of 4546f5d)
     struct KeepFront { bool& f; ~KeepFront() { f = false; } } keep_guard{xc_->keep_front};
@@ -896,6 +897,7 @@
     if (T == 1) xpredict_read_ahead(L);  // (ARC_XPREDICT=1: the next layer's likely misses, read while the GPU runs)
     const double ens_ms = hms(h1);
     hst_ensure_ms_ += ens_ms;
+    if (hprof_.active) hprof_.ensure_ms += ens_ms;
     if (T == 1) gen_sync_ms_ += sync_ms, gen_ensure_ms_ += ens_ms, ++gen_waits_;
     static const bool xcheck = getenv("ARC_XCHECK") != nullptr;  // (debug: every tile's expert address is in a pool)
     if (xcheck) {

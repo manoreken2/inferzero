@@ -60,7 +60,7 @@
     static const int v = getenv("ARC_DS_LM") ? atoi(getenv("ARC_DS_LM")) : 0;
     return v;
   }
-  bool ds_lm_on() const { return hp.ds41 && ds_lm_env() > 0 && !dsd_on(); }
+  bool ds_lm_on() const { return hp.ds41 && ds_lm_env() > 0 && (!dsd_on() || !dsd_runtime_enabled()); }
   int ds_lm_seg() const { return ds_lm_env() == 1 ? 4096 : std::max(ds_lm_env(), 1); }
   struct DsChunkBufs {
     cl_mem rt[2] = {}, eng[2] = {}, mixF = nullptr, sel = nullptr, nsel = nullptr, cand = nullptr;
@@ -224,6 +224,7 @@
   }
 
   void load_weights_ds41() {
+    const auto lp_layers0 = std::chrono::steady_clock::now();
     layers_.resize(hp.n_layer);
     const DsHp& d = ds_;
     const int E = hp.n_embd, D = hp.head_dim, H = hp.n_head, GK = H / d.G * D;
@@ -251,9 +252,15 @@
         for (int g = 0; g < d.G; ++g) {
           const uint8_t* src = t.data + (size_t)g * d.OL * rb;
           if (float_type(t.type)) {  // (F32 / F16 / BF16 / MXFP8: requantized to Q8_0)
+            const bool lprof = getenv("ARC_LOAD_PROF") != nullptr;
+            const auto rq0 = std::chrono::steady_clock::now();
             std::vector<float> v((size_t)d.OL * GK);
             dequant_row(t.type, src, (int)v.size(), v.data());
             auto q8 = quantize_rows_q8_0(v.data(), d.OL, GK);
+            if (lprof) {
+              load_requant_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rq0).count();
+              load_requant_bytes_ += (double)t.nbytes / d.G;
+            }
             S.out_a.push_back(make_weight(GGML_Q8_0, q8.data(), q8.size(), d.OL, GK));
           } else {
             S.out_a.push_back(make_weight(t.type, src, (size_t)d.OL * rb, d.OL, GK));
@@ -311,7 +318,16 @@
         if (d.primes[e * d.ncol + c] < 2 || d.offs[e * d.ncol + c] < 0 ||
             (uint64_t)(d.offs[e * d.ncol + c] + d.primes[e * d.ncol + c]) > ple_table_->dims[1])
           throw std::runtime_error("Engram hash columns past the table");
+    const auto lp_layers1 = std::chrono::steady_clock::now();
     if (!opt.dspark.empty()) load_dspark_ds41(opt.dspark);  // (DeepSeek-V4.1 DSpark drafter, engine_dspark_ds41.h)
+    if (getenv("ARC_LOAD_PROF")) {
+      auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      zlog::eprintf("inferzero: load profile: DeepSeek layers %.0f ms, DSpark %.0f ms\n",
+                    ms(lp_layers0, lp_layers1),
+                    opt.dspark.empty() ? 0.0 : ms(lp_layers1, std::chrono::steady_clock::now()));
+    }
   }
 
   // GPU bytes of a c-token context, by the same formulas as the allocations (ctx_bytes / ctx_buf_bytes, --ctx auto):

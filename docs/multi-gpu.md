@@ -951,6 +951,14 @@ A770s under Windows spent 73.5 ms of an 81 ms token in 128 sums (issue #35).
 Split as Flash Next's MoE is: each GPU holds and caches its range of the routed experts (384 / N), computes their
 part of every token's MoE output, and the parts plus the shared expert (on GPU 0 only) are summed into the block
 output (`hco_`) that the hyper-connection mixing then adds to the streams (`tp_moe_combine`, then `tp_reduce_hc`).
+For `.basalt` packs the default split instead gathers each selected expert's weighted row at its choice index and sums
+the rows in choice order (`tp_moe_combine_exact`), so the block output is bit for bit the one-GPU one; `ARC_TP_SH_SPLIT=1`
+keeps the partial-sum path because its shared expert columns are divided over the GPUs.
+
+DeepSeek-V4.1 DSpark puts the drafter on one owner GPU (rank 0): only that GPU loads the drafter weights, ring, taps
+and full-vocabulary Markov head; the other shards receive the draft IDs once per draft call (`dsd_broadcast`). The
+owner keeps the drafter's shared head out of the target head split, so the other GPUs' `.basalt` expert caches get the
+VRAM the replica used to take.
 Everything else is whole on every GPU: the attention (its one kv-head cannot be divided), the compressor and indexer,
 the mixing, the vocabulary head's rows split as for every model. The Engram table's rows are read on the host by each
 shard (they are a lookup, not a matrix product). One sum per layer, as for the 35B-A3B.

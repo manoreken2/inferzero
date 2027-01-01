@@ -80,6 +80,57 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, DeepSeek-V4.1 DSpark on 4 GPUs: single owner GPU, GPU Markov chain, last-stage live rows**
+  (`zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/ops_ds41.cl`, `zero/runz.cpp`):
+  - Before: every GPU loaded and ran the whole drafter; the Markov head read confidence and argmax back per draft
+    row and on 4 GPUs each draft did `mtp_global_argmax`; `runz --dspark --gpus 4` did not enter the speculative loop
+    because `comm_.mtp_on` only looked at the nextn block and the loop only looked at `eo.mtp`.
+  - After: GPU 0 owns the drafter and its full head (1 GPU reuses the target head); other shards load no drafter
+    weights and receive the draft IDs once per call. The Markov chain stays on the GPU across draft rows, with one
+    id/confidence read; the last stage runs only the rows the head reads; the anchor row is uploaded once and
+    replicated on the GPU. Per-shard `GPU buffers` are printed when they differ.
+  - Check: Pro B60 x4, `.basalt` pack, `The capital of France is`, `ARC_BASALT_CACHE_GB=auto`, DSpark with adaptive
+    policy: top-10 and greedy `11111 603 671 4787 13769 46012 54994 1060` match 1 GPU and plain; n=24 fixed vs
+    adaptive: 12619.5 ms (1.90 tok/s) vs 8323.7 ms (2.88 tok/s), same greedy tokens. Owner `.basalt` cache
+    10.85 GiB (1032 slots) vs 13.92 GiB (1324 slots) on GPUs 1-3. Tiny 1 GPU / 4 GPU greedy
+    `219 311 46 264 441 103 288 370` for `--tokens 5,10,20,30,40 --n 8` matches plain.
+  - Not done here: stochastic draft sampling, multi-slot batched draft, async/command-list batching.
+- **2027-01-01, `.basalt` DeepSeek-V4.1 on several GPUs: the MoE combine in the one-GPU order**
+  (`zero/engine_basalt.h`, `zero/mgpu/engine_tp_shard.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/tp.cl`
+  `tp_moe_combine_exact`):
+  - Before: each GPU summed its own experts into a partial vector and `tp_add` added the partials in rank order (the
+    shared expert before the other GPUs' routed parts). The float sum order differed from the one-GPU
+    `moe_combine`; the tiny difference changed the compressed-attention indexer's top-k and the router's choices in
+    later layers. Pro B60 x4, `The capital of France is`, top-10 `11111(0.9988) ...`, greedy `11111 16 1`, broken
+    text (with and without `--dspark`). The same kind of drift showed with 2 GPUs.
+  - After: for the default `.basalt` split (shared expert whole on each GPU), each shard copies its owned experts'
+    weighted rows (`my_`) to host memory at their choice index; every shard sums the rows in choice order and adds the
+    shared expert, the same expression as `moe_combine` on one GPU. `ARC_TP_SH_SPLIT=1` keeps the old partial-sum
+    path (its shared columns are a sum over GPUs).
+  - Check: Pro B60 x4 and x2, `The capital of France is --n 8`: top-10
+    `11111(0.7474) 29660(0.0245) 4588(0.0233) ...` and greedy `11111 603 671 4787 13769 46012 54994 1060`, same as
+    one GPU (and with `--dspark`, same greedy). All 40 layers' `hco_` / `msh_` hashes matched the one-GPU run for the
+    5-token prompt and the generated token (80 pairs). 4-GPU run:
+    `pp5 565.8 ms (8.8 tok/s)`, generation of 8 tokens 3658.8 ms (2.19 tok/s), sums 40/token with 216.7 ms waiting,
+    GPU buffers 8.41 GiB per GPU; with `--dspark` (32 kept experts, 2.18 GiB drafter per GPU): 8 tokens 3584.8 ms
+    (2.23 tok/s), GPU buffers 10.77 GiB per GPU. 2 GPUs: 8 tokens 4347.2 ms (1.84 tok/s), same tokens. Tiny
+    `make_tiny_deepseek41 --real` 4-GPU output unchanged.
+- **2027-01-01, DeepSeek-V4.1 load: fused MXFP8/BF16 -> Q8_0 CPU requantization (`src/quants.h`)**
+  (`ARC_LOAD_PROF=1` timing; Pro B60, `.basalt` pack, `ARC_DSD_KEEP=32`, prose 5-token prompt, `--n 1`, DSpark):
+  - Before: `load 73.1 s` (requant 43.3 s, head 3.5 s, upload map 3.3 s + CPU copy 1.1 s + unmap 5.2 s, DSpark 6.7 s).
+    After: `load 50.7 s` (-30.6 %), requant 23.6 s (-45 %), head 1.4 s; upload map/copy/unmap unchanged.
+  - The old path wrote the decoded float matrix to RAM and read it back for `quantize_rows_q8_0`; the new path decodes
+    each 32-value Q8_0 output block directly into registers and applies the same amax / scale / `lrintf` arithmetic.
+    `tests/test_requant.cpp`: byte-identical Q8 output for F32, F16, BF16, MXFP8 and MXFP8_BASALT (5/5 cases);
+    real model top-10 `11111(0.7474) 29660(0.0245) ...` and greedy `11111 603 671 4787 13769 46012 54994 1060`
+    unchanged.
+- **2027-01-01, DeepSeek-V4.1 DSpark: draft block always runs its full 5 rows (`zero/engine_dspark_ds41.h`)**:
+  - Before: `dsd_draft` shortened the block to `min(5, max_drafts, ctx-pos-1)`, so a 4-draft request or the
+    warm-up's `max_drafts=1` ran a 4-row or 1-row non-causal block (wrong attention / HC geometry). After: the block
+    always runs all 5 rows (Basalt's `kT=5`); only the number of head rows returned is limited by `n_out`.
+  - Check: 1GPU Pro B60 greedy with fixed and adaptive policy unchanged (`11111 603 ... 1060`); tiny DSpark model
+    `make_tiny_deepseek41 --dspark` + `ARC_DSD_TINY=1`: 1GPU and 4GPU greedy both `503 253 43 71 97 510 78 202`.
+
 - **2026-12-31, `.basalt` DeepSeek-V4.1 packs with STQ-Trellis PAIR1 routed experts, one GPU**
   (`src/basalt.h`, `src/stq_pair.h`, `zero/engine_basalt.h`, `zero/kernels/stq_pair.cl`, `src/gguf.h`, `src/quants.h`):
   - New format, no before number. The pack's dense / Engram tensors are GGUF views; basalt MXFP8 type 46 is decoded on

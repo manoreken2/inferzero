@@ -56,6 +56,10 @@ struct TpComm {
   std::vector<int> half;   // per shard: the half its next part goes to
   std::vector<float> mtp_max;
   std::vector<int> mtp_id, vocab_start;
+  // The 4GPU DeepSeek-V4.1 DSpark draft IDs: the owner (GPU 0) publishes them once per draft call; no per-draft argmax.
+  static constexpr int kDsdMaxDrafts = 16;
+  int dsd_n = 0;
+  int dsd_ids[kDsdMaxDrafts] = {};
   // The split MTP draft step (Engine::mtp_draft_split): GPU 0 runs the MTP layer and publishes its last row here
   // (n_embd floats, host memory); every shard applies its slice of the head, then the per-shard max / id / sum of
   // exponentials meet in mtp_max / mtp_id / mtp_den and GPU 0 publishes stop / continue in mtp_ctl.
@@ -430,6 +434,43 @@ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
   set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
   tp_run(a, "tp_add", ks.add, (n + 255) / 256 * 256, 256);
   c.half[r] = h ^ 1;
+}
+
+// The .basalt MoE combine in the one-GPU summation order (tp_moe_combine_exact in tp_moe_combine). Every shard
+// copies the weighted rows of its owned experts (my_[inv_host[i]]) to host memory at choice index i; every shard then
+// sums all NU rows per token in choice order and adds the shared expert, as moe_combine does on one GPU. This keeps
+// the block output bit for bit the one-GPU one, so the next layers' discrete choices (indexer top-k and routing) see
+// the same hidden states. The host buffer is used at offset 0 (the MoE combine is the only sum of a DeepSeek layer;
+// the barriers after each block keep the next layer's copies from overwriting rows still being read).
+inline void Engine::tp_moe_combine_exact(int T, const int* inv_host) {
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank, E = hp.n_embd, nu = hp.n_expert_used;
+  tp_build();
+  tp_wrap_host();
+  const size_t cap_rows = (size_t)2 * c.n * c.slot_floats / (size_t)E;
+  const int max_tok = nu > 0 ? (int)(cap_rows / (size_t)nu) : 0;
+  if (max_tok < 1) throw std::runtime_error("tensor parallel: no room in the host buffer for the ordered MoE combine");
+  for (int t0 = 0; t0 < T; t0 += max_tok) {
+    const int nt = std::min(max_tok, T - t0);
+    for (int t = 0; t < nt; ++t)
+      for (int k = 0; k < nu; ++k) {
+        const int s = inv_host[(size_t)(t0 + t) * nu + k];
+        if (s < 0) continue;
+        const size_t dst = ((size_t)t * nu + (size_t)k) * (size_t)E;
+        ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.host + dst, my_->ptr + (size_t)s * E * 4,
+                                               (size_t)E * 4, nullptr, 0, nullptr));
+      }
+    const auto tw = std::chrono::steady_clock::now();
+    zrt::sync();
+    c.barrier(r);
+    c.wait_ms[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+    ++c.reduces[r];
+    set_args(k_tp_moe_combine_exact_, 0, hco_, tp_host_, msh_, sgate_, E, nu, t0, nt);
+    size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)nt}, lws[2] = {256, 1};
+    run("tp_moe_combine_exact", k_tp_moe_combine_exact_, 2, gws, lws);
+    zrt::sync();
+    c.barrier(r);
+  }
 }
 
 // The f16 reduce-scatter (prompt chunks). GPU r owns rows [rows * r / N, rows * (r + 1) / N). In the half of the
@@ -912,6 +953,23 @@ inline int Engine::mtp_global_argmax(float local_max, int local_id, bool reduced
   return token;
 }
 
+inline void Engine::dsd_broadcast(bool publish, std::vector<int>& drafts) {
+  if (!tp_on() || opt.tp_size <= 1 || !tp_) return;
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank;
+  if (publish) {
+    const int n = std::min((int)drafts.size(), TpComm::kDsdMaxDrafts);
+    c.dsd_n = n;
+    for (int i = 0; i < n; ++i) c.dsd_ids[i] = drafts[(size_t)i];
+  }
+  c.barrier(r);
+  if (!publish) {
+    const int n = std::clamp(c.dsd_n, 0, TpComm::kDsdMaxDrafts);
+    drafts.assign(c.dsd_ids, c.dsd_ids + n);
+  }
+  c.barrier(r);  // (the owner writes the next draft call only after every shard copied this one)
+}
+
 inline void Engine::tpo_loop() {
   TpOverlap& o = *tpo_;
   TpComm& c = *tp_;
@@ -1295,7 +1353,7 @@ class TpEngine {
                                  std::to_string(shards_[r]->max_chunk) + ", ctx " + std::to_string(shards_[r]->ctx) +
                                  "): give --budget, --chunk and --ctx");
     for (int r = 1; r < n; ++r) comm_.vocab_start[r] = comm_.vocab_start[r - 1] + shards_[r - 1]->n_logits();
-    comm_.mtp_on = e0.mtp_placed();
+    comm_.mtp_on = e0.mtp_placed() || e0.has_mtp;  // (DSpark has no nextn block but drafts on the owner)
     for (int r = 0; r < n; ++r) shards_[r]->mtp_split_on_ = comm_.mtp_on;
     comm_.mtp_row.assign((size_t)e0.hp.n_embd, 0.0f);
     if (o.mtp) zlog::eprintf("inferzero: MTP drafting on the split: %s\n", comm_.mtp_on ? "on (the MTP layer is on GPU 0)" : "off (copy drafting only)");

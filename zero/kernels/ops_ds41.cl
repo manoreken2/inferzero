@@ -856,6 +856,71 @@ __kernel void dsd_attn(__global const float* q, __global const float* kb, __glob
   __global float* out = att + ((size_t)g * Mp + t) * (hpg * D) + (h % hpg) * D + l * 32;
   for (int i = 0; i < 32; ++i) out[i] = o[i];
 }
+// DeepSeek-V4.1 DSpark GPU head: one draft's Markov row from the BF16 table and the confidence from hidden | markov.
+// markov_w1 is [vocab][R] bf16, conf is [E | R] f32. grid (256), local (256, 1): one float a thread at R = 256.
+__kernel void dsd_markov_gather(__global const ushort* w1, __global const int* tokp, int R, int E,
+                                __global const float* conf, __global const float* hidden, int row,
+                                __global float* markov, __global float* conf_out, int conf_row) {
+  const int l = get_local_id(0), n = get_local_size(0);
+  const int tok = tokp[0];
+  float dot = 0.0f;
+  for (int r = l; r < R; r += n) {
+    const float v = as_float((uint)w1[(size_t)tok * R + r] << 16);
+    markov[r] = v;
+    dot += conf[E + r] * v;
+  }
+  __global const float* h = hidden + (size_t)row * E;
+  for (int j = l; j < E; j += n) dot += conf[j] * h[j];
+  dot = work_group_reduce_add(dot);
+  if (l == 0) conf_out[conf_row] = 1.0f / (1.0f + exp(-dot));
+}
+// Argmax of base_logits[row] + markov bias, ties to the lower id. One work-group of 256. Writes into the draft row's
+// slot and updates tokp for the next Markov step, so the whole chain runs on the GPU with no host read per draft.
+__kernel void dsd_argmax_bias(__global const float* base, int row, int nloc, __global const float* bias,
+                              __global int* out_id, int out_row, __global int* tokp, __global float* out_val,
+                              int val_row) {
+  __local float sv[256];
+  __local int si[256];
+  const int l = get_local_id(0), n = get_local_size(0);
+  float bv = -INFINITY;
+  int bi = nloc;
+  __global const float* br = base + (size_t)row * nloc;
+  for (int j = l; j < nloc; j += n) {
+    const float v = br[j] + bias[j];
+    if (v > bv || (v == bv && j < bi)) {
+      bv = v;
+      bi = j;
+    }
+  }
+  sv[l] = bv;
+  si[l] = bi;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int s = n / 2; s > 0; s >>= 1) {
+    if (l < s) {
+      const float ov = sv[l + s];
+      const int oi = si[l + s];
+      if (ov > sv[l] || (ov == sv[l] && oi < si[l])) {
+        sv[l] = ov;
+        si[l] = oi;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if (l == 0) {
+    const int pick = si[0] < nloc ? si[0] : 0;
+    out_id[out_row] = pick;
+    out_val[val_row] = sv[0];
+    tokp[0] = pick;
+  }
+}
+
+// Replicate one anchor embedding row into the hyper-connection streams of block row 0: x[c][E] = row[E].
+// grid (ceil(E/256)*256, DS_HC), local (256, 1)
+__kernel void dsd_fill_anchor(__global float* x, __global const float* row, int E) {
+  const int i = get_global_id(0), c = get_group_id(1);
+  if (i < E) x[(size_t)c * E + i] = row[i];
+}
+
 // Un-normed collapse of the streams with the mix's pre weights (first HC entries): out[t][E]. grid (256, T), local (256, 1).
 __kernel void dsd_collapse_raw(__global const float* x, __global const float* mix, int E, __global float* out) {
   const int t = get_group_id(1), l = get_local_id(0);

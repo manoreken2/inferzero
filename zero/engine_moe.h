@@ -2,10 +2,29 @@
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
+  // (ARC_HOST_PROF: the whole MoE block's wall, router and shared expert included; .basalt's legacy basalt-prof line
+  //  keeps its own timing from inside basalt_layer_moe, after the router)
+  void layer_moe(Layer& L, int T, int Mp) {
+    if (!hprof_.active) {
+      layer_moe_body(L, T, Mp);
+      return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    struct HProfMoe {
+      HostProf& p;
+      std::chrono::steady_clock::time_point t0;
+      ~HProfMoe() {
+        p.layer_ms += HostProf::ms(t0, std::chrono::steady_clock::now());
+        ++p.moe_layers;
+      }
+    } prof{hprof_, t0};
+    layer_moe_body(L, T, Mp);
+  }
+
   // Mixture-of-experts FFN (qwen35moe): x += sigmoid(g . h) * shared(h) + sum_k w_k * expert_k(h), h = norm(x), over
   // the top n_expert_used experts of the router softmax (weights renormalized over the selection). The (token,
   // expert) pairs are grouped by expert into slots; tiles of up to `tm` slots of one expert are the GEMM rows.
-  void layer_moe(Layer& L, int T, int Mp) {
+  void layer_moe_body(Layer& L, int T, int Mp) {
     zrt::note_layer = L.il;
     zrt::note_T = T;
     const int E = hp.n_embd, F = hp.n_ff_exp, Fs = hp.n_ff_shexp, NR = hp.router_rows(), NU = hp.n_expert_used;
@@ -276,7 +295,9 @@
       //  gap_end below; the split path's reads and gaps in expert_stats, engine_stream.h)
       gap_t0_ = hclk::now();
       gap_on_ = true;
-      split_read_ms_ += std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
+      const double split_rd_ms = std::chrono::duration<double, std::milli>(gap_t0_ - tr).count();
+      split_read_ms_ += split_rd_ms;
+      if (hprof_.active) hprof_.route_ms += split_rd_ms;
       ++split_reads_;
       xpredict_after_read(L, tl1);  // (ARC_XPREDICT: its stats, and the next layer's prediction for its read-ahead)
       xt_hit_h_.assign(1, 0);
@@ -373,7 +394,11 @@
       std::vector<int> ids;
       for (const auto* v : {&xt_hit_h_, &xt_miss_h_})
         for (int t = 0; t < (*v)[0]; ++t) ids.push_back((*v)[1 + 3 * t]);
-      if (!ids.empty()) xc_->ensure(L.il, ids.data(), ids.size(), false, false);
+      if (!ids.empty()) {
+        const auto t_ens = std::chrono::steady_clock::now();
+        xc_->ensure(L.il, ids.data(), ids.size(), false, false);
+        if (hprof_.active) hprof_.ensure_ms += HostProf::ms(t_ens, std::chrono::steady_clock::now());
+      }
     } else if (xc_ && !skip_x) {
       stream_layer(L, T, ex.use_gemm_gu, tl1.empty() ? nullptr : tl1.data());
     }

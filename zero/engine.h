@@ -8,6 +8,8 @@
 // budget, otherwise decoded just in time before each GEMM (zero/kernels/decode.cl). Q8_0 uses its own repacked form.
 #pragma once
 #include "clrt.h"
+#include "host_prof.h"
+#include "dsd_policy.h"
 #include "xcache.h"
 #include "npu/npu_rt.h"  // (the NPU experiment, ARC_NPU=1: zero/npu/engine_npu.h)
 #include "../src/gguf.h"
@@ -213,6 +215,7 @@ class Engine {
 
  public:
   int mtp_global_argmax(float local_max, int local_id, bool reduced);
+  void dsd_broadcast(bool publish, std::vector<int>& drafts);  // (4GPU DSpark: owner's draft IDs to every shard)
   const std::vector<float>& spec_rows_host() const { return spec_logits_host_; }  // (verify()'s rows, n_logits() each)
   bool last_draft_copied() const { return copy_used_; }
   bool mtp_split_on_ = false;  // (a split: GPU 0 holds the MTP layer, set on every shard after the load)
@@ -594,6 +597,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   static uint64_t raw_bytes(const GpuWeight& w) {
     return (uint64_t)w.N * (w.K / 256) * (w.type == kHcQ8S ? 320 : gguf_sb_bytes(w.type));
   }
+  // (ARC_HOST_PROF / ARC_BASALT_PROF: host time outside the kernels, zero/host_prof.h; the reset, TP/XCache
+  //  snapshots and line below are defined after engine_tp.h, where TpComm is complete)
+  HostProf hprof_;
+  bool hprof_lm_ = false;  // (forward_layer_major owns the reset/finish: its chunks call run_layer repeatedly)
+  bool hprof_legacy() const { return hprof_.basalt && !hprof_.host && hp.basalt; }
+  void hprof_reset();
+  void hprof_finish(int T);
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
   // (--prof / --prof-gen: the kernels each row's launches ran, by their build names: runz prints them with ARC_GRF set,
@@ -658,6 +668,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   size_t gpu_bytes = 0;
   size_t left_out_bytes = 0;  // (the model's matrices EngineOptions::no_weights left out, engine_load.h: gemm_check's load line)
   double load_ms = 0;
+  double load_map_ms_ = 0, load_xform_ms_ = 0, load_unmap_ms_ = 0, load_xform_bytes_ = 0;  // (ARC_LOAD_PROF)
+  double load_requant_ms_ = 0, load_requant_bytes_ = 0;  // (ARC_LOAD_PROF: CPU float/MXFP8 -> Q8_0 before upload)
 
   Engine(const std::string& path, const EngineOptions& o) : opt(o), f_(path), path_(path) {
     plan_dev_ = &zrt::D();  // (this engine's GPU: the caller set zrt::cur to it; ARC_GEMM_PLAN's memory line)
@@ -789,7 +801,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                            : !opt.dspark.empty() && hp.ds41 ? 5
                                            : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
+    auto lp_plan = t0, lp_setup = t0, lp_weights = t0, lp_alloc = t0;
     plan_weights();
+    lp_plan = std::chrono::steady_clock::now();
     stream_ = hp.moe_std && opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM") && !hp.basalt;
     if (f_.has("inferzero.package") && !stream_)  // (a package keeps its experts only in the expert file)
       throw std::runtime_error("this is an inferzero package: it runs with expert streaming only (no --no-stream)");
@@ -1007,6 +1021,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!opt.dry && hp.ssm_nv > 0) gdna_init();  // (its products made ahead, ARC_GDN_AHEAD: the same file)
     if (!opt.dry && k_attn_q8_) attnx_init();      // (the prompt attention on XMX, ARC_ATTN_XMX=1: the same file)
     if (!opt.dry && k_attn_q8_) attnfx_init();     // (the prompt attention as flash attention on XMX, ARC_ATTN_FX=1: the same file)
+    lp_setup = std::chrono::steady_clock::now();
     {  // (the scripts' progress bar: the bytes of the tensors uploaded here, not the experts streamed from the SSD)
       // (kept on the host and read row by row: the token embedding when the model has its own output head, Gemma 4
       //  E2B / E4B's per-layer embeddings; E4B's bar stalled at ~60 % and jumped with them counted)
@@ -1037,11 +1052,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                 std::min(ctx, (hp.n_swa + max_chunk + swa_margin() + 255) / 256 * 256), host_gemv_note().c_str());
       if (!opt.dry) loadp::step(loadp::st().what, total, total);
     }
+    lp_weights = std::chrono::steady_clock::now();
     {
       const size_t g0 = gpu_bytes;
       alloc_buffers();
       mem_bufs_ = gpu_bytes - g0;
     }
+    lp_alloc = std::chrono::steady_clock::now();
     outch_init();  // (ARC_OUTCH=1: the matrices' columns, zero/engine_outch.h)
     kv_drift_check();  // (a tight model: plan_tight's KV estimate against what was allocated, engine_sessions.h)
     h8_e2e_check();  // (one H8 prompt GEMM replayed end to end on random rows, engine_h8.h)
@@ -1062,6 +1079,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       size_expert_cache();
     }
+    if (hp.basalt) basalt_cache_alloc();  // (the spare VRAM keeps selected .basalt routed experts on each GPU)
     note_load_memory();
     buffers_placement_check();  // (the model's own large buffers in system memory? #93, engine_stream.h)
     // (--ctx auto: room for an expert cache of 90 % of the experts, as far as what the weights and buffers leave
@@ -1122,7 +1140,18 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // the GGUF pages read while loading leave the working set (standby: Windows reuses them when it needs RAM)
     plat::trim_working_set();
     clFinish(cl_.queue);
-    load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto t_end = std::chrono::steady_clock::now();
+    load_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+    if (getenv("ARC_LOAD_PROF")) {
+      auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      zlog::eprintf("inferzero: load profile: plan %.0f ms, setup %.0f ms, weights %.0f ms, buffers %.0f ms, tail %.0f ms, total %.0f ms"
+                    " | uploads %.2f GB: map %.0f ms, cpu transform %.0f ms, unmap %.0f ms | requant %.2f GB in %.0f ms\n",
+                    ms(t0, lp_plan), ms(lp_plan, lp_setup), ms(lp_setup, lp_weights), ms(lp_weights, lp_alloc),
+                    ms(lp_alloc, t_end), load_ms, load_xform_bytes_ / 1e9, load_map_ms_, load_xform_ms_, load_unmap_ms_,
+                    load_requant_bytes_ / 1e9, load_requant_ms_);
+    }
     // (said with where it lives and why, as the server's line for a fully resident copy: a large copy on an iGPU is
     //  the system's RAM, never silent, the user, 2026-12-02: "user must be aware of this")
     if (w8_part_n_ > 0)
@@ -1328,6 +1357,21 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                std::to_string(x_views_.empty() ? 0 : lm_seg_));
     deferred_ = false;
     ring_guard(n);  // (each layer writes the whole span: see forward)
+    // (a layer-major segment calls layer 0 and the last layer once per chunk: reset once per segment and print when
+    //  its whole layer pass ends; run_layer leaves the profile alone inside this scope)
+    struct HProfLM {
+      Engine& e;
+      int n, ex0;
+      bool prev;
+      HProfLM(Engine& e_, int n_) : e(e_), n(n_), ex0(std::uncaught_exceptions()), prev(e_.hprof_lm_) {
+        e.hprof_lm_ = true;
+        if (e.hprof_.on()) e.hprof_reset();
+      }
+      ~HProfLM() {
+        if (e.hprof_.active && std::uncaught_exceptions() == ex0) e.hprof_finish(n);
+        e.hprof_lm_ = prev;
+      }
+    } hprof_lm{*this, n};
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
     // (the experts' deep prefetch, see stream_layer, and their order in the cache, xcache.h SegmentOrder)
     struct SegN {
@@ -2386,6 +2430,21 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
   int prof_group_ = -1;  // ARC_PROF_LAYERS=n: profile names carry the layer group (il / n)
   void run_layer(Layer& L, int T, int Mp) {
+    // (a pass's first layer resets the host profile before its attention sums and MoE; the last prints it after all
+    //  of its layers. A layer split has these bounds per stage; a non-main layer (MTP, drafter) is left out)
+    struct HProfRun {
+      Engine& e;
+      const Layer& L;
+      int T, ex0;
+      HProfRun(Engine& e_, const Layer& L_, int T_) : e(e_), L(L_), T(T_), ex0(std::uncaught_exceptions()) {
+        if (!e.hprof_lm_ && e.hprof_.on() && L.il >= e.pp_lo() && L.il < e.pp_hi() && L.il == e.pp_lo())
+          e.hprof_reset();
+      }
+      ~HProfRun() {
+        if (e.hprof_lm_ || !e.hprof_.active || std::uncaught_exceptions() != ex0) return;
+        if (L.il == e.pp_hi() - 1) e.hprof_finish(T);
+      }
+    } hprof_run{*this, L, T};
     static const int pg = getenv("ARC_PROF_LAYERS") ? atoi(getenv("ARC_PROF_LAYERS")) : 0;
     prof_group_ = pg > 0 ? L.il / pg : -1;
     // (the hang marker's layer= and rows=, #114: two stores a layer, src/gpu_fail.h. Kept after the layer: the launches
@@ -2764,3 +2823,68 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "mgpu/engine_tp.h"  // (multi-GPU: TpEngine)
 #include "mgpu/engine_pp.h"  // (multi-GPU by layers: PpEngine, --split layer)
+
+// ARC_HOST_PROF / ARC_BASALT_PROF's reset and line (TpComm complete here: snapshot this shard's sum counters).
+inline void Engine::hprof_reset() {
+  HostProf& p = hprof_;
+  p.active = true;
+  p.route_ms = p.ensure_ms = p.preload_ms = p.upload_ms = p.layer_ms = p.basalt_layer_ms = 0;
+  p.xread_ms = p.xwait_ms = p.tp_wait_ms = 0;
+  p.experts = p.bytes = p.moe_layers = p.ssd_bytes = 0;
+  p.tp_reduces = 0;
+  if (xc_) {
+    p.xread0 = xc_->read_ms;
+    p.xwait0 = xc_->wait_ms;
+    p.bytes0 = xc_->st.bytes_read.load();
+  } else {
+    p.xread0 = p.xwait0 = 0;
+    p.bytes0 = 0;
+  }
+  if (tp_ && opt.tp_rank < (int)tp_->wait_ms.size()) {
+    p.tp_wait0 = tp_->wait_ms[(size_t)opt.tp_rank];
+    p.tp_reduces0 = (uint64_t)std::max<int64_t>(0, tp_->reduces[(size_t)opt.tp_rank]);
+  } else {
+    p.tp_wait0 = 0;
+    p.tp_reduces0 = 0;
+  }
+}
+
+inline void Engine::hprof_finish(int T) {
+  HostProf& p = hprof_;
+  if (!p.active) return;
+  p.active = false;
+  if (xc_) {
+    p.xread_ms = xc_->read_ms - p.xread0;
+    p.xwait_ms = xc_->wait_ms - p.xwait0;
+    const uint64_t b = xc_->st.bytes_read.load();
+    p.ssd_bytes = b >= p.bytes0 ? b - p.bytes0 : 0;
+  }
+  if (tp_ && opt.tp_rank < (int)tp_->wait_ms.size()) {
+    p.tp_wait_ms = tp_->wait_ms[(size_t)opt.tp_rank] - p.tp_wait0;
+    const int64_t r = tp_->reduces[(size_t)opt.tp_rank];
+    p.tp_reduces = r >= 0 ? (uint64_t)r - p.tp_reduces0 : 0;
+  }
+  if (hprof_legacy()) {
+    zlog::eprintf("basalt-prof: T=%d layers=%d experts=%llu bytes=%.2f GB, preload=%.1f ms upload(wait)=%.1f ms "
+                  "route(read wait)=%.1f ms layer wall=%.1f ms\n",
+                  T, hp.n_layer, (unsigned long long)p.experts, p.bytes / 1e9, p.preload_ms, p.upload_ms, p.route_ms,
+                  p.basalt_layer_ms);
+    return;
+  }
+  char b[768];
+  int k = snprintf(b, sizeof b,
+                   "host-prof: rank=%d/%d T=%d moe_layers=%llu route(read wait)=%.1f ms ensure=%.1f ms preload=%.1f ms "
+                   "upload(wait)=%.1f ms moe wall=%.1f ms",
+                   opt.tp_rank, opt.tp_size, T, (unsigned long long)p.moe_layers, p.route_ms, p.ensure_ms, p.preload_ms,
+                   p.upload_ms, p.layer_ms);
+  auto add = [&](const char* fmt, auto... args) {
+    if (k > 0 && k < (int)sizeof b) {
+      const int n = snprintf(b + k, sizeof b - (size_t)k, fmt, args...);
+      if (n > 0) k = std::min((int)sizeof b - 1, k + n);
+    }
+  };
+  if (p.experts || hp.basalt) add(", experts=%llu bytes=%.2f GB", (unsigned long long)p.experts, p.bytes / 1e9);
+  if (xc_) add(", SSD=%.2f GB in %.1f ms, prefetch wait=%.1f ms", p.ssd_bytes / 1e9, p.xread_ms, p.xwait_ms);
+  if (tp_ || p.tp_reduces) add(", TP sums=%llu sums(wait)=%.1f ms", (unsigned long long)p.tp_reduces, p.tp_wait_ms);
+  zlog::eprintf("%s\n", b);
+}

@@ -110,6 +110,22 @@ __kernel void tp_moe_combine(__global float* out, __global const float* sh, __gl
   out[(size_t)t * N + c] = shared ? v + sgate[t] * sh[(size_t)t * N + c] : v;
 }
 
+// moe_combine in the one-GPU order: rows[t*nu + k] are the selected experts' weighted outputs (in choice order) that
+// the shards gathered into host memory; tokens [t0, t0 + nt) are combined. Same sum and shared-expert expression as
+// moe_combine (z = 1) on one GPU, so a split model's block output is bit for bit the one-GPU one.
+// grid (N, nt), local (256, 1)
+__kernel void tp_moe_combine_exact(__global float* out, __global const float* rows, __global const float* sh,
+                                   __global const float* sgate, int N, int nu, int t0, int nt) {
+  const int c = get_global_id(0), t = get_global_id(1);
+  if (c >= N || t >= nt) return;
+  const size_t rb = (size_t)t * nu * N + (size_t)c;
+  float v = 0.0f;
+  for (int k = 0; k < nu; ++k) v += rows[rb + (size_t)k * N];
+  const size_t i = (size_t)(t0 + t) * N + (size_t)c;
+  const float x0 = 0.0f;
+  out[i] = x0 + (v + sgate[t0 + t] * sh[i]);
+}
+
 // rows of `ld` values (a GEMM's output padded to its tiles of 16) packed to rows of n
 __kernel void tp_pack(__global const float* src, int ld, __global float* dst, int n, int rows) {
   const int c = get_global_id(0), r = get_global_id(1);

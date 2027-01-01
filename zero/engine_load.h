@@ -237,6 +237,12 @@
       return nullptr;
     }
     loadp::add((double)nbytes);
+    const bool lprof = getenv("ARC_LOAD_PROF") != nullptr;
+    auto lp_now = [] { return std::chrono::steady_clock::now(); };
+    auto lp_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto lp0 = lp_now();
     cl_int err;
     cl_mem m;
     uint8_t* dst;
@@ -254,6 +260,7 @@
       dst = (uint8_t*)clEnqueueMapBuffer(cl_.queue, m, CL_TRUE, CL_MAP_WRITE, 0, total, 0, nullptr, nullptr, &err);
       CL_CHECK(err);
     }
+    const auto lp1 = lp_now();
     const int64_t chunks = (int64_t)((nsb + 4095) / 4096);
 #pragma omp parallel for schedule(static)
     for (int64_t ch = 0; ch < chunks; ++ch) {
@@ -268,8 +275,15 @@
         for (size_t i = s0; i + 1 < s1; i += 2) iq3s_tile_pair(dst + i * bp);
     }
     memset(dst + nsb * bp, 0, kRawSlack);
+    const auto lp2 = lp_now();
     if (!host) CL_CHECK(clEnqueueUnmapMemObject(cl_.queue, m, dst, 0, nullptr, nullptr));
     else host_src_note(m, type, data, nbytes, nsb);  // (ARC_HOST_CPU: the CPU's GEMV of it, zero/cpu/engine_hostcpu.h)
+    if (lprof) {
+      load_map_ms_ += lp_ms(lp0, lp1);
+      load_xform_ms_ += lp_ms(lp1, lp2);
+      load_unmap_ms_ += lp_ms(lp2, lp_now());
+      load_xform_bytes_ += (double)nbytes;
+    }
     return m;
   }
 
@@ -552,8 +566,14 @@
     up_name_ = name;
     if (float_type(t.type)) {
       note_requant(t.type);
+      const bool lprof = getenv("ARC_LOAD_PROF") != nullptr;
+      const auto rq0 = std::chrono::steady_clock::now();
       // (in row blocks: the same bytes as the whole matrix at once, without N x K floats in RAM)
       const auto q8 = requant_rows_q8_0(t.type, t.data, t.nbytes / (size_t)N, N, K);
+      if (lprof) {
+        load_requant_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rq0).count();
+        load_requant_bytes_ += (double)t.nbytes;
+      }
       return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K, weight_role(name));
     }
     return make_weight(t.type, t.data, t.nbytes, N, K, weight_role(name));
@@ -1090,7 +1110,11 @@
     if (hp.gemma && !opt.dflash.empty())
       throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
                                "--mtp-model, or the drafter next to the model)");
+    const auto lw_head0 = std::chrono::steady_clock::now();
     if (pp_last()) load_head();
+    if (getenv("ARC_LOAD_PROF"))
+      zlog::eprintf("inferzero: load profile: head %.0f ms\n",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lw_head0).count());
     if (hp.hc && has_ple()) load_ple_table();
     if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();

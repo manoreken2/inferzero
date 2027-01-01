@@ -180,6 +180,31 @@
     const bool want_lp = body["logprobs"].as_bool(false);
     const int top_lp = (int)body["top_logprobs"].as_clamped(0, 0, 20);
     const bool usage_in_stream = body["stream_options"]["include_usage"].as_bool(false);
+    // (WP5: sampled requests decode without drafts, so turn the DSpark drafter's taps, commits and draft work off
+    //  for the whole request; the loaded drafter then adds no prompt or decode overhead.  Greedy requests keep it.)
+    static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
+    const bool dsp_off = (eng_.dsp_on() || eng_.dsd_on()) && sp.temperature > 0.0f && !dsp_sampled;
+    if (dsp_off) {
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        LOG_INF("DSpark drafts for greedy requests (temperature 0) only: a sampled request decodes without drafts "
+                "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
+    }
+    struct DsdOff {
+      Engine& e;
+      bool prev_dsd, prev_dsp;
+      DsdOff(Engine& en, bool off)
+          : e(en), prev_dsd(en.dsd_runtime_enabled()), prev_dsp(en.dsp_runtime_enabled()) {
+        if (off) {
+          e.dsd_set_runtime(false);
+          e.dsp_set_runtime(false);
+        }
+      }
+      ~DsdOff() {
+        e.dsd_set_runtime(prev_dsd);
+        e.dsp_set_runtime(prev_dsp);
+      }
+    } dsd_off{eng_, dsp_off};
 
     // Gemma 4: an assistant message with tool calls goes in without its reasoning. The template keeps that reasoning
     // while the turn's tool rounds go on and drops it once the user writes again, so the next turn's prompt differed
@@ -820,17 +845,9 @@
     // Speculative decoding with the MTP block: after a token is chosen, the block drafts the following one and the
     // model processes both in one pass. The next token is still sampled from the model's own distribution; the
     // draft is kept only if it is exactly that token, so the output distribution is unchanged.
-    // (Inkling 2's DSpark drafts greedily: for a sampled request (temperature > 0) few drafts would be the sampled
-    //  token, and each verification runs its rows through the experts, so it decodes without drafts unless
-    //  ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
-    static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
-    const bool dsp_off = (eng_.dsp_on() || eng_.dsd_on()) && sp.temperature > 0.0f && !dsp_sampled;
-    if (dsp_off) {
-      static std::atomic<bool> said{false};
-      if (!said.exchange(true))
-        LOG_INF("DSpark drafts for greedy requests (temperature 0) only: a sampled request decodes without drafts "
-                "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
-    }
+    // (Inkling 2's DSpark drafts greedily and DeepSeek-V4.1's DSpark too: for a sampled request (temperature > 0) few
+    //  drafts would be the sampled token, and each verification runs its rows through the experts, so it decodes
+    //  without drafts unless ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
     const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
     const size_t V = eng_.hp.n_vocab;
     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens

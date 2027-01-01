@@ -495,6 +495,18 @@ input features = mean over the 4 streams of the hidden state entering layers 37,
 `main_proj` (3E -> E) + `main_norm`; final stage has a Markov head (rank 256) and an f32 confidence head; embedding and
 LM head shared with the main model.
 
+Inferzero's small validation path (2027-01-01): `make_tiny_deepseek41 target.gguf --dspark draft.gguf` writes a tiny
+`dflash` drafter with the real tensor names but the tiny model's widths, and `ARC_DSD_TINY=1` lets the loader accept
+those widths (the default still enforces the real shape). Run it with the ordinary engine:
+
+```
+set ARC_DSD_TINY=1
+bin\runz.exe target.gguf "The capital of France is" --ctx 128 --n 8 --dspark draft.gguf
+```
+
+It exercises taps / ring commits, the 5-row non-causal block, GPU head, adaptive policy and acceptance in about a
+second on a Pro B60, on 1 or 4 GPUs. The block always runs all 5 rows, as Basalt's `kT = 5`; only `n_out` is limited.
+
 ---
 
 ## 4. Where llama.cpp differs from the reference, and open questions

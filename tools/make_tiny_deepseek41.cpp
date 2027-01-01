@@ -364,12 +364,14 @@ std::vector<int64_t> primes_from(int64_t start, int n, std::set<int64_t>& used) 
 int main(int argc, char** argv) {
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
     printf("usage: make_tiny_deepseek41 OUT.gguf [--seed N] [--nu N] [--heads N] [--real] [--unsloth] [--q5_1-down]\n"
-           "       [--exps-type q4_1|q5_0|q8_1|q5_1]  (every expert matrix in that type: the GPU decode's tests, #88)\n");
+           "       [--exps-type q4_1|q5_0|q8_1|q5_1]  (every expert matrix in that type: the GPU decode's tests, #88)\n"
+           "       [--dspark DRAFT.gguf]  (a tiny DeepSeek-V4.1 DSpark drafter for OUT, run with ARC_DSD_TINY=1)\n");
     return argc < 2 ? 1 : 0;
   }
   const std::string out = argv[1];
   uint64_t seed = 41;
   bool real = false, uns = false, q51 = false;
+  std::string dspark_out;  // (--dspark FILE: a tiny DeepSeek-V4.1 DSpark drafter, the real one's names and keys)
   uint32_t xt = 0;  // (--exps-type: the experts' type, 0: as before)
   int heads = -1, nu = -1;
   for (int i = 2; i < argc; ++i) {
@@ -384,6 +386,7 @@ int main(int argc, char** argv) {
     else if (a == "--nu") nu = atoi(next());  // (experts per token; --nu 16 = every expert, no selection to flip on near-ties)
     else if (a == "--unsloth") uns = true;
     else if (a == "--q5_1-down") q51 = true;
+    else if (a == "--dspark") dspark_out = next();
     else if (a == "--exps-type") {
       const std::string t = next();
       xt = t == "q4_1" ? GGML_Q4_1 : t == "q5_0" ? GGML_Q5_0 : t == "q8_1" ? GGML_Q8_1 : t == "q5_1" ? GGML_Q5_1 : 0;
@@ -394,6 +397,10 @@ int main(int argc, char** argv) {
   if (real) real_config();
   if (heads > 0) H = heads;
   if (nu > 0) NU = nu;
+  if (!dspark_out.empty() && real) {
+    fprintf(stderr, "make_tiny_deepseek41: --dspark is for the default tiny model, not --real\n");
+    return 2;
+  }
   try {
     Rng rng(seed);
     Model w;
@@ -596,6 +603,95 @@ int main(int argc, char** argv) {
     }
     w.write(out);
     printf("%s: %zu tensors, %zu keys, Engram rows %lld\n", out.c_str(), w.ts.size(), w.kv.size(), (long long)n_rows);
+    if (!dspark_out.empty()) {
+      // A tiny DeepSeek-V4.1 DSpark drafter for this model, with the real drafter's keys and tensor names but the
+      // target's small widths (ARC_DSD_TINY=1 relaxes the real-shape check in the loader). It lets the 3-layer
+      // non-causal block, taps, ring, Markov/confidence head and acceptance run end to end on a small GPU model.
+      const int DL = 3, DW = SWA, DR = 256, DB = 5, DF = FF, DNE = NE, DNU = 3;
+      const int dhcd = HC * E, dmix = (2 + HC) * HC, GK = H * D / G;
+      if (E % 256 || DF % 256 || DNE < DNU || H % G || QL % 256 || (G * OL) % 256 || R != 64 || D != 512) {
+        fprintf(stderr, "make_tiny_deepseek41: the current dimensions cannot make a tiny DSpark drafter\n");
+        return 2;
+      }
+      Model d;
+      const std::string q = "dflash.";
+      d.str("general.architecture", "dflash");
+      d.str("general.name", "DeepSeek-V4.1 tiny DSpark drafter (random weights, inferzero test)");
+      d.u32("general.alignment", 32);
+      d.u32(q + "block_count", DL);
+      d.u32(q + "context_length", 4096);
+      d.u32(q + "embedding_length", E);
+      d.u32(q + "feed_forward_length", DF);
+      d.u32(q + "attention.head_count", H);
+      d.u32(q + "attention.head_count_kv", 1);
+      d.u32(q + "attention.key_length", D);
+      d.u32(q + "rope.dimension_count", R);
+      d.f32(q + "rope.freq_base", 10000.0);
+      d.f32(q + "attention.layer_norm_rms_epsilon", 1e-20);
+      d.u32(q + "attention.q_lora_rank", QL);
+      d.u32(q + "attention.sliding_window", DW);
+      d.u32(q + "expert_count", DNE);
+      d.u32(q + "expert_used_count", DNU);
+      d.u32(q + "expert_feed_forward_length", DF);
+      d.u32(q + "expert_shared_count", NSH);
+      d.f32(q + "expert_weights_scale", 1.5);
+      d.b(q + "expert_weights_norm", true);
+      d.u32(q + "expert_gating_func", 4);
+      d.arr(q + "swiglu_clamp_exp", 6, std::vector<double>(DL, 10.0));
+      d.arr(q + "swiglu_clamp_shexp", 6, std::vector<double>(DL, 10.0));
+      d.arr(q + "attention.compress_ratios", 4, std::vector<int64_t>(DL, 0));
+      d.u32(q + "attention.output_group_count", G);
+      d.u32(q + "attention.output_lora_rank", OL);
+      d.u32(q + "hyper_connection.count", HC);
+      d.u32(q + "hyper_connection.sinkhorn_iterations", 20);
+      d.f32(q + "hyper_connection.epsilon", 1e-6);
+      d.b(q + "hyper_connection.single_pass", true);
+      d.u32(q + "block_size", DB);
+      d.b(q + "sample_from_anchor", true);
+      d.b(q + "has_confidence_head", true);
+      d.arr(q + "target_layers", 4, std::vector<int64_t>{NL - 3, NL - 2, NL - 1});
+      d.u32("tokenizer.ggml.mask_token_id", VOCAB - 1);
+
+      const uint32_t DQ8 = GGML_Q8_0, DF32 = GGML_F32, DBF16 = GGML_BF16;
+      const uint64_t dE = E, dV = VOCAB, dNE3 = DNE;
+      d.tensor("fc.weight", mat(E, DL * E), DQ8, S{dE, (uint64_t)DL * dE});
+      d.tensor("enc.output_norm.weight", normw(E), DF32, S{dE});
+      d.tensor("output_norm.weight", normw(E), DF32, S{dE});
+      d.tensor("conf_proj.weight", randn((size_t)(E + DR), 0.1), DF32, S{(uint64_t)(E + DR)});
+      d.tensor("markov_w1.weight", randn((size_t)VOCAB * DR, 0.1), DBF16, S{dV, (uint64_t)DR});
+      d.tensor("markov_w2.weight", randn((size_t)VOCAB * DR, 0.1), DBF16, S{dV, (uint64_t)DR});
+      for (int il = 0; il < DL; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        d.tensor(b + "attn_q_a.weight", mat(QL, E), DQ8, S{(uint64_t)QL, dE});
+        d.tensor(b + "attn_q_a_norm.weight", normw(QL), DF32, S{(uint64_t)QL});
+        d.tensor(b + "attn_q_b.weight", mat(H * D, QL), DQ8, S{(uint64_t)H * D, (uint64_t)QL});
+        d.tensor(b + "attn_kv.weight", mat(D, E), DQ8, S{(uint64_t)D, dE});
+        d.tensor(b + "attn_kv_a_norm.weight", normw(D), DF32, S{(uint64_t)D});
+        d.tensor(b + "attn_sinks.weight", randn(H, 0.5), DF32, S{(uint64_t)H});
+        d.tensor(b + "attn_norm.weight", normw(E), DF32, S{dE});
+        d.tensor(b + "ffn_norm.weight", normw(E), DF32, S{dE});
+        d.tensor(b + "exp_probs_b.bias", randn(DNE, 0.1), DF32, S{dNE3});
+        d.tensor(b + "attn_output_a.weight", mat(G * OL, GK), DQ8, S{(uint64_t)G * OL, (uint64_t)GK});
+        d.tensor(b + "attn_output_b.weight", mat(E, G * OL), DQ8, S{dE, (uint64_t)G * OL});
+        for (const char* site : {"attn", "ffn"}) {
+          d.tensor(b + "hc_" + site + "_fn.weight", mat(dmix, dhcd, 2.0), DF32, S{(uint64_t)dmix, (uint64_t)dhcd});
+          d.tensor(b + "hc_" + site + "_base.weight", randn(dmix, 0.5), DF32, S{(uint64_t)dmix});
+          F sc = randn(3, 0.2);
+          for (auto& x : sc) x += 1.0f;
+          d.tensor(b + "hc_" + site + "_scale.weight", sc, DF32, S{3});
+        }
+        d.tensor(b + "ffn_gate_inp.weight", mat(DNE, E, 8.0), DF32, S{dNE3, dE});
+        d.tensor(b + "ffn_gate_shexp.weight", mat(DF * NSH, E, 3.0), DQ8, S{(uint64_t)DF * NSH, dE});
+        d.tensor(b + "ffn_up_shexp.weight", mat(DF * NSH, E, 3.0), DQ8, S{(uint64_t)DF * NSH, dE});
+        d.tensor(b + "ffn_down_shexp.weight", mat(E, DF * NSH), DQ8, S{dE, (uint64_t)DF * NSH});
+        const uint64_t n3 = (uint64_t)DNE * DF * E;
+        d.tensor(b + "ffn_gate_exps.weight", randn(n3, 3 / std::sqrt((double)E)), DQ8, S{dNE3, (uint64_t)DF, dE});
+        d.tensor(b + "ffn_up_exps.weight", randn(n3, 3 / std::sqrt((double)E)), DQ8, S{dNE3, (uint64_t)DF, dE});
+        d.tensor(b + "ffn_down_exps.weight", randn(n3, 1 / std::sqrt((double)DF)), DQ8, S{dNE3, dE, (uint64_t)DF});
+      }
+      d.write(dspark_out);
+      printf("%s: dflash (DSpark), %zu tensors, %zu keys\n", dspark_out.c_str(), d.ts.size(), d.kv.size());
+    }
   } catch (const std::exception& e) {
     fprintf(stderr, "make_tiny_deepseek41: %s\n", e.what());
     return 1;
