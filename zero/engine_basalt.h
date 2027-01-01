@@ -281,6 +281,45 @@
     const auto t_layer = std::chrono::steady_clock::now();
     std::vector<StqPair> jobs;
     std::vector<int> inv_host;  // (multi-GPU ordered combine: choice index -> slot in my_, or -1)
+    // Multi-GPU routed experts: ARC_BASALT_DYN=1 assigns this layer's selected expert groups dynamically to the
+    // least loaded rank, as basalt does: group cost c = blob_bytes + alpha * pairs, greedy to the lightest rank.
+    // Every shard has the same routing and the same blob sizes, so all compute the same assignment; the ordered
+    // combine (tp_moe_combine_exact) uses only inv_host, so the result keeps the one-GPU sum order.  Opt-in and off
+    // by default: without cache awareness it moves experts away from the shard that cached them (measured slower
+    // with ARC_BASALT_CACHE_GB=auto; faster on a short uncached prompt, docs/before-after.md).  ARC_TP_SH_SPLIT=1
+    // always keeps the static expert ranges (its tp_moe_combine reads minv_).
+    const char* dyn_e = getenv("ARC_BASALT_DYN");
+    const bool dyn = tp_moe() && !tp_sh_split_ && opt.tp_size > 1 && dyn_e && atoi(dyn_e) != 0;
+    struct AllPair {
+      int expert, token, choice;
+      float weight;
+    };
+    auto assign_dynamic = [&](std::vector<AllPair>& all, int nchoices) {
+      std::sort(all.begin(), all.end(), [](const AllPair& a, const AllPair& b) { return a.expert < b.expert; });
+      inv_host.assign((size_t)nchoices, -1);
+      std::vector<double> load((size_t)opt.tp_size, 0.0);
+      const char* ae = getenv("ARC_BASALT_DYN_ALPHA");
+      const double alpha = ae ? atof(ae) : 2000000.0;
+      int slot = 0;
+      for (size_t i = 0; i < all.size();) {
+        size_t j = i + 1;
+        while (j < all.size() && all[j].expert == all[i].expert) ++j;
+        const double cost =
+            (double)basalt_.expert(L.il, all[i].expert).bytes + alpha * (double)(j - i);
+        int best = 0;
+        for (int r = 1; r < opt.tp_size; ++r)
+          if (load[(size_t)r] < load[(size_t)best]) best = r;
+        load[(size_t)best] += cost;
+        if (best == opt.tp_rank) {
+          for (size_t q = i; q < j; ++q) {
+            jobs.push_back(StqPair{all[q].expert, all[q].token, slot, all[q].weight});
+            inv_host[(size_t)all[q].choice] = slot;
+            ++slot;
+          }
+        }
+        i = j;
+      }
+    };
     const auto t_route = std::chrono::steady_clock::now();
     if (T == 1) {
       cl_kernel k = kernel("moe", defs, "moe_route1");
@@ -288,20 +327,30 @@
       if (hp.ds41) set_args(k, 6, ds_ebias(L));
       size_t g1 = 16, l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
-      if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this shard's expert tiles only; inv[s] = -1 for the others)
+      if (tp_moe() && !dyn) tp_moe_tiles1();  // (static multi-GPU: this shard's expert tiles only; inv[s] = -1)
       std::vector<int> tl(1 + 3 * (size_t)NU);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
       std::vector<float> wt((size_t)NU);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, swt_, CL_TRUE, 0, wt.size() * 4, wt.data(), 0, nullptr, nullptr));
-      if (tp_moe()) {
-        inv_host.resize((size_t)NU);
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
-                                      nullptr));
-      }
       const int nt = std::min(tl[0], NU);
-      for (int kk = 0; kk < nt; ++kk) {
-        const int slot = tl[2 + 3 * kk];
-        jobs.push_back(StqPair{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
+      if (dyn) {
+        std::vector<AllPair> all;
+        all.reserve((size_t)nt);
+        for (int kk = 0; kk < nt; ++kk) {
+          const int slot = tl[2 + 3 * kk];
+          all.push_back(AllPair{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
+        }
+        assign_dynamic(all, NU);
+      } else {
+        if (tp_moe()) {
+          inv_host.resize((size_t)NU);
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
+                                        nullptr));
+        }
+        for (int kk = 0; kk < nt; ++kk) {
+          const int slot = tl[2 + 3 * kk];
+          jobs.push_back(StqPair{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
+        }
       }
     } else {
       const int n = T * NU;
@@ -310,13 +359,13 @@
       if (hp.ds41) set_args(k, 7, ds_ebias(L));
       size_t gws[2] = {16, (size_t)T}, lws[2] = {16, 1};
       run("moe_route", k, 2, gws, lws);
-      if (tp_moe()) tp_moe_mask();  // (multi-GPU: the other shards' experts get no slots)
+      if (tp_moe() && !dyn) tp_moe_mask();  // (static multi-GPU: the other shards' experts get no slots)
       cl_kernel kscan = kernel("moe", defs, "moe_scan");
       set_args(kscan, 0, mcount_, moffs_, mcursor_, mtiles_, mtstart_);
       size_t g1 = (size_t)hp.n_expert, l1 = (size_t)hp.n_expert;
       run("moe_scan", kscan, 1, &g1, &l1);
       if (tp_moe()) {
-        tp_moe_scatter(n);  // (this shard's (token, expert) pairs, inv[i] = their slot or -1)
+        if (!dyn) tp_moe_scatter(n);  // (static: this shard's (token, expert) pairs, inv[i] = their slot or -1)
       } else {
         cl_kernel ksc = kernel("moe", defs, "moe_scatter");
         set_args(ksc, 0, mids_, mwts_, n, mcursor_, stok_, swt_, minv_);
@@ -324,16 +373,23 @@
         run("moe_scatter", ksc, 1, &g2, &l2);
       }
       std::vector<int> ids((size_t)n);
-      inv_host.resize((size_t)n);
       std::vector<float> wts((size_t)n);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mwts_, CL_TRUE, 0, wts.size() * 4, wts.data(), 0, nullptr, nullptr));
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
-                                    nullptr));
-      jobs.reserve((size_t)n);
-      for (int i = 0; i < n; ++i)
-        if (inv_host[(size_t)i] >= 0)
-          jobs.push_back(StqPair{ids[(size_t)i], i / NU, inv_host[(size_t)i], wts[(size_t)i]});
+      if (dyn) {
+        std::vector<AllPair> all;
+        all.reserve((size_t)n);
+        for (int i = 0; i < n; ++i) all.push_back(AllPair{ids[(size_t)i], i / NU, i, wts[(size_t)i]});
+        assign_dynamic(all, n);
+      } else {
+        inv_host.resize((size_t)n);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, minv_, CL_TRUE, 0, inv_host.size() * 4, inv_host.data(), 0, nullptr,
+                                      nullptr));
+        jobs.reserve((size_t)n);
+        for (int i = 0; i < n; ++i)
+          if (inv_host[(size_t)i] >= 0)
+            jobs.push_back(StqPair{ids[(size_t)i], i / NU, inv_host[(size_t)i], wts[(size_t)i]});
+      }
     }
     if (hprof_.active) hprof_.route_ms += HostProf::ms(t_route, std::chrono::steady_clock::now());
     // Group the jobs by expert: one blob read and upload per expert (a prompt chunk's repeated experts read once).

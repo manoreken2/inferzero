@@ -470,6 +470,19 @@ Phase 8: 最終回帰・ドキュメント
   - 参考（Power saver 計測のため比較不可）: 旧計測 pp3584 203.7 s (17.6 tok/s)、generation 21.19 s (6.04 tok/s)。
 - 試して撤回: 単一トークン `stq_pair_gemv` の入力を local memory に置く `stq_pair_gemv_x`（`ARC_STQ_GEMV_X`）。長 prompt + 128 生成 ABBA で local staging あり 16169.0 / 16161.9 ms (7.92 / 7.92 tok/s)、なし 14907.5 / 14910.3 ms (8.59 / 8.58 tok/s) と約 8% 遅く、カーネルと環境変数を削除した。
 - プロファイル（plain、`--prof-gen`、High performance）: 生成時 GPU 時間の約 48% が `stq_pair_gemv`（1362 launches、267.98 ms / 8 tokens）。次点は `ds_out_a` 6.9%、`ds_q_b` 6.8%、`ds_out_b` 6.2%、`ds_attn` 6.1%、`ds_mix` 5.7%。
+- 追加検証: `ARC_STQ_TB=32` の pp1100 は 16514.3 ms (66.6 tok/s) で、既定 TB=16（16087.2 ms、68.4 tok/s）より遅い。TB=16 を維持。
+
+### 2027-01-01: `.basalt` 4GPU の動的 expert 負荷分散（opt-in）
+
+- 参照文書の方式（expert グループのコスト \(c_g = b_g + \alpha n_g\)、\(\alpha = 2 \times 10^6\)、最小負荷 rank へ貪欲割り当て）を `engine_basalt.h` に実装した。
+  - 全 shard が同じ routing からホスト上で同じ割り当てを計算し、割り当てられた choice だけ job と `inv_host` を作る。注文合算 `tp_moe_combine_exact` は変更せず、和の順序は 1GPU と同一。
+  - `ARC_BASALT_DYN=1` で有効（既定 off）。`ARC_BASALT_DYN_ALPHA` で \(\alpha\) を上書き可能。`ARC_TP_SH_SPLIT=1` は静的範囲を維持（`tp_moe_combine` が `minv_` を読むため）。
+  - 検証: 1100-token prompt + `--n 1 --dump-logits` の SHA-256 は動的割り当てでも一致（`5226414D...3E0C`）。`pp1100 --n 32` および `Hello, world! --n 1` の greedy 出力は static と一致。
+- High performance、cache auto、4GPU の ABBA（A=dynamic、B=static）:
+  - pp1100 + n=32: A pp1100 18588.5 / 18553.2 ms (59.2 / 59.3 tok/s)、tg32 5416.2 / 5390.3 ms (5.91 / 5.94 tok/s)。B pp1100 16081.1 / 16063.0 ms (68.4 / 68.5 tok/s)、tg32 3797.7 / 3801.5 ms (8.43 / 8.42 tok/s)。
+  - キャッシュ有効時は dynamic が prompt 約 15% 遅、生成約 30% 遅。キャッシュ所在を考慮せず expert をキャッシュのある shard から動かすため、読み込み・upload 増加が負荷分散の利得を上回る。
+  - キャッシュ無効（`Hello, world! --n 1 --ctx 128`）: A pp4 352.2 / 350.5 ms、B pp4 452.3 / 455.1 ms で prompt は 22% 改善。ただし tg1 は A 413.7 / 364.8 ms、B 328.4 / 323.8 ms で悪化。
+  - 以上から既定 off の opt-in とし、既定は静的範囲を維持する。キャッシュ考慮型の割り当てを入れるなら別途設計・検証が必要。
 
 ## 5. 未検証・残課題・リスク
 
@@ -532,4 +545,6 @@ tiny 実行時は `ARC_DSD_TINY=1` を設定する。
 - `ARC_STQ_BATCH=0`（STQ prompt tile を無効化）
 - `ARC_STQ_TB=N`（既定 16、4 の倍数 4..32）
 - `ARC_STQ_GRF=1`（STQ カーネルに 256 GRF）
+- `ARC_BASALT_DYN=1`（`.basalt` TP の動的 expert 割り当て、既定 off）
+- `ARC_BASALT_DYN_ALPHA`（動的割り当ての pair コスト係数、既定 2e6）
 - `ARC_DSP_SAMPLED=1`

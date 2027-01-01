@@ -80,6 +80,27 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, `.basalt` DeepSeek-V4.1 on 4 GPUs: dynamic routed-expert assignment as an opt-in
+  (`ARC_BASALT_DYN=1`)** (`zero/engine_basalt.h`):
+  - Before: each shard owned a static expert range (`tpe_`) filtered by `tp_moe_mask` / `tp_moe_scatter` /
+    `tp_moe_tiles1`; the static range keeps an expert on the shard that cached it.
+  - After: with `ARC_BASALT_DYN=1` (default off), all shards derive the same routing on the host, group the layer's
+    selected experts, price each group \(c_g = b_g + \alpha n_g\) (blob bytes plus pairs, \(\alpha = 2 \times 10^6\),
+    `ARC_BASALT_DYN_ALPHA` overrides) and greedily give it to the least loaded rank. Each shard builds its jobs and
+    `inv_host` only for its assigned choices; the ordered combine `tp_moe_combine_exact` is unchanged, so the sum
+    order and logits stay bit-identical. `ARC_TP_SH_SPLIT=1` keeps the static ranges (its `tp_moe_combine` reads
+    `minv_`).
+  - Check: Pro B60 x4, High performance, `ARC_BASALT_CACHE_GB=auto`. 1100-token prompt with `ARC_BASALT_DYN=1`:
+    `--dump-logits` SHA-256 `5226414DBF084E0E39B97F4553595C1588F78605FA04F863CF9993B21EEC3E0C` identical to static;
+    greedy tokens of `pp1100 --n 32` and of `Hello, world! --n 1` identical. ABBA (A = dynamic, B = static),
+    `pp1100 --n 32`: A `pp1100` 18588.5 / 18553.2 ms (59.2 / 59.3 tok/s), tg32 5416.2 / 5390.3 ms (5.91 / 5.94
+    tok/s); B `pp1100` 16081.1 / 16063.0 ms (68.4 / 68.5 tok/s), tg32 3797.7 / 3801.5 ms (8.43 / 8.42 tok/s).
+    Dynamic is ~15 % slower on the prompt and ~30 % slower on generation with the expert cache: it moves experts
+    off the shard that had them cached, so the balance gain does not pay for the extra reads/uploads. Without the
+    cache (`Hello, world! --n 1 --ctx 128`): A `pp4` 352.2 / 350.5 ms vs B 452.3 / 455.1 ms (-22 %), but tg1
+    A 413.7 / 364.8 ms vs B 328.4 / 323.8 ms (slower). The option therefore stays off by default.
+  - Also measured: `ARC_STQ_TB=32` on `pp1100` 16514.3 ms (66.6 tok/s), slower than the default TB=16
+    (16087.2 ms, 68.4 tok/s); TB=16 stays.
 - **2027-01-01, `.basalt` DeepSeek-V4.1 prompt tiles: STQ routed experts decoded once per expert and applied to a
   float4 tile of tokens; generated tokens keep the ordered MoE combine in a double host buffer**
   (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`, `zero/mgpu/engine_tp.h`, `zero/mgpu/engine_tp_shard.h`,

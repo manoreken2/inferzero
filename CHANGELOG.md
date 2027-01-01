@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`.basalt` DeepSeek-V4.1 4-GPU routed experts: cache-unaware dynamic assignment as an opt-in
+  (`ARC_BASALT_DYN=1`)** (`zero/engine_basalt.h`). All shards compute the same greedy assignment of each layer's
+  selected expert groups (cost \(b_g + 2\times10^6 n_g\)) to the least loaded rank and build local jobs/`inv_host`
+  for their assigned choices; the ordered combine stays bit-identical (1100-token logits SHA-256 unchanged, greedy
+  tokens match static). Default off: with `ARC_BASALT_CACHE_GB=auto` on Pro B60 x4 (High performance) it is ~15 %
+  slower on the prompt (18.56 s vs 16.07 s for 1100 tokens) and ~30 % slower generating (5.9 vs 8.4 tok/s) because
+  it moves experts off the shard that cached them; on a short uncached prompt it improves pp4 by 22 % (352 ms vs
+  452 ms) but slows tg1. `ARC_BASALT_DYN_ALPHA` overrides the pair cost. `ARC_STQ_TB=32` was also slower than the
+  default TB=16 (16.51 s vs 16.09 s on pp1100).
 - **Faster `.basalt` DeepSeek-V4.1 prompt processing: batched STQ expert tiles and a double-buffered ordered MoE
   combine** (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`, `zero/mgpu/engine_tp.h`,
   `zero/mgpu/engine_tp_shard.h`). Prompt jobs are grouped by expert and up to `ARC_STQ_TB` tokens (default 16,
