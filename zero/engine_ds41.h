@@ -218,9 +218,9 @@
     if (d.cand_k > 0 && (d.cand_src < 0 || d.cand_src >= hp.n_layer || !dsl_[d.cand_src].ix_own))
       throw std::runtime_error("deepseek41: the candidate source layer is not an index layer");
     // (multi-GPU: the routed experts split over the GPUs, the rest whole on each, zero/mgpu/engine_tp_shard.h tp_setup)
-    // (DSpark: --dspark is allowed; slots > 1 and DFlash2 are not)
-    if (opt.slots > 1 || (opt.mtp && opt.dspark.empty()) || !opt.dflash.empty())
-      throw std::runtime_error("DeepSeek-V4.1: slots and drafters are not supported yet");
+    // (DSpark: --dspark is allowed; DFlash2 is not)
+    if ((opt.mtp && opt.dspark.empty()) || !opt.dflash.empty())
+      throw std::runtime_error("DeepSeek-V4.1: this drafter is not supported yet");
   }
 
   void load_weights_ds41() {
@@ -410,6 +410,7 @@
         ds_cb_.push_back(b);
       }
     }
+    if (dsd_on() || opt.mtp || opt.copy_draft || opt.slots > 1) ds_spec_alloc();
     if (dsd_on()) dsd_alloc();  // (DeepSeek-V4.1 DSpark drafter buffers, engine_dspark_ds41.h)
   }
 
@@ -530,6 +531,14 @@
     const size_t nb = (size_t)T * hp.head_dim * 4;
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_cv_, ds_spec_cv_, 0, off, nb, 0, nullptr, nullptr));
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, ds_cg_, ds_spec_cv_, 0, off + half, nb, 0, nullptr, nullptr));
+  }
+  size_t ds_spec_bytes() const {
+    size_t total = 0, ncv = 0;
+    for (const DsLayer& L : dsl_) {
+      total += (size_t)ds_.W * hp.head_dim * ds_kvb() + (L.kv_own ? ds_pend_bytes(L) : 0);
+      if (L.kv_own && L.rt > 1) ncv += ds_spec_cvlayer_bytes();
+    }
+    return total + ncv + (size_t)dsl_.size() * kDsSpecMaxT * hp.head_dim * ds_kvb();
   }
   void ds_spec_alloc() {
     if (ds_spec_) return;

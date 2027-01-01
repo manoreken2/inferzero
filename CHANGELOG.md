@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 DSpark: per-slot state for `--slots > 1` and asynchronous draft staging (Phase 7, partial)**
+  (`zero/engine_sessions.h`, `zero/engine_slots.h`, `zero/engine_ds41.h`, `zero/engine_dspark_ds41.h`).
+  DS41 keeps per-slot window rings, pending compressor rows, spec shadow state, the DSpark ring and host history /
+  policy; `slot_bytes()` counts them (including the DSpark `hlast_` / `hpend_` / `hver_` buffers and snapshots),
+  and `park()` / `unpark()` save and restore the DS41/DSpark host state. The `opt.slots > 1` restriction is lifted;
+  slots are time-sliced for now (`batch_ok()` excludes DeepSeek-V4.1 and DSpark), so true batched multi-slot
+  forward/verify is not implemented yet. The owner GPU's draft head reads its outputs asynchronously into pinned
+  staging with one `clFinish` per draft; anchor / RoPE / token-row writes are async and RoPE frequencies are static.
+  Checks: tiny one-GPU `--slots-check` passed for plain (839168 bytes), DSpark fixed and adaptive (1273344 bytes);
+  tiny 4 GPU `serverz --slots 2` with DSpark matched baseline and sequential requests for concurrent requests; tiny
+  and real `.basalt` 4 GPU `--snap-test` (fixed policy) all have equal drafts and bit-identical logits; tiny and real
+  Phase 8 greedy regressions unchanged (`219 311 46 264 441 103 288 370`, `11111 603 671 4787 13769 46012 54994
+  1060`). Long prompt `qwen-prose-3584` + 128 tokens, DSpark adaptive, cache auto, Pro B60 x4, High performance:
+  pp3584 47599.6 ms (75.3 tok/s), generation 11667.4 ms (10.97 tok/s), MTP 83/71 accepted (85.5 %), 2.25 tokens per
+  pass (57 passes), greedy equal to the Phase 6 build (11675.7 ms, 10.96 tok/s) — no single-request regression.
+  Command-list replay stays unimplemented: upstream `ARC_BATCH` and `ARC_REPLAY` were neutral or slower on the
+  B-series (35B MoE with `ARC_BATCH` 78.77 → 49–51 tok/s), and mutable-list replay was removed on 2026-12-05; for
+  4 GPU DSpark the expected gain is small (around 0 %, possibly slightly negative) because TP sums and host waits
+  break the lists.
 - **DeepSeek-V4.1 DSpark: stochastic draft sampling and lossless rejection verification for sampled requests
   (Phase 6)** (`zero/kernels/ops_ds41.cl` `dsd_sample_part` / `dsd_sample_merge`, `zero/engine_dspark_ds41.h`,
   `zero/engine.h`, `zero/engine_drafters.h`, `tools/sampler.h` `verify_draft`, `tools/server_chat.h`,

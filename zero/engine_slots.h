@@ -11,6 +11,7 @@
   size_t ctx_buf_bytes(int c) const {
     c = (c + 15) / 16 * 16;
     if (hp.ds41) return ds_ctx_buf_bytes(c);  // (DeepSeek-V4.1: its own caches and buffers, zero/engine_ds41.h)
+
     size_t n = 4 * (size_t)std::max(c / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4;  // apart_
     if (stage_qsa_count() > 0)
       n += (size_t)256 * qsa_blocks(c) * 4 + (size_t)max_chunk * qsa_mask_words(c) * 4 +  // QSA scores, masks
@@ -458,6 +459,18 @@
     add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
     for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
+    if (hp.ds41) {  // (DeepSeek-V4.1: its window rings, compressed / index caches, pending rows, spec shadow)
+      for (auto& S : dsl_) {
+        add(S.ring);
+        add(S.cc);
+        add(S.ic);
+        add(S.pend);
+      }
+      add(ds_spec_);
+      add(ds_spec_cv_);
+      add(ds_spec_acc_);
+      if (dsd_on() && dsd_owner()) add(dsd_ring_);  // (the drafter's context ring: owner only)
+    }
     if (dfl_) {
       dfl_vrows_rows_ = batch_rows_;
       dfl_vrows_ = buf((size_t)dfl_vrows_rows_ * hp.n_embd * 4);
@@ -488,6 +501,7 @@
     }
     slot_ptrs_.assign(n, {});
     slot_host_.assign(n, SlotHost());
+    for (auto& h : slot_host_) h.dsd_policy = dsd_policy_;
     for (cl_mem* r : roles_) slot_ptrs_[0].push_back((*r)->ptr);
     for (int s = 1; s < n; ++s)
       for (cl_mem* r : roles_) {
@@ -523,8 +537,10 @@
   //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
   //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    // (DeepSeek-V4.1 DSpark's taps and context ring are one global sequence: its slots run one at a time)
-    return !dsd_on() && (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    // (DeepSeek-V4.1's slots run one at a time: its layer has no batched-row path yet; DSpark's taps and context ring
+    //  are also one global sequence in its batched path)
+    return !hp.ds41 && !dsd_on() && (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) &&
+           slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
@@ -746,6 +762,11 @@
     SlotHost& h = slot_host_[slot_];
     h.pos = pos;
     h.dsd_cn = dsd_cn_;
+    h.ds_hist = std::move(ds_hist_);
+    h.ds_spec_hist = std::move(ds_spec_hist_);
+    h.ds_spec_toks = std::move(ds_spec_toks_);
+    h.ds_spec_pos = ds_spec_pos_;
+    h.dsd_policy = dsd_policy_;
     h.rope_shift = rope_shift;
     h.written_hi = written_hi_;
     h.swa_lo = swa_lo_;
@@ -771,6 +792,11 @@
     SlotHost& g = slot_host_[s];
     pos = g.pos;
     dsd_cn_ = g.dsd_cn;
+    ds_hist_ = std::move(g.ds_hist);
+    ds_spec_hist_ = std::move(g.ds_spec_hist);
+    ds_spec_toks_ = std::move(g.ds_spec_toks);
+    ds_spec_pos_ = g.ds_spec_pos;
+    dsd_policy_ = g.dsd_policy;
     rope_shift = g.rope_shift;
     written_hi_ = g.written_hi;
     swa_lo_ = g.swa_lo;
@@ -831,6 +857,16 @@
   //  drafts also S_next, conv_pre, xin, qkvin, abin; hlast_ / hpend_ / hver_; DFlash2's rings and rows)
   size_t slot_bytes(int c) const {
     size_t n = ctx_bytes(c) - ctx_buf_bytes(c);
+    if (hp.ds41) {  // (its per-slot window rings, pending rows, verification shadow, DSpark drafter ring)
+      for (const DsLayer& S : dsl_) {
+        n += (size_t)ds_.W * hp.head_dim * ds_kvb();
+        if (S.kv_own) n += ds_pend_bytes(S);
+      }
+      if (opt.slots > 1 || dsd_on() || opt.mtp || opt.copy_draft) n += ds_spec_bytes();
+      n += dsd_ring_bytes();
+      if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
+      return n + snapshot_bytes();
+    }
     const bool spec = (opt.mtp || copy_on()) && !hp.gemma;
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {

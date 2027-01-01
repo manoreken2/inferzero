@@ -110,6 +110,10 @@
   // (WP6: the mask rows are uploaded once, the anchor row and RoPE table use reused host staging)
   bool dsd_mask_ready_ = false;
   std::vector<float> dsd_x_anchor_h_, dsd_x_mask_h_, dsd_row_h_, dsd_rope_h_;
+  int* dsd_ids_hp_ = nullptr;    // (pinned staging: the draft IDs / confidences / proposals, read once)
+  float* dsd_conf_hp_ = nullptr;
+  int* dsd_qid_hp_ = nullptr;
+  float* dsd_qp_hp_ = nullptr;
   // taps / verification
   bool dsd_pend_ = false;  // (a normal forward chunk's taps await dsd_commit_forward at its end)
   int dsd_pend_T_ = 0;
@@ -211,6 +215,16 @@
     dsd_qp_g_ = buf((size_t)16 * 64 * 4);
     dsd_cv_g_ = buf((size_t)32 * 64 * 4);
     dsd_ci_g_ = buf((size_t)32 * 64 * 4);
+    if (!dsd_ids_hp_) {
+      dsd_ids_hp_ = (int*)zrt::host_alloc(16 * 4);
+      dsd_conf_hp_ = (float*)zrt::host_alloc(16 * 4);
+      dsd_qid_hp_ = (int*)zrt::host_alloc((size_t)16 * 64 * 4);
+      dsd_qp_hp_ = (float*)zrt::host_alloc((size_t)16 * 64 * 4);
+      host_ptrs_.push_back(dsd_ids_hp_);
+      host_ptrs_.push_back(dsd_conf_hp_);
+      host_ptrs_.push_back(dsd_qid_hp_);
+      host_ptrs_.push_back(dsd_qp_hp_);
+    }
     dsd_logits_h_.assign((size_t)16 * dsd_nloc_, 0.0f);
     dsd_hidden_h_.assign((size_t)16 * E, 0.0f);
     dsd_markov_h_.assign((size_t)dsd_R_, 0.0f);
@@ -252,21 +266,25 @@
 
   // (cos, sin) of positions p0 .. p0 + n - 1 for the drafter's plain rope (theta 10000), row stride R floats
   // ((R / 2) float2 a row), into dsd_rt_ (ds_rt_[0] is pointed at it while the drafter runs).
-  void dsd_upload_rope_table(int p0, int n) {
+  void dsd_upload_rope_table(int p0, int n, bool wait = true) {
     const int R = hp.n_rot;
     if ((int)dsd_rope_h_.size() < n * R) dsd_rope_h_.resize((size_t)n * R);
     float* tab = dsd_rope_h_.data();
-    double f[32];
-    for (int i = 0; i < R / 2; ++i) f[i] = std::pow(dsd_base0_, -2.0 * i / R);
+    static const std::vector<double> f = [&] {
+      std::vector<double> v(32);
+      for (int i = 0; i < hp.n_rot / 2; ++i) v[(size_t)i] = std::pow(10000.0, -2.0 * i / hp.n_rot);
+      return v;
+    }();
     for (int r = 0; r < n; ++r) {
       const double p = (double)(p0 + r);
       for (int i = 0; i < R / 2; ++i) {
-        tab[(size_t)r * R + 2 * i] = (float)std::cos(p * f[i]);
-        tab[(size_t)r * R + 2 * i + 1] = (float)std::sin(p * f[i]);
+        tab[(size_t)r * R + 2 * i] = (float)std::cos(p * f[(size_t)i]);
+        tab[(size_t)r * R + 2 * i + 1] = (float)std::sin(p * f[(size_t)i]);
       }
     }
     if (dsd_rt_ && n > 0)
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_rt_, CL_TRUE, 0, (size_t)n * R * 4, tab, 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_rt_, wait ? CL_TRUE : CL_FALSE, 0, (size_t)n * R * 4, tab, 0, nullptr,
+                                    nullptr));
   }
 
   // Target layer il's taps (after Engram, before the HC mix): the last min(T, W) rows of a normal forward chunk
@@ -472,8 +490,9 @@
       dsd_mask_ready_ = true;
     }
     dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tok * rowb, E, dsd_row_h_.data());
-    // (upload the anchor once; the GPU replicates it into the HC streams of block row 0)
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_row_g_, CL_TRUE, 0, (size_t)E * 4, dsd_row_h_.data(), 0, nullptr,
+    // (upload the anchor once; the GPU replicates it into the HC streams of block row 0. The write is asynchronous:
+    //  the in-order queue runs dsd_fill_anchor after it, and the draft's final read waits for the whole queue)
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_row_g_, CL_FALSE, 0, (size_t)E * 4, dsd_row_h_.data(), 0, nullptr,
                                   nullptr));
     {
       cl_kernel k = kernel("ops", "", "dsd_fill_anchor");
@@ -489,7 +508,7 @@
       size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)(B - 1) * HC}, lws[2] = {256, 1};
       run("dsd_fill_mask", k, 2, gws, lws);
     }
-    dsd_upload_rope_table(pos, B);
+    dsd_upload_rope_table(pos, B, false);
     for (int il = 0; il < (int)dsd_l_.size(); ++il) {
       DsdLayer& L = dsd_l_[il];
       ds_mix(L.hc_fn[0], L.hc_base[0], L.hc_scale[0], B, dsd_mixA_);
@@ -548,7 +567,7 @@
       cl_kernel ksm = stochastic ? kernel("ops", "", "dsd_sample_merge") : nullptr;
       const int kq = stochastic ? std::clamp(dsd_draw_top_k_ > 0 ? std::min(dsd_draw_top_k_, 64) : 64, 1, 64) : 0;
       const int tk0 = prev;
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_tok_g_, CL_TRUE, 0, 4, &tk0, 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_tok_g_, CL_FALSE, 0, 4, &tk0, 0, nullptr, nullptr));
       for (int i = 0; i < n_out; ++i) {
         int RR = dsd_R_, EE = E, rw = i;
         set_args(kg, 0, dsd_w1_g_, dsd_tok_g_, RR, EE, dsd_conf_g_, dsd_hidden_, rw, dsd_markov_g_, dsd_conf_out_g_,
@@ -577,22 +596,27 @@
           run("dsd_argmax", ka, 1, &g1, &l1);
         }
       }
-      std::vector<int> ids_h((size_t)n_out, 0);
-      std::vector<float> confs_h((size_t)n_out, 0.0f);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_arg_id_g_, CL_TRUE, 0, (size_t)n_out * 4, ids_h.data(), 0, nullptr,
-                                   nullptr));
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_conf_out_g_, CL_TRUE, 0, (size_t)n_out * 4, confs_h.data(), 0,
-                                   nullptr, nullptr));
+      std::vector<int> ids_h;
+      std::vector<float> confs_h;
       std::vector<int> qids_h;
       std::vector<float> qps_h;
+      // (one wait: all the head's outputs read into pinned staging, then a single finish)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_arg_id_g_, CL_FALSE, 0, (size_t)n_out * 4, dsd_ids_hp_, 0, nullptr,
+                                   nullptr));
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_conf_out_g_, CL_FALSE, 0, (size_t)n_out * 4, dsd_conf_hp_, 0, nullptr,
+                                   nullptr));
       if (stochastic) {
-        // (the stochastic merge writes the drawn token to tokp[0]; the draft IDs still come from the argmax slots)
-        qids_h.resize((size_t)n_out * 64);
-        qps_h.resize((size_t)n_out * 64);
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qid_g_, CL_TRUE, 0, qids_h.size() * 4, qids_h.data(), 0, nullptr,
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qid_g_, CL_FALSE, 0, (size_t)n_out * 64 * 4, dsd_qid_hp_, 0, nullptr,
                                      nullptr));
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qp_g_, CL_TRUE, 0, qps_h.size() * 4, qps_h.data(), 0, nullptr,
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qp_g_, CL_FALSE, 0, (size_t)n_out * 64 * 4, dsd_qp_hp_, 0, nullptr,
                                      nullptr));
+      }
+      CL_CHECK(clFinish(cl_.queue));
+      ids_h.assign(dsd_ids_hp_, dsd_ids_hp_ + n_out);
+      confs_h.assign(dsd_conf_hp_, dsd_conf_hp_ + n_out);
+      if (stochastic) {
+        qids_h.assign(dsd_qid_hp_, dsd_qid_hp_ + (size_t)n_out * 64);
+        qps_h.assign(dsd_qp_hp_, dsd_qp_hp_ + (size_t)n_out * 64);
       }
       for (int i = 0; i < n_out; ++i) {
         const float conf = confs_h[(size_t)i];

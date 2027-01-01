@@ -958,7 +958,9 @@ keeps the partial-sum path because its shared expert columns are divided over th
 DeepSeek-V4.1 DSpark puts the drafter on one owner GPU (rank 0): only that GPU loads the drafter weights, ring, taps
 and full-vocabulary Markov head; the other shards receive the draft IDs once per draft call (`dsd_broadcast`). The
 owner keeps the drafter's shared head out of the target head split, so the other GPUs' `.basalt` expert caches get the
-VRAM the replica used to take.
+VRAM the replica used to take. Since 2027-01-01 conversation slots (`--slots > 1`) work with DeepSeek-V4.1 DSpark:
+each slot has its own DS41 rings / spec shadow, DSpark ring and host history / policy (`slot_bytes()` counts them),
+and slots are time-sliced for now (no batched multi-slot forward/verify yet).
 Everything else is whole on every GPU: the attention (its one kv-head cannot be divided), the compressor and indexer,
 the mixing, the vocabulary head's rows split as for every model. The Engram table's rows are read on the host by each
 shard (they are a lookup, not a matrix product). One sum per layer, as for the 35B-A3B.

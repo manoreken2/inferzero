@@ -222,6 +222,10 @@
   struct SlotHost {
     int pos = 0, rope_shift = 0, written_hi = 0, swa_lo = 0, ple_prev[2] = {-1, -1};
     int dsd_cn = 0;  // (DeepSeek-V4.1 DSpark drafter's context positions, dsd_cn_)
+    std::vector<int> ds_hist;       // (DeepSeek-V4.1: the Engram token history, ds_hist_)
+    std::vector<int> ds_spec_hist, ds_spec_toks;  // (its verification pass's saved history / tokens)
+    int ds_spec_pos = 0;            // (its verification pass's position, ds_spec_pos_)
+    DsdDraftPolicy dsd_policy;      // (DeepSeek-V4.1 DSpark: the adaptive window policy)
     std::vector<int> pend;
     std::vector<Snap> snaps;
     HostSnap hsnap;

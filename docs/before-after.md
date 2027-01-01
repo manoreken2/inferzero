@@ -80,6 +80,28 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, DeepSeek-V4.1 DSpark: per-slot state for `--slots > 1` and asynchronous draft staging (Phase 7,
+  partial)** (`zero/engine_sessions.h`, `zero/engine_slots.h`, `zero/engine_ds41.h`, `zero/engine_dspark_ds41.h`):
+  - Before: `opt.slots > 1` was rejected for DeepSeek-V4.1; the DSpark ring, spec shadow and host history/policy were
+    single-slot; the owner GPU's draft head copied its outputs to the host with blocking reads, and anchor/RoPE/token
+    rows were written synchronously.
+  - After: each slot owns its DS41 window rings, pending rows and spec shadow, its DSpark ring and its host history and
+    draft policy; `slot_bytes()` matches the allocations (`slot_bytes: real == counted` in `--slots-check`, including
+    the DSpark `hlast_` / `hpend_` / `hver_` buffers and snapshots) and `park()` / `unpark()` restore the host state.
+    `opt.slots > 1` is allowed and runs time-sliced for now (`batch_ok()` excludes DeepSeek-V4.1 / DSpark); true
+    batched multi-slot forward/verify is not implemented. The draft head reads asynchronously into pinned staging
+    with one `clFinish` per draft, anchor/RoPE/token writes are async, and RoPE frequencies are initialized once.
+  - Check: tiny one-GPU `--slots-check` passed for plain (839168 bytes), DSpark fixed and adaptive (1273344 bytes);
+    tiny 4 GPU `serverz --slots 2` with DSpark matched baseline and later sequential output for concurrent requests;
+    tiny/real 4 GPU `--snap-test` (fixed policy) passed with equal drafts and bit-identical logits; tiny (1/4 GPU,
+    plain/DSpark/host head/fixed) and real 4 GPU (plain/DSpark/host head/2 GPU) greedy tokens unchanged. Long prompt
+    `qwen-prose-3584` + 128 tokens, DSpark adaptive, cache auto, Pro B60 x4, High performance: pp3584 47599.6 ms
+    (75.3 tok/s), generation 11667.4 ms (10.97 tok/s), MTP 83/71 accepted (85.5 %), 2.25 tokens per pass (57 passes),
+    greedy equal to the Phase 6 build (generation 11675.7 ms, 10.96 tok/s) — no single-request regression.
+  - Command-list replay is not implemented: upstream `ARC_BATCH` was neutral on the 27B and much slower on the 35B
+    MoE (78.77 → 49–51 tok/s), mutable-list `ARC_REPLAY` was neutral/slower on Pro B60 and removed on 2026-12-05.
+    With 4 GPU TP sums and host waits breaking the lists, the expected DSpark gain is small (about 0 %, possibly
+    negative).
 - **2027-01-01, DeepSeek-V4.1 DSpark sampled requests: stochastic draft head and lossless rejection sampling
   (Phase 6)** (`zero/kernels/ops_ds41.cl` `dsd_sample_part` / `dsd_sample_merge`, `zero/engine_dspark_ds41.h`,
   `zero/engine.h`, `zero/engine_drafters.h`, `tools/sampler.h` `verify_draft`, `tools/server_chat.h`,
