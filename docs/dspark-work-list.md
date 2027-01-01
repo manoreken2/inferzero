@@ -116,7 +116,14 @@ DeepSeek-V4.1 DSpark を Basalt の DSpark と同等の処理内容・最適化�
 - `zero/engine_ds41.h` の `ds_lm_on()` は休止中なら layer-major prompt を許可。
 - `tools/server_chat.h` で sampled 判定を prompt 前に移動し、RAII `DsdOff` で休止・復元。
 - `serverz` を再ビルド済み。
-- **未検証**: `serverz --dspark` 実機で temperature 0 と >0 の greedy 出力一致、sampled 時の MTP/draft 統計消失の確認。
+- **実機検証（2027-01-01、Pro B60 x4、High performance、`ARC_BASALT_CACHE_GB=auto`、`--ctx 512`）**:
+  - 実 `.basalt` モデル + DSpark drafter:
+    - 固定 policy (`ARC_DSD_POLICY=0`): temperature 0 → `draft_n=9 draft_n_accepted=6`（ログ `MTP 6/9 drafts accepted`）、temperature 0.7 + `top_k=1` → draft 統計なし、メッセージ（content と reasoning_content）一致で `greedy_equal=True`。temperature 0.7 + `top_k=40` → draft なし、応答 `Paris`。再度 temperature 0 → `draft_n=9 draft_n_accepted=6` が復元し同一メッセージ（RAII 復元確認）。休止ログ `DSpark drafts for greedy requests (temperature 0) only...` は 1 回だけ出力。
+    - 既定 adaptive policy: temperature 0 → `draft_n=8 draft_n_accepted=5`、temperature 0.7 + `top_k=1` は draft なしでメッセージ一致、`top_k=40` は `Paris`。2 回目の temperature 0 は adaptive policy が draft を控え `draft_n=none`（メッセージは同一）。RAII 復元は固定 policy で確認済み。
+    - 注: `serverz` の `-m` は拡張子 `.gguf` のみ受け付けるため、実 `.basalt` は一時 `.gguf` ハードリンク経由で起動し、テスト後に削除した。
+  - tiny DSpark（GGUF、`ARC_DSD_TINY=1`、4GPU）:
+    - 固定 policy: temperature 0 → `draft_n=10`、`temperature 0.7 + top_k=1` → draft なし・content 一致、`top_k=40` → draft なし、再度 temperature 0 → `draft_n=10` 復元・一致。
+    - adaptive policy: temperature 0 → `draft_n=6`、sampled で draft なし・一致（2 回目の temperature 0 は adaptive が draft を控えた）。
 - **未実装**: Basalt 相当の stochastic drafting / lossless rejection verification（現状は sampled で休止する方針）。
 
 ### WP6: mask/anchor 再利用
@@ -486,7 +493,7 @@ Phase 8: 最終回帰・ドキュメント
 
 ## 5. 未検証・残課題・リスク
 
-- WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は未完了。
+- WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は完了（上記 WP5 参照）。`serverz -m` は拡張子 `.gguf` のみ受け付けるため、`.basalt` を直接指定できるようにするかは別途検討。
 - WP3 の同一ビルドでの code/structured/chat/prose n=32 A/B 取り直しは未完了。
 - WP6 単独 A/B 速度検証は未完了。
 - WP1 の 4GPU drafter 単一配置/複製削減・VRAM 会計は未着手。
