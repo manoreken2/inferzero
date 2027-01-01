@@ -49,22 +49,73 @@ class Sampler {
     if (raw.empty()) throw std::runtime_error("sampler: no logits");  // (the candidates below would be empty)
     const std::vector<float>& logits = adjusted(raw, recent);
     if (p_.temperature <= 0.0f) return (int)logit_scan::first_max(logits.data(), logits.size());
-    const int V = (int)logits.size();
-    int k = p_.top_k > 0 ? std::min<int>(p_.top_k, V) : 256;
     std::vector<std::pair<float, int>> c;
-    // Only the top k logits (penalties included) are drawn from. Candidates: tokens within 40 temperatures of the
-    // best logit. When at least k of them are found, they contain the exact top k: the result is the same as sorting
-    // the whole vocabulary, without building a pair for each of its ~262K entries per token.
-    const float best = logits[logit_scan::first_max(logits.data(), logits.size())], thr = best - 40.0f * p_.temperature;
-    for (int i = 0; i < V; ++i)
-      if (logits[i] >= thr) c.push_back({logits[i], i});
-    if (p_.top_k < 0) k = (int)c.size();  // (no top-k: all the candidates, never fewer than one: the best is there)
-    if ((int)c.size() < k) {  // not enough: the whole vocabulary
-      c.clear();
-      c.reserve(V);
-      for (int i = 0; i < V; ++i) c.push_back({logits[i], i});
-    }
+    int k = 0;
+    candidates(logits, c, k);
     return draw(c, k);
+  }
+  // Phase 6 (DeepSeek-V4.1 DSpark sampled requests): lossless speculative verification of one draft token against
+  // sample()'s target distribution p. `q` is the draft head's proposal support: (token, normalized probability),
+  // tokens not listed have probability 0. Draws an acceptance uniform: the draft is kept (out = draft, returns true)
+  // with probability min(1, p(draft) / q(draft)); otherwise a token from the residual max(0, p - q) over p's support
+  // is drawn (out, returns false). The marginal distribution of out is exactly sample()'s p, and greedy is not used
+  // here (the caller has drafts only for temperature > 0). p is built with the same adjusted logits, candidates and
+  // top-k / min_p / top_p / temperature chain as sample()'s draw on a full row.
+  bool verify_draft(const std::vector<float>& raw, const std::vector<int>& recent,
+                    const std::vector<std::pair<int, float>>& q, int draft, int& out) {
+    const std::vector<float>& logits = adjusted(raw, recent);
+    std::vector<std::pair<float, int>> c;
+    int k = 0;
+    candidates(logits, c, k);
+    std::vector<double> pr;
+    int n = 0;
+    double tot = 0.0;
+    draw_prep(c, k, pr, n, tot);
+    double qsum = 0.0;
+    for (const auto& e : q) qsum += (double)e.second;
+    auto qprob = [&](int t) {
+      if (qsum <= 0.0) return 0.0;
+      double v = 0.0;
+      for (const auto& e : q)
+        if (e.first == t) { v += (double)e.second; break; }
+      return v / qsum;
+    };
+    auto pprob = [&](int t) {
+      if (tot <= 0.0) return 0.0;
+      for (int i = 0; i < n; ++i)
+        if (c[(size_t)i].second == t) return pr[(size_t)i] / tot;
+      return 0.0;
+    };
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng_);
+    const double qd = qprob(draft), pd = pprob(draft);
+    if (qd > 0.0 && u * qd < pd) { out = draft; return true; }
+    // residual distribution over p's support: max(0, p_i - q_i), normalized
+    std::vector<double> r((size_t)n, 0.0);
+    double R = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double pv = pr[(size_t)i] / tot;
+      const double rv = std::max(0.0, pv - qprob(c[(size_t)i].second));
+      r[(size_t)i] = rv;
+      R += rv;
+    }
+    if (!(R > 0.0)) {  // (p == q on p's support: a rejection there is a rounding edge; draw from p)
+      double rr = std::uniform_real_distribution<double>(0.0, tot)(rng_);
+      for (int i = 0; i < n; ++i) {
+        rr -= pr[(size_t)i];
+        if (rr <= 0.0) { out = c[(size_t)i].second; return false; }
+      }
+      out = c[(size_t)(n - 1)].second;
+      return false;
+    }
+    double rr = std::uniform_real_distribution<double>(0.0, R)(rng_);
+    for (int i = 0; i < n; ++i) {
+      rr -= r[(size_t)i];
+      if (rr <= 0.0 && r[(size_t)i] > 0.0) { out = c[(size_t)i].second; return false; }
+    }
+    for (int i = n - 1; i >= 0; --i)
+      if (r[(size_t)i] > 0.0) { out = c[(size_t)i].second; return false; }
+    out = c[(size_t)(n - 1)].second;
+    return false;
   }
   // The tokens whose logits adjusted() may change (the logit bias, the penalties' recent tokens), ascending and
   // unique: sample_sparse() needs their raw logits whatever their value.
@@ -257,35 +308,60 @@ class Sampler {
 
  private:
   bool rp_on() const { return p_.repeat_penalty != 1.0f && p_.repeat_penalty > 0.0f && p_.repeat_last_n != 0; }
-  // sample()'s draw from its candidates `c` (at least k): the top k by partial_sort, top_p / min_p, one random draw
-  int draw(std::vector<std::pair<float, int>>& c, int k) {
-    int wide = -1;  // (no top-k over many candidates: the sort of every one of them was most of a token, #145)
-    if (wide_on_ && k >= 2048 && (size_t)k == c.size() && !bans_ && draw_wide(c, wide)) return wide;
+  // sample()'s candidates: tokens within 40 temperatures of the best adjusted logit (the exact top k when k of them
+  // are found, so sorting the whole vocabulary is not needed for its ~262K entries); else the whole vocabulary.
+  void candidates(const std::vector<float>& logits, std::vector<std::pair<float, int>>& c, int& k) {
+    c.clear();
+    const int V = (int)logits.size();
+    k = p_.top_k > 0 ? std::min<int>(p_.top_k, V) : 256;
+    const float best = logits[logit_scan::first_max(logits.data(), logits.size())],
+                thr = best - 40.0f * p_.temperature;
+    for (int i = 0; i < V; ++i)
+      if (logits[i] >= thr) c.push_back({logits[i], i});
+    if (p_.top_k < 0) k = (int)c.size();  // (no top-k: all the candidates, never fewer than one: the best is there)
+    if ((int)c.size() < k) {  // not enough: the whole vocabulary
+      c.clear();
+      c.reserve(V);
+      for (int i = 0; i < V; ++i) c.push_back({logits[i], i});
+    }
+  }
+  // draw()'s candidate preparation: the top k by partial_sort, the banned tail dropped, probabilities pr[0..n) and
+  // their sum tot: the token distribution is pr[i] / tot for i < n.
+  void draw_prep(std::vector<std::pair<float, int>>& c, int k, std::vector<double>& pr, int& n, double& tot) {
     std::partial_sort(c.begin(), c.begin() + k, c.end(), [](auto& a, auto& b) { return a.first > b.first; });
     if (bans_)  // (banned tokens are in the top k only when few others are: never drawn)
       while (k > 1 && c[k - 1].first <= kBanned) --k;
     c.resize(k);
     const float mx = c[0].first;
     double z = 0;
-    std::vector<double> pr(k);
-    for (int i = 0; i < k; ++i) z += pr[i] = std::exp((c[i].first - mx) / p_.temperature);
-    int n = k;
+    pr.resize((size_t)k);
+    for (int i = 0; i < k; ++i) z += pr[(size_t)i] = std::exp((c[(size_t)i].first - mx) / p_.temperature);
+    n = k;
     double cum = 0;
     for (int i = 0; i < k; ++i) {
-      pr[i] /= z;
-      if (p_.min_p > 0 && pr[i] < p_.min_p * pr[0]) { n = std::max(1, i); break; }
-      cum += pr[i];
+      pr[(size_t)i] /= z;
+      if (p_.min_p > 0 && pr[(size_t)i] < p_.min_p * pr[0]) { n = std::max(1, i); break; }
+      cum += pr[(size_t)i];
       if (cum >= p_.top_p) { n = i + 1; break; }
     }
+    tot = 0;
+    for (int i = 0; i < n; ++i) tot += pr[(size_t)i];
+  }
+  // sample()'s draw from its candidates `c` (at least k): the top k by partial_sort, top_p / min_p, one random draw
+  int draw(std::vector<std::pair<float, int>>& c, int k) {
+    int wide = -1;  // (no top-k over many candidates: the sort of every one of them was most of a token, #145)
+    if (wide_on_ && k >= 2048 && (size_t)k == c.size() && !bans_ && draw_wide(c, wide)) return wide;
+    std::vector<double> pr;
+    int n = 0;
     double tot = 0;
-    for (int i = 0; i < n; ++i) tot += pr[i];
+    draw_prep(c, k, pr, n, tot);
     std::uniform_real_distribution<double> u(0.0, tot);
     double r = u(rng_);
     for (int i = 0; i < n; ++i) {
-      r -= pr[i];
-      if (r <= 0) return c[i].second;
+      r -= pr[(size_t)i];
+      if (r <= 0) return c[(size_t)i].second;
     }
-    return c[n - 1].second;
+    return c[(size_t)(n - 1)].second;
   }
   // draw() over all of `c` (k = c.size()) without sorting the pairs: the same token and the same random draw (#145,
   // 2026-12-08: top_k 0 at temperature 0.8 kept most of the vocabulary, and partial_sort over ~200K pairs per token made

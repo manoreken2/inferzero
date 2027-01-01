@@ -929,6 +929,176 @@ __kernel void dsd_fill_mask(__global float* x, __global const float* mask, int E
   if (i < E) x[(size_t)(row0 + r) * E + i] = mask[(size_t)r * E + i];
 }
 
+// Phase 6: stochastic DSpark draft sampling on the owner GPU. A draft row's logits (base[row] + Markov bias) choose
+// the top kq <= DSD_QMAX candidates in exact (logit descending, id ascending) order: dsd_sample_part takes each
+// vocabulary block's top kq, dsd_sample_merge joins the block lists, applies the sampler's top-k -> min_p / top_p ->
+// temperature chain (tools/sampler.h draw), writes the normalized proposal (q_ids/q_p, padded -1/0) and draws the
+// draft token from it. The draw uniform is a splitmix64 hash of (seed, pos, step + 1).
+#define DSD_QMAX 64
+#define DSD_SNBLK 32
+static inline ulong dsd_hash64(ulong x) {
+  x += 0x9E3779B97F4A7C15UL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+  return x ^ (x >> 31);
+}
+// grid (DSD_SNBLK), local (256, 1): cv/ci hold nblk * kq candidates (logit, id), -INF / nloc when padded.
+__kernel void dsd_sample_part(__global const float* base, __global const float* bias, int row, int nloc, int nblk,
+                              int kq, __global float* cv, __global int* ci) {
+  __local float sv[256];
+  __local int si[256];
+  __local float pv;
+  __local int pi;
+  const int l = get_local_id(0), n = get_local_size(0), blk = get_group_id(0);
+  const int chunk = (nloc + nblk - 1) / nblk;
+  const int lo = blk * chunk, hi = min(nloc, lo + chunk);
+  __global const float* br = base + (size_t)row * nloc;
+  float prev_v = INFINITY;
+  int prev_i = -1;
+  for (int r = 0; r < kq; ++r) {
+    float bv = -INFINITY;
+    int bi = nloc;
+    for (int j = lo + l; j < hi; j += n) {
+      const float v = br[j] + bias[j];
+      if ((v < prev_v || (v == prev_v && j > prev_i)) && (v > bv || (v == bv && j < bi))) { bv = v; bi = j; }
+    }
+    sv[l] = bv;
+    si[l] = bi;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = n / 2; s > 0; s >>= 1) {
+      if (l < s) {
+        const float ov = sv[l + s];
+        const int oi = si[l + s];
+        if (ov > sv[l] || (ov == sv[l] && oi < si[l])) { sv[l] = ov; si[l] = oi; }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0) {
+      const int id = si[0] < nloc ? si[0] : nloc;
+      ci[(size_t)blk * kq + r] = id;
+      cv[(size_t)blk * kq + r] = id < nloc ? sv[0] : -INFINITY;
+      pv = id < nloc ? sv[0] : -INFINITY;
+      pi = id < nloc ? id : nloc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prev_v = pv;
+    prev_i = pi;
+  }
+}
+// One work-group of 256: merge the block lists into the top kq, build q and draw the token (tokp[0]).
+__kernel void dsd_sample_merge(__global const float* cv, __global const int* ci, int nblk, int nloc, int kq,
+                               float temp, float top_p, float min_p, ulong seed, int pos, int step, int qrow,
+                               __global int* q_ids_out, __global float* q_p_out, __global int* out_id, int out_row,
+                               __global int* tokp) {
+  __local float sv[256];
+  __local int si[256];
+  __local float sel_v[DSD_QMAX];
+  __local int sel_i[DSD_QMAX];
+  __local float pv;
+  __local int pi;
+  const int l = get_local_id(0), n = get_local_size(0);
+  const int total = nblk * kq;
+  float prev_v = INFINITY;
+  int prev_i = -1;
+  for (int r = 0; r < kq; ++r) {
+    float bv = -INFINITY;
+    int bi = nloc;
+    for (int e = l; e < total; e += n) {
+      const int id = ci[e];
+      const float v = cv[e];
+      if (id < nloc && (v < prev_v || (v == prev_v && id > prev_i)) && (v > bv || (v == bv && id < bi))) {
+        bv = v;
+        bi = id;
+      }
+    }
+    sv[l] = bv;
+    si[l] = bi;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = n / 2; s > 0; s >>= 1) {
+      if (l < s) {
+        const float ov = sv[l + s];
+        const int oi = si[l + s];
+        if (ov > sv[l] || (ov == sv[l] && oi < si[l])) { sv[l] = ov; si[l] = oi; }
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (l == 0) {
+      sel_v[r] = sv[0];
+      sel_i[r] = si[0] < nloc ? si[0] : nloc;
+      pv = si[0] < nloc ? sv[0] : -INFINITY;
+      pi = si[0] < nloc ? si[0] : nloc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prev_v = pv;
+    prev_i = pi;
+  }
+  if (l == 0) {
+    __global int* qid = q_ids_out + (size_t)qrow * DSD_QMAX;
+    __global float* qp = q_p_out + (size_t)qrow * DSD_QMAX;
+    int nv = 0;
+    while (nv < kq && sel_i[nv] < nloc) ++nv;
+    if (nv == 0) {
+      sel_i[0] = 0;
+      sel_v[0] = 0.0f;
+      nv = 1;
+    }
+    if (!(temp > 0.0f)) {  // greedy proposal: the top candidate as a point mass
+      for (int i = 0; i < DSD_QMAX; ++i) {
+        qid[i] = i == 0 ? sel_i[0] : -1;
+        qp[i] = i == 0 ? 1.0f : 0.0f;
+      }
+      out_id[out_row] = sel_i[0];
+      tokp[0] = sel_i[0];
+      return;
+    }
+    float pr[DSD_QMAX];
+    const float mx = sel_v[0];
+    float z = 0.0f;
+    for (int i = 0; i < nv; ++i) {
+      pr[i] = exp((sel_v[i] - mx) / temp);
+      z += pr[i];
+    }
+    int nk = nv;
+    float cum = 0.0f;
+    for (int i = 0; i < nv; ++i) {
+      pr[i] /= z;
+      if (min_p > 0.0f && pr[i] < min_p * pr[0]) {
+        nk = max(1, i);
+        break;
+      }
+      cum += pr[i];
+      if (cum >= top_p) {
+        nk = i + 1;
+        break;
+      }
+    }
+    float tot = 0.0f;
+    for (int i = 0; i < nk; ++i) tot += pr[i];
+    const ulong h = dsd_hash64(seed ^ ((ulong)(uint)pos * 0x9E3779B97F4A7C15UL) ^
+                               ((ulong)(uint)(step + 1) * 0xC2B2AE3D27D4EB4FUL));
+    const float u = (float)(h >> 40) * (1.0f / 16777216.0f);
+    float cumq = 0.0f;
+    int pick = nk - 1;
+    bool chosen = false;
+    for (int i = 0; i < nk && i < DSD_QMAX; ++i) {
+      const float q = tot > 0.0f ? pr[i] / tot : (i == 0 ? 1.0f : 0.0f);
+      qid[i] = sel_i[i];
+      qp[i] = q;
+      cumq += q;
+      if (!chosen && u < cumq) {
+        pick = i;
+        chosen = true;
+      }
+    }
+    for (int i = nk; i < DSD_QMAX; ++i) {
+      qid[i] = -1;
+      qp[i] = 0.0f;
+    }
+    out_id[out_row] = sel_i[pick];
+    tokp[0] = sel_i[pick];
+  }
+}
+
 // Un-normed collapse of the streams with the mix's pre weights (first HC entries): out[t][E]. grid (256, T), local (256, 1).
 __kernel void dsd_collapse_raw(__global const float* x, __global const float* mix, int E, __global float* out) {
   const int t = get_group_id(1), l = get_local_id(0);

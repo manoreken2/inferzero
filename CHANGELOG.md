@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 DSpark: stochastic draft sampling and lossless rejection verification for sampled requests
+  (Phase 6)** (`zero/kernels/ops_ds41.cl` `dsd_sample_part` / `dsd_sample_merge`, `zero/engine_dspark_ds41.h`,
+  `zero/engine.h`, `zero/engine_drafters.h`, `tools/sampler.h` `verify_draft`, `tools/server_chat.h`,
+  `tools/server.cpp`, `zero/runz.cpp` `--dspark-sample-check`). On the owner GPU's head, a sampled request's draft
+  tokens are drawn from the drafter's proposal \(q\) (temperature / top-k up to 64 candidates / top-p / min-p, the
+  same chain as `Sampler::draw`), with the proposal support returned as `q_ids` / `q_p`; the Markov chain stays on
+  the device through `tokp[0]`. Verification compares each draft row with the target row's full distribution \(p\)
+  using lossless rejection sampling: accept with probability \(\min(1, p(x)/q(x))\), otherwise draw from
+  \(\max(0, p - q)\). Compact sparse rows are off for stochastic requests; constrained (tool/JSON) rows accept drafts
+  only on exact token match. Greedy drafts use the unchanged argmax path. `ARC_DSD_STOCHASTIC=0` restores the old
+  no-draft sampled behavior; without the GPU head (`ARC_DSD_GPU_HEAD=0`) sampled requests decode without drafts.
+  CPU lossless test (300000 draws): acceptance 0.4890 vs theory 0.4894, chi-square 3.9 (df 4), KL \(-1.3\times
+  10^{-5}\). Tiny one-GPU `--dspark-sample-check` with the real drafter and target row: acceptance 0.0265 vs 0.0268,
+  chi-square 31.7 (df 26), passed. Real `.basalt` 4 GPU serverz (High performance, cache auto): sampled temperature
+  0.8 / top_k 40 / seed 42 ran MTP 8/13 accepted (61.5 %) and repeated identically; temperature 0.7 / top_k 1 matched
+  greedy, greedy tokens unchanged. Short 96-token sampled generation: plain 15.9 s (6.04 tok/s), fixed policy
+  MTP 39/73 accepted 15.4 s (6.21 tok/s); default adaptive made one draft round then decoded plain (17.9 s).
 - **DeepSeek-V4.1 DSpark: mask rows are restored on the GPU before every draft** (`zero/engine_dspark_ds41.h`,
   `zero/kernels/ops_ds41.cl` `dsd_fill_mask`). WP6 uploaded the mask token embedding once into the draft block's
   input `dsd_x_`, but the drafter block's `ds_expand` overwrites all B=5 rows of `dsd_x_` in place, so rows 1..4 were

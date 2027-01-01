@@ -1308,6 +1308,9 @@ static int run_main(int argc, char** argv) {
             "  --sample-check       the logits compacted on the GPU (docs/design-step-waits.md step 5) against the full\n"
             "                        rows: the GPU's candidates equal the CPU's, and the server's sampler takes the same\n"
             "                        tokens from them over a grid of settings (with --mtp also the verify rows)\n"
+            "  --dspark-sample-check one-GPU DeepSeek-V4.1 DSpark only: the stochastic draft head's q and the target\n"
+            "                        row's p at the first draft; verify_draft's token histogram must equal plain\n"
+            "                        sampling's (chi-square / KL) and its acceptance must equal sum min(p, q)\n"
             "  --bench-batch N       time of a batched decoding step over 1..N slots against one slot alone; with --gpus,\n"
             "                        first a check that the batched steps' logits equal each slot's alone, bit for bit\n"
             "  --perplexity F        perplexity of a text file (llama-perplexity method: second half of each chunk scored)\n"
@@ -1364,6 +1367,7 @@ static int run_main(int argc, char** argv) {
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
   bool ckpt_check = false;
   bool sample_check = false;
+  bool dspark_sample_check = false;
   int prof_steps = 0;  // (the drafted steps --prof-gen's table covers, for print_draft_parts)
   int bench_batch = 0;
   std::string split_mode = "tensor";  // (--split tensor | layer: zero/mgpu/engine_tp.h or engine_pp.h)
@@ -1430,6 +1434,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--ckpt-check") ckpt_check = true;
     else if (a == "--slots-check") slots_check = true;
     else if (a == "--sample-check") sample_check = true;
+    else if (a == "--dspark-sample-check") dspark_sample_check = true;
     else if (a == "--bench-batch") bench_batch = atoi(next());
     else if (a == "--ring-snap-test") ring_snap_test = true;
     else if (a == "--snap-test") snap_test = true;
@@ -2330,6 +2335,83 @@ static int run_main(int argc, char** argv) {
       }
     printf("sample check: %s\n", gpu_bad || bad ? "FAILED" : "passed");
     return gpu_bad || bad ? 1 : 0;
+  }
+  if (dspark_sample_check) {
+    // Phase 6: the real DSpark stochastic draft head and the target verify row at the first draft (one GPU: the single
+    // Engine path; 4 GPU uses the same owner GPU kernels). The target row 0 predicts the token after the anchor t0;
+    // the draft head's q row 0 is its proposal. verify_draft must draw tokens distributed exactly as sample() on the
+    // target row, and keep a draft with probability min(1, p(draft)/q(draft)).
+    if (!eng.dsd_on() || !eng.dsd_sampled_ok()) {
+      printf("dspark sample check: needs a DeepSeek-V4.1 DSpark drafter on one GPU with the GPU head\n");
+      return 1;
+    }
+    if (toks.empty()) { zlog::eprintf("--dspark-sample-check needs a prompt\n"); return 1; }
+    const int V = eng.hp.n_vocab, nd = std::max(1, eng.opt.mtp_drafts);
+    eng.reset();
+    const std::vector<float> pl = eng.forward(toks.data(), (int)toks.size());
+    const int t0 = (int)logit_scan::first_max(pl.data(), pl.size());
+    MtpDrawSpec spec;
+    spec.temperature = 0.9f;
+    spec.top_p = 0.95f;
+    spec.min_p = 0.01f;
+    spec.top_k = 32;
+    spec.seed = 12345;
+    const std::vector<int> drafts = eng.mtp_draft(t0, nd, nullptr, &spec);
+    if (drafts.empty()) { printf("dspark sample check: no drafts from the drafter\n"); return 1; }
+    std::vector<std::vector<std::pair<int, float>>> qrows(drafts.size());
+    for (size_t i = 0; i < drafts.size(); ++i) eng.dsd_last_qrow(i, qrows[i]);
+    const std::vector<float>& vr = eng.verify(t0, drafts);
+    std::vector<float> row0(vr.begin(), vr.begin() + V);
+    eng.verify_done(0);
+    SamplingParams sp;
+    sp.temperature = spec.temperature;
+    sp.top_k = spec.top_k;
+    sp.top_p = spec.top_p;
+    sp.min_p = spec.min_p;
+    auto q_draw = [&](const std::vector<std::pair<int, float>>& q, std::mt19937_64& rg) {
+      double u = std::uniform_real_distribution<double>(0.0, 1.0)(rg), cum = 0;
+      for (const auto& e : q) { cum += e.second; if (u < cum) return e.first; }
+      return q.empty() ? 0 : q.back().first;
+    };
+    const int N = 200000;
+    std::vector<long> hp((size_t)V, 0), hs((size_t)V, 0);
+    long accepted = 0;
+    for (int i = 0; i < N; ++i) {
+      SamplingParams pp = sp;
+      pp.seed = 1000003ull + (uint64_t)i * 2;
+      pp.has_seed = true;
+      Sampler plain(pp);
+      ++hp[(size_t)plain.sample(row0, {})];
+      std::mt19937_64 dg(7919ull + (uint64_t)i * 2);
+      const int draft = q_draw(qrows[0], dg);
+      SamplingParams ps = sp;
+      ps.seed = 2000003ull + (uint64_t)i * 2;
+      ps.has_seed = true;
+      Sampler sv(ps);
+      int t = -1;
+      if (sv.verify_draft(row0, {}, qrows[0], draft, t)) ++accepted;
+      ++hs[(size_t)t];
+    }
+    const double alpha_emp = (double)accepted / N;
+    double alpha_th = 0;
+    for (const auto& e : qrows[0]) alpha_th += std::min((double)hp[(size_t)e.first] / N, (double)e.second);
+    const double se = std::sqrt(std::max(alpha_th * (1.0 - alpha_th), 1e-6) / N);
+    double chi2 = 0, kl = 0;
+    int df = 0;
+    for (int i = 0; i < V; ++i) {
+      const double a = (double)hp[(size_t)i], b = (double)hs[(size_t)i];
+      if (a + b > 0) { chi2 += (a - b) * (a - b) / (a + b); ++df; }
+      if (b > 0) {
+        const double pv = a / b;
+        kl += (b / N) * std::log(pv > 0 ? pv : 1e-12);
+      }
+    }
+    const double chi_lim = (df - 1) + 6.0 * std::sqrt(2.0 * std::max(df - 1, 1));
+    const bool ok = std::fabs(alpha_emp - alpha_th) <= 4.0 * se && df > 1 && chi2 <= chi_lim && kl < 0.01;
+    printf("dspark sample check: V %d, %zu drafts, q row 0 has %zu tokens; acceptance %.4f (theory %.4f, %.1f sd); "
+           "chi2 %.1f <= %.1f (df %d), KL %.2e: %s\n", V, drafts.size(), qrows[0].size(), alpha_emp, alpha_th,
+           std::fabs(alpha_emp - alpha_th) / se, chi2, chi_lim, df - 1, kl, ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
   }
   if (ckpt_check) {
     // the server's prompt checkpoints (#147) at every chunk's end: chunk by chunk (ckpt_take after each call), then

@@ -80,6 +80,39 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, DeepSeek-V4.1 DSpark sampled requests: stochastic draft head and lossless rejection sampling
+  (Phase 6)** (`zero/kernels/ops_ds41.cl` `dsd_sample_part` / `dsd_sample_merge`, `zero/engine_dspark_ds41.h`,
+  `zero/engine.h`, `zero/engine_drafters.h`, `tools/sampler.h` `verify_draft`, `tools/server_chat.h`,
+  `tools/server.cpp`, `zero/runz.cpp` `--dspark-sample-check`):
+  - Before: a sampled server request (temperature > 0) decoded without drafts; DSpark's taps, commits and draft work
+    were switched off for the request (`ARC_DSP_SAMPLED=1` opted into greedy drafts checked only for token equality).
+  - After: for DeepSeek-V4.1 DSpark on the owner GPU (GPU head), the draft head draws each draft token from its own
+    proposal \(q\) distributed with the request's temperature / top-k (clamped to 64 candidates) / top-p / min-p,
+    returns the normalized support `q_ids` / `q_p`, and chains the Markov row on the device through `tokp[0]`. A
+    small top-k selection runs in two kernels: 32 vocabulary blocks select their top kq in exact (logit descending,
+    id ascending) order, then one work-group merges them, builds q like `Sampler::draw` and draws with
+    splitmix64(seed, pos, step+1). `Sampler::verify_draft` verifies each draft row against the target row's full
+    distribution \(p\): keep the draft with probability \(\min(1, p(x)/q(x))\), otherwise draw from the residual
+    \(\max(0, p - q)\) over p's support. The marginal distribution of every emitted token equals plain sampling.
+    Compact sparse rows are off for stochastic requests; tool/JSON constrained branches accept a draft only on exact
+    token equality, so they stay lossless. Greedy requests keep the argmax path unchanged. `ARC_DSD_STOCHASTIC=0`
+    restores the no-draft sampled behavior; `ARC_DSD_GPU_HEAD=0` (no GPU head) also decodes sampled requests without
+    drafts.
+  - Check: CPU `tests/test_sampler.exe` (300000 verify_draft draws): acceptance 0.4890 against theory 0.4894 (0.3 sd),
+    marginal chi-square 3.9 <= 21.0 (df 4), KL \(-1.3\times10^{-5}\), q = p accepts 2000/2000. Tiny one-GPU
+    `runz --dspark-sample-check` with the real drafter q and target row p (V=512, q row 0 has 28 tokens): acceptance
+    0.0265 against theory 0.0268 (0.9 sd), chi-square 31.7 <= 69.3 (df 26), passed. Tiny 4 GPU serverz (fixed
+    policy, forced drafting): temperature 0 draft_n=10, temperature 0.7 + top_k 1 draft_n=10 with the same message
+    as greedy, temperature 0.8 + top_k 40 + seed 42 draft_n=9 and the same message when repeated, temperature 0
+    after it equal; `ARC_DSD_STOCHASTIC=0` gives draft_n=none for sampled and keeps greedy drafts. Real `.basalt`
+    4 GPU serverz, cache auto, High performance: temperature 0 MTP 7/14 accepted, temperature 0.7 + top_k 1 7/14
+    with the same message, temperature 0.8 + top_k 40 + seed 42 8/13 accepted (61.5 %), repeated seed gives the same
+    message, temperature 0 after it 7/14; greedy tokens unchanged (`runz --n 8`: 11111 603 671 4787 13769 46012
+    54994 1060 for plain and DSpark). Short sampled generation (96 tokens, prompt 40 tokens, temperature 0.8,
+    top_k 40, seed 42, `ARC_MTP_AUTO=0`): plain sampling (`ARC_DSD_STOCHASTIC=0`) 15.9 s (6.04 tok/s), fixed policy
+    (`ARC_DSD_POLICY=0`) MTP 39/73 accepted (53.4 %) 15.4 s (6.21 tok/s), about 2.8 % faster; default adaptive made
+    one 7-draft round (6 accepted) then decoded plain, 17.9 s (5.37 tok/s). Long-prompt sampled A/B remains to be
+    measured.
 - **2027-01-01, DeepSeek-V4.1 DSpark: the mask rows of the draft block are restored on the GPU each draft (WP6
   reuse fix)** (`zero/engine_dspark_ds41.h`, `zero/kernels/ops_ds41.cl` `dsd_fill_mask`):
   - Before: WP6 uploaded the mask token's embedding into the draft block's input `dsd_x_` only once and assumed the

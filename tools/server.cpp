@@ -790,6 +790,10 @@ class Server {
     //  penalty may change before the draw), are gathered and left out of the cut, which holds `need` other logits, at
     //  most dmax below their max)
     bool compact = false, pp_any = false;
+    // (Phase 6: sampled request with stochastic DeepSeek-V4.1 DSpark drafts; qrows holds each draft's proposal)
+    bool has_draw = false;
+    MtpDrawSpec draw;
+    std::vector<std::vector<std::pair<int, float>>> qrows;
     const Sampler* sampler = nullptr;
     const std::vector<int>* recent = nullptr;
     float dmax = 64.0f;
@@ -844,7 +848,11 @@ class Server {
       g.crows.clear();
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
-        g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+        g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot), g.has_draw ? &g.draw : nullptr);
+        if (g.has_draw) {
+          g.qrows.resize(g.drafts.size());
+          for (size_t i = 0; i < g.drafts.size(); ++i) eng_.dsd_last_qrow(i, g.qrows[i]);
+        }
       }
       if (!g.drafts.empty()) {
         g.dflash = eng_.last_draft_dflash();
@@ -884,7 +892,12 @@ class Server {
       std::vector<std::vector<int>> rows;
       for (GenStep* g : st) {
         eng_.bind(g->slot);
-        g->drafts = eng_.mtp_draft(g->tok, std::min(g->max_drafts, nd), hist(g->slot));
+        g->drafts = eng_.mtp_draft(g->tok, std::min(g->max_drafts, nd), hist(g->slot),
+                                   g->has_draw ? &g->draw : nullptr);
+        if (g->has_draw) {
+          g->qrows.resize(g->drafts.size());
+          for (size_t i = 0; i < g->drafts.size(); ++i) eng_.dsd_last_qrow(i, g->qrows[i]);
+        }
         g->dflash = eng_.last_draft_dflash();
         rows.push_back({g->tok});
         rows.back().insert(rows.back().end(), g->drafts.begin(), g->drafts.end());
@@ -1620,7 +1633,9 @@ static int server_main(int argc, char** argv) {
             "  --dspark FILE         Inkling 2 / DeepSeek-V4.1: speculative decoding with its DSpark drafter\n"
             "                        (unsloth's dspark-Inkling-2-Mini-Q8_0.gguf: 3 drafts per step;\n"
             "                        dspark-DeepSeek-V4.1-Flash-*.gguf: 5), for greedy requests (temperature 0);\n"
-            "                        a sampled one decodes without drafts (ARC_DSP_SAMPLED=1: drafts)\n"
+            "                        DeepSeek-V4.1 sampled requests draft stochastically and verify losslessly\n"
+            "                        (ARC_DSD_STOCHASTIC=0: no drafts), Inkling 2 sampled ones decode without drafts\n"
+            "                        (ARC_DSP_SAMPLED=1: drafts)\n"
             "  --draft auto|mtp|dflash  with --mtp and a DFlash2 drafter: both, picked per step (auto, default), the MTP\n"
             "                        block only (= --no-dflash), or DFlash2 only (the MTP block is not loaded: more\n"
             "                        expert cache); the catalog's -nodf / -df variants\n"

@@ -23,6 +23,17 @@
   //  off for that request so the loaded drafter does not tax the target's prompt/generation.  Logits are unchanged.)
   bool dsd_runtime_enabled() const { return dsd_runtime_; }
   void dsd_set_runtime(bool on) { dsd_runtime_ = on; }
+  // (Phase 6: the owner GPU can draw stochastic draft tokens with their proposal distributions q_ids/q_p)
+  bool dsd_sampled_ok() const { return dsd_on() && dsd_gpu_head_ && dsd_owner(); }
+  // The proposal support of draft row i of the last owner draft (normalized probabilities; empty when none)
+  void dsd_last_qrow(size_t i, std::vector<std::pair<int, float>>& out) const {
+    out.clear();
+    if (!dsd_on() || !dsd_owner() || i >= dsd_last_qn_) return;
+    const int* ids = &dsd_last_qids_[i * 64];
+    const float* pp = &dsd_last_qp_[i * 64];
+    for (int j = 0; j < 64; ++j)
+      if (ids[j] >= 0 && pp[j] > 0.0f) out.emplace_back(ids[j], pp[j]);
+  }
   uint64_t dsd_drafted_ = 0, dsd_accepted_ = 0, dsd_steps_ = 0;
   uint64_t dsd_policy_rounds_ = 0, dsd_policy_nodraft_ = 0;
   void dsd_stats_reset() {
@@ -79,6 +90,14 @@
   size_t dsd_w1_rb_ = 0;
   bool dsd_gpu_head_ = true;  // (ARC_DSD_GPU_HEAD=0: the old host Markov/confidence/argmax chain, for comparison)
   cl_mem dsd_w1_g_ = nullptr, dsd_conf_g_ = nullptr;  // (w1 full BF16 table and conf weights on the GPU)
+  // (Phase 6: stochastic draft head buffers and the proposal support of the last owner draft)
+  cl_mem dsd_qid_g_ = nullptr, dsd_qp_g_ = nullptr, dsd_cv_g_ = nullptr, dsd_ci_g_ = nullptr;
+  std::vector<int> dsd_last_qids_;
+  std::vector<float> dsd_last_qp_;
+  size_t dsd_last_qn_ = 0;
+  float dsd_draw_temp_ = 0.0f, dsd_draw_top_p_ = 1.0f, dsd_draw_min_p_ = 0.0f;
+  int dsd_draw_top_k_ = 64;
+  uint64_t dsd_draw_seed_ = 0;
   // buffers
   cl_mem dsd_tap_ = nullptr, dsd_tapcat_ = nullptr, dsd_mainx_ = nullptr, dsd_ring_ = nullptr;
   std::vector<cl_mem> dsd_tapsub_;  // (each tap's [W][E] f32 region of dsd_tap_)
@@ -188,6 +207,10 @@
     dsd_arg_val_g_ = buf(16 * 4);
     dsd_tok_g_ = buf(4);
     dsd_row_g_ = buf((size_t)E * 4);
+    dsd_qid_g_ = buf((size_t)16 * 64 * 4);
+    dsd_qp_g_ = buf((size_t)16 * 64 * 4);
+    dsd_cv_g_ = buf((size_t)32 * 64 * 4);
+    dsd_ci_g_ = buf((size_t)32 * 64 * 4);
     dsd_logits_h_.assign((size_t)16 * dsd_nloc_, 0.0f);
     dsd_hidden_h_.assign((size_t)16 * E, 0.0f);
     dsd_markov_h_.assign((size_t)dsd_R_, 0.0f);
@@ -369,19 +392,32 @@
     last_drafts_.clear();
   }
 
-  std::vector<int> dsd_draft(int tok, int max_drafts) {
+  std::vector<int> dsd_draft(int tok, int max_drafts, const MtpDrawSpec* draw = nullptr) {
     if (!dsd_on()) return {};
     const bool own = dsd_owner();
-    std::vector<int> drafts = own ? dsd_draft_owner(tok, max_drafts) : std::vector<int>();
+    std::vector<int> drafts = own ? dsd_draft_owner(tok, max_drafts, draw) : std::vector<int>();
     if (tp_on() && tp_ && opt.tp_size > 1) dsd_broadcast(own, drafts);
     return drafts;
   }
 
-  std::vector<int> dsd_draft_owner(int tok, int max_drafts) {
+  std::vector<int> dsd_draft_owner(int tok, int max_drafts, const MtpDrawSpec* draw = nullptr) {
     std::vector<int> drafts;
+    dsd_last_qn_ = 0;
+    dsd_last_qids_.clear();
+    dsd_last_qp_.clear();
     if (!dsd_on() || !dsd_owner() || !dsd_runtime_ || max_drafts <= 0 || tok < 0 || tok >= hp.n_vocab ||
         pos < 0 || pos + 1 >= ctx)
       return drafts;
+    const bool want_stoch = draw && draw->temperature > 0.0f;
+    const bool stochastic = want_stoch && dsd_gpu_head_;
+    if (want_stoch && !stochastic) return drafts;  // (sampled drafting needs the GPU head: tools/server_chat.h waits)
+    if (stochastic) {
+      dsd_draw_temp_ = draw->temperature;
+      dsd_draw_top_p_ = draw->top_p;
+      dsd_draw_min_p_ = draw->min_p;
+      dsd_draw_top_k_ = draw->top_k;
+      dsd_draw_seed_ = draw->seed;
+    }
     // (the block always runs full dsd_B_ rows, as Basalt's kT: only the number of head rows read is limited)
     const int n_out = std::min({dsd_B_, max_drafts, ctx - pos - 1});
     if (n_out <= 0) return drafts;
@@ -503,9 +539,14 @@
     confs.reserve(n_out);
     if (dsd_gpu_head_) {
       // (WP2: Markov row, confidence and argmax stay on the GPU; the Markov chain runs over the rows on the device
-      //  and only the draft IDs and confidences come back once, with no host sync per draft row)
+      //  and only the draft IDs and confidences come back once, with no host sync per draft row. Phase 6: for a
+      //  sampled request the argmax kernel is replaced by the stochastic proposal sampler, which draws the draft
+      //  token from q and writes q_ids/q_p; the Markov chain stays on the device through tokp[0].)
       cl_kernel kg = kernel("ops", "", "dsd_markov_gather");
-      cl_kernel ka = kernel("ops", "", "dsd_argmax_bias");
+      cl_kernel ka = stochastic ? nullptr : kernel("ops", "", "dsd_argmax_bias");
+      cl_kernel ksp = stochastic ? kernel("ops", "", "dsd_sample_part") : nullptr;
+      cl_kernel ksm = stochastic ? kernel("ops", "", "dsd_sample_merge") : nullptr;
+      const int kq = stochastic ? std::clamp(dsd_draw_top_k_ > 0 ? std::min(dsd_draw_top_k_, 64) : 64, 1, 64) : 0;
       const int tk0 = prev;
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dsd_tok_g_, CL_TRUE, 0, 4, &tk0, 0, nullptr, nullptr));
       for (int i = 0; i < n_out; ++i) {
@@ -518,9 +559,23 @@
         a.in = dsd_markov_g_, a.ld_in = dsd_R_, a.K = dsd_R_, a.w = dsd_w2_, a.wtype = (int)GGML_BF16, a.N = nloc,
         a.C = dsd_bias_g_, a.ldc = nloc, a.T = 1, a.Mp = 1, a.tiles_from = INT_MAX;
         linear_f32("dsd_markov", a);
-        int rarg = i, NL = nloc;
-        set_args(ka, 0, dsd_logits_, rarg, NL, dsd_bias_g_, dsd_arg_id_g_, i, dsd_tok_g_, dsd_arg_val_g_, i);
-        run("dsd_argmax", ka, 1, &g1, &l1);
+        if (stochastic) {
+          int rbase = i, NL = nloc, NB = 32, KQ = kq;
+          set_args(ksp, 0, dsd_logits_, dsd_bias_g_, rbase, NL, NB, KQ, dsd_cv_g_, dsd_ci_g_);
+          size_t gp = (size_t)NB * 256, lp = 256;
+          run("dsd_sample_part", ksp, 1, &gp, &lp);
+          float tf = dsd_draw_temp_, tpf = dsd_draw_top_p_, mpf = dsd_draw_min_p_;
+          uint64_t sd = dsd_draw_seed_;
+          int pp = pos, stp = i, qr = i;
+          set_args(ksm, 0, dsd_cv_g_, dsd_ci_g_, NB, NL, KQ, tf, tpf, mpf, sd, pp, stp, qr, dsd_qid_g_, dsd_qp_g_,
+                   dsd_arg_id_g_, qr, dsd_tok_g_);
+          size_t gm = 256, lm = 256;
+          run("dsd_sample_merge", ksm, 1, &gm, &lm);
+        } else {
+          int rarg = i, NL = nloc;
+          set_args(ka, 0, dsd_logits_, rarg, NL, dsd_bias_g_, dsd_arg_id_g_, i, dsd_tok_g_, dsd_arg_val_g_, i);
+          run("dsd_argmax", ka, 1, &g1, &l1);
+        }
       }
       std::vector<int> ids_h((size_t)n_out, 0);
       std::vector<float> confs_h((size_t)n_out, 0.0f);
@@ -528,6 +583,17 @@
                                    nullptr));
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_conf_out_g_, CL_TRUE, 0, (size_t)n_out * 4, confs_h.data(), 0,
                                    nullptr, nullptr));
+      std::vector<int> qids_h;
+      std::vector<float> qps_h;
+      if (stochastic) {
+        // (the stochastic merge writes the drawn token to tokp[0]; the draft IDs still come from the argmax slots)
+        qids_h.resize((size_t)n_out * 64);
+        qps_h.resize((size_t)n_out * 64);
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qid_g_, CL_TRUE, 0, qids_h.size() * 4, qids_h.data(), 0, nullptr,
+                                     nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_qp_g_, CL_TRUE, 0, qps_h.size() * 4, qps_h.data(), 0, nullptr,
+                                     nullptr));
+      }
       for (int i = 0; i < n_out; ++i) {
         const float conf = confs_h[(size_t)i];
         if (opt.mtp_min_p > 0.0f && conf < opt.mtp_min_p) break;
@@ -535,6 +601,11 @@
         if (d < 0 || d >= hp.n_vocab) break;
         drafts.push_back(d);
         confs.push_back(conf);
+        if (stochastic) {
+          dsd_last_qids_.insert(dsd_last_qids_.end(), qids_h.begin() + (size_t)i * 64,
+                                qids_h.begin() + (size_t)(i + 1) * 64);
+          dsd_last_qp_.insert(dsd_last_qp_.end(), qps_h.begin() + (size_t)i * 64, qps_h.begin() + (size_t)(i + 1) * 64);
+        }
       }
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, dsd_logits_, CL_TRUE, 0, (size_t)B * nloc * 4, dsd_logits_h_.data(), 0,
@@ -583,6 +654,11 @@
         dsd_round_t_ = t;
       }
       dsd_round_chance_ = std::move(confs);
+    }
+    if (stochastic) {
+      dsd_last_qn_ = drafts.size();
+      dsd_last_qids_.resize(drafts.size() * 64);
+      dsd_last_qp_.resize(drafts.size() * 64);
     }
     return drafts;
   }

@@ -818,16 +818,17 @@
   // made when the first has probability >= opt.mtp_min_p.
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
-  std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
+  std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr,
+                             const MtpDrawSpec* draw = nullptr) {
     // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (#161): its last
     //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run; they see the drafts in
     //  verify(), which does mirror)
-    TpMirror tp_mirror_(tp_front_ != nullptr, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist); },
+    TpMirror tp_mirror_(tp_front_ != nullptr, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist, draw); },
                         TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
-    if (dsd_on()) return dsd_draft(tok, max_drafts);  // (DeepSeek-V4.1's DSpark drafter, zero/engine_dspark_ds41.h)
+    if (dsd_on()) return dsd_draft(tok, max_drafts, draw);  // (DeepSeek-V4.1's DSpark drafter, zero/engine_dspark_ds41.h)
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);

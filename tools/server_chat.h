@@ -180,15 +180,29 @@
     const bool want_lp = body["logprobs"].as_bool(false);
     const int top_lp = (int)body["top_logprobs"].as_clamped(0, 0, 20);
     const bool usage_in_stream = body["stream_options"]["include_usage"].as_bool(false);
-    // (WP5: sampled requests decode without drafts, so turn the DSpark drafter's taps, commits and draft work off
-    //  for the whole request; the loaded drafter then adds no prompt or decode overhead.  Greedy requests keep it.)
+    // (WP5: sampled requests of drafters that draw greedily decode without drafts, so turn the DSpark drafter's taps,
+    //  commits and draft work off for the whole request; the loaded drafter then adds no prompt or decode overhead.
+    //  Greedy requests keep it. Phase 6: DeepSeek-V4.1's DSpark draws stochastic draft proposals on the owner GPU and
+    //  verifies them with lossless rejection sampling, so its sampled requests keep drafting by default
+    //  (ARC_DSD_STOCHASTIC=0 restores the no-draft behavior; ARC_DSP_SAMPLED=1 is the old token-match drafting).)
     static const bool dsp_sampled = getenv("ARC_DSP_SAMPLED") && atoi(getenv("ARC_DSP_SAMPLED")) != 0;
-    const bool dsp_off = (eng_.dsp_on() || eng_.dsd_on()) && sp.temperature > 0.0f && !dsp_sampled;
+    static const bool dsd_stoch_env = !getenv("ARC_DSD_STOCHASTIC") || atoi(getenv("ARC_DSD_STOCHASTIC")) != 0;
+    const bool dsd_stoch = eng_.dsd_on() && dsd_stoch_env && eng_.dsd_sampled_ok();
+    const bool stoch_on = sp.temperature > 0.0f && dsd_stoch;
+    const uint64_t draft_seed = (sp.has_seed || sp.seed)
+                                    ? sp.seed
+                                    : ((uint64_t)std::random_device{}() << 32) ^ (uint64_t)std::random_device{}();
+    const bool dsp_off = (eng_.dsp_on() || (eng_.dsd_on() && !dsd_stoch)) && sp.temperature > 0.0f && !dsp_sampled;
     if (dsp_off) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))
         LOG_INF("DSpark drafts for greedy requests (temperature 0) only: a sampled request decodes without drafts "
                 "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
+    } else if (stoch_on) {
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        LOG_INF("DeepSeek-V4.1 DSpark: sampled requests draft stochastically (temperature/top_k/top_p/min_p) and "
+                "verify with lossless rejection sampling (ARC_DSD_STOCHASTIC=0: no drafts; said once)\n");
     }
     struct DsdOff {
       Engine& e;
@@ -845,12 +859,13 @@
     // Speculative decoding with the MTP block: after a token is chosen, the block drafts the following one and the
     // model processes both in one pass. The next token is still sampled from the model's own distribution; the
     // draft is kept only if it is exactly that token, so the output distribution is unchanged.
-    // (Inkling 2's DSpark drafts greedily and DeepSeek-V4.1's DSpark too: for a sampled request (temperature > 0) few
-    //  drafts would be the sampled token, and each verification runs its rows through the experts, so it decodes
-    //  without drafts unless ARC_DSP_SAMPLED=1; the output is the model's own distribution either way)
+    // (Inkling 2's DSpark drafts greedily: for a sampled request (temperature > 0) few drafts would be the sampled token,
+    //  so it decodes without drafts unless ARC_DSP_SAMPLED=1. DeepSeek-V4.1's DSpark draws stochastic proposals and
+    //  verifies them losslessly (stoch_on below); the output is the model's own distribution either way)
     const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
     const size_t V = eng_.hp.n_vocab;
     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
+    std::vector<std::vector<std::pair<int, float>>> qrows;  // (stoch_on: each draft's proposal q_ids/q_p)
     size_t acc = 0;           // how many of them matched so far
     std::vector<float> vrows; // logits of the verification rows
     int n_drafts = 0, n_accepted = 0;
@@ -870,7 +885,7 @@
     // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
     // step's rows are read whole); ARC_LOGITS_FULL=1: never. The drafts' acceptance compares tokens only (a draft is
     // kept when it is the token drawn), so verify rows are compacted too.
-    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1;
+    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1 && !stoch_on;
     std::vector<Engine::CompactRow> crows;  // (the last step's rows, compacted)
     int crow = -1;                          // (the row of crows that is this token's; -1: `logits` holds it)
     Sampler::SparseRow sp_row;
@@ -908,6 +923,7 @@
     } gen_leave{*this};
     for (int i = 0; i < max_tokens; ++i) {
       int t;
+      bool spec_accept = true;  // (the token is the target's own draw; false: verify_draft's residual draw)
       // (every token the reasoning used, line breaks included. Sparing tokens of spaces / line breaks alone (against a
       //  stray "ctlsc" before </think>: the model's 4.4% raised to ~17%) was undone the same day: the 35B then circled
       //  in short lines ("(Done).", "<br>", indented) without closing its reasoning, twice in one chat)
@@ -1072,7 +1088,12 @@
           ++n_sparse;  // (the compacted row held the token sample() would draw)
         } else {
           if (crow >= 0) ++full_why[sampler.sparse_why()];
-          t = sampler.sample(full_logits(), gen);
+          if (stoch_on && acc < drafts.size() && crow < 0) {
+            // (Phase 6: lossless rejection sampling against the target row's distribution p and the draft's q)
+            spec_accept = sampler.verify_draft(logits, gen, qrows[acc], drafts[acc], t);
+          } else {
+            t = sampler.sample(full_logits(), gen);
+          }
         }
       }
       if (want_lp && std::find(stop_ids_.begin(), stop_ids_.end(), t) == stop_ids_.end()) {
@@ -1094,7 +1115,7 @@
       }
       bool draft_ok = false;  // t is an accepted draft: already processed by the model
       if (!drafts.empty()) {
-        if (acc < drafts.size() && t == drafts[acc]) {
+        if (acc < drafts.size() && spec_accept && t == drafts[acc]) {
           draft_ok = true;
           ++acc;
           ++n_accepted;
@@ -1104,6 +1125,7 @@
         if (!draft_ok || acc == drafts.size()) {  // verification resolved
           eng_.verify_done((int)acc);
           drafts.clear();
+          qrows.clear();
         }
       }
       if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) { finish = "stop"; break; }
@@ -1167,6 +1189,14 @@
       st.slot = my_slot;
       st.tok = t;
       st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens ? std::min(eng_.opt.mtp_drafts, max_tokens - i - 1) : 0;
+      if (stoch_on) {
+        st.has_draw = true;
+        st.draw.temperature = sp.temperature;
+        st.draw.top_p = sp.top_p;
+        st.draw.min_p = sp.min_p;
+        st.draw.top_k = sp.top_k;
+        st.draw.seed = draft_seed;
+      }
       DraftGuard& dg = slots_[my_slot].dg;
       if (spec) {  // (the last step measured to now; drafting off for this step while it loses: DraftGuard)
         if (dg_have) {
@@ -1207,6 +1237,7 @@
       }
       if (st.max_drafts > 0) {
         drafts = std::move(st.drafts);
+        qrows = std::move(st.qrows);
         vrows = std::move(st.rows);
         if (crows.empty()) logits.assign(vrows.begin(), vrows.begin() + V);
         acc = 0;

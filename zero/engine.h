@@ -200,6 +200,14 @@ struct EngineOptions {
   bool tight = false;
 };
 
+// Phase 6: stochastic DSpark draft draw settings of a sampled request (temperature > 0 enables the stochastic draft
+// head and lossless rejection sampling; tools/server_chat.h, engine_dspark_ds41.h).
+struct MtpDrawSpec {
+  float temperature = 0.0f, top_p = 0.95f, min_p = 0.0f;
+  int top_k = 20;
+  uint64_t seed = 0;
+};
+
 class VisionQwen3VL;
 struct TpComm;
 class TpEngine;

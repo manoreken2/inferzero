@@ -643,6 +643,130 @@ int main() {
              "(%d draws, %d without the sort, %d differ)", n, wide, bad);
     expect(bad == 0 && wide > n / 3, what);
   }
+  // ---- Phase 6: verify_draft() - lossless speculative verification against sample()'s distribution
+  {
+    auto build_proposal = [](const std::vector<float>& row, const SamplingParams& p) {
+      const int V = (int)row.size();
+      const int k = p.top_k > 0 ? std::min(p.top_k, V) : 256;
+      std::vector<int> idx((size_t)V);
+      for (int i = 0; i < V; ++i) idx[(size_t)i] = i;
+      std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                        [&](int a, int b) { return row[(size_t)a] > row[(size_t)b]; });
+      std::vector<double> pr((size_t)k);
+      const float mx = row[(size_t)idx[0]];
+      double z = 0;
+      for (int i = 0; i < k; ++i) z += pr[(size_t)i] = std::exp((row[(size_t)idx[(size_t)i]] - mx) / p.temperature);
+      int n = k;
+      double cum = 0;
+      for (int i = 0; i < k; ++i) {
+        pr[(size_t)i] /= z;
+        if (p.min_p > 0 && pr[(size_t)i] < p.min_p * pr[0]) { n = std::max(1, i); break; }
+        cum += pr[(size_t)i];
+        if (cum >= p.top_p) { n = i + 1; break; }
+      }
+      double tot = 0;
+      for (int i = 0; i < n; ++i) tot += pr[(size_t)i];
+      std::vector<std::pair<int, float>> q;
+      for (int i = 0; i < n; ++i) q.emplace_back(idx[(size_t)i], (float)(pr[(size_t)i] / tot));
+      return q;
+    };
+    std::mt19937_64 rg(20270101);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    const int V = 96;
+    std::vector<float> prow((size_t)V), qrow((size_t)V);
+    for (int i = 0; i < V; ++i) prow[(size_t)i] = nd(rg) + (i % 7 == 0 ? 2.0f : 0.0f);
+    for (int i = 0; i < V; ++i) qrow[(size_t)i] = prow[(size_t)i] * 0.8f + nd(rg);
+    const std::vector<int> recent{3, 11, 11, 40};
+    SamplingParams sp;
+    sp.temperature = 0.9f;
+    sp.top_k = 12;
+    sp.top_p = 0.95f;
+    sp.min_p = 0.01f;
+    sp.presence_penalty = 0.2f;
+    sp.frequency_penalty = 0.1f;
+    sp.logit_bias.push_back({5, 1.5f});
+    const auto q = build_proposal(qrow, sp);
+    auto q_draw = [&](std::mt19937_64& rg) {
+      double u = std::uniform_real_distribution<double>(0.0, 1.0)(rg), cum = 0;
+      for (const auto& e : q) {
+        cum += e.second;
+        if (u < cum) return e.first;
+      }
+      return q.back().first;
+    };
+    const int N = 300000;
+    std::vector<long> hp((size_t)V, 0), hs((size_t)V, 0);
+    long accepted = 0;
+    for (int i = 0; i < N; ++i) {
+      SamplingParams pp = sp;
+      pp.seed = 1000003ull + (uint64_t)i * 2;
+      pp.has_seed = true;
+      Sampler plain(pp);
+      const int tp = plain.sample(prow, recent);
+      ++hp[(size_t)tp];
+      std::mt19937_64 dg(7919ull + (uint64_t)i * 2);
+      const int draft = q_draw(dg);
+      SamplingParams sps = sp;
+      sps.seed = 2000003ull + (uint64_t)i * 2;
+      sps.has_seed = true;
+      Sampler sv(sps);
+      int t = -1;
+      if (sv.verify_draft(prow, recent, q, draft, t)) ++accepted;
+      ++hs[(size_t)t];
+    }
+    const double alpha_emp = (double)accepted / N;
+    // theoretical acceptance sum_x min(p, q) from the plain empirical p (SE of the empirical p is far below the test's)
+    double alpha_th = 0;
+    for (const auto& e : q) alpha_th += std::min((double)hp[(size_t)e.first] / N, (double)e.second);
+    const double se = std::sqrt(std::max(alpha_th * (1.0 - alpha_th), 1e-6) / N);
+    char what[300];
+    snprintf(what, sizeof what, "verify_draft: acceptance %.4f (theory %.4f, %.1f sd)", alpha_emp, alpha_th,
+             std::fabs(alpha_emp - alpha_th) / se);
+    expect(std::fabs(alpha_emp - alpha_th) <= 4.0 * se, what);
+    // two-sample chi-square on the token histogram, and the KL divergence of the spec histogram from the plain one
+    double chi2 = 0, kl = 0;
+    int df = 0;
+    for (int i = 0; i < V; ++i) {
+      const double a = (double)hp[(size_t)i], b = (double)hs[(size_t)i];
+      if (a + b > 0) {
+        chi2 += (a - b) * (a - b) / (a + b);
+        ++df;
+      }
+      if (b > 0) {
+        const double pv = (double)hp[(size_t)i] / (double)hs[(size_t)i];
+        kl += ((double)hs[(size_t)i] / N) * std::log(pv > 0 ? pv : 1e-12);
+      }
+    }
+    const double chi_lim = (df - 1) + 6.0 * std::sqrt(2.0 * std::max(df - 1, 1));
+    snprintf(what, sizeof what, "verify_draft: marginal histogram equals plain sample (%d draws, chi2 %.1f <= %.1f, "
+             "df %d, KL %.2e)", N, chi2, chi_lim, df - 1, kl);
+    expect(df > 1 && chi2 <= chi_lim && kl < 0.01, what);
+    // q == p: every draft is accepted
+    SamplingParams sp0;
+    sp0.temperature = 0.8f;
+    sp0.top_k = 10;
+    sp0.top_p = 0.95f;
+    sp0.min_p = 0.0f;
+    std::vector<float> r0((size_t)V);
+    for (int i = 0; i < V; ++i) r0[(size_t)i] = nd(rg);
+    const auto q0 = build_proposal(r0, sp0);
+    long acc0 = 0;
+    for (int i = 0; i < 2000; ++i) {
+      SamplingParams ps = sp0;
+      ps.seed = 500 + (uint64_t)i;
+      ps.has_seed = true;
+      Sampler sv(ps);
+      std::mt19937_64 dg(900 + (uint64_t)i);
+      // draw from q0's float probabilities (same support as p)
+      double u = std::uniform_real_distribution<double>(0.0, 1.0)(dg), cum = 0;
+      int draft = q0.back().first;
+      for (const auto& e : q0) { cum += e.second; if (u < cum) { draft = e.first; break; } }
+      int t = -1;
+      if (sv.verify_draft(r0, {}, q0, draft, t)) ++acc0;
+    }
+    snprintf(what, sizeof what, "verify_draft: proposal equal to the target accepts every draft (%ld of 2000)", acc0);
+    expect(acc0 == 2000, what);
+  }
   if (fails) {
     printf("%d FAILED\n", fails);
     return 1;
