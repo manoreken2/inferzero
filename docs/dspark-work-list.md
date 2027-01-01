@@ -3,7 +3,7 @@
 - 日付: 2027-01-01
 - 対象: `C:\work\inferzero-manoerken` の DeepSeek-V4.1-Flash DSpark
 - 参照仕様: `C:\work\basalt\src\models\deepseek41\dspark*.{cpp,hpp,cu}`、`C:\work\mgpu-bench\inferzero-dspark-speedup-work-2026-12-31.md`
-- 状態: 未コミット（コミット・プッシュは指示があるまで行わない）
+- 状態: 作業ブランチ `dsv41f_mmproj` にコミット（プッシュは指示があるまで行わない）
 
 ## 1. 目的と前提
 
@@ -452,6 +452,25 @@ Phase 8: 最終回帰・ドキュメント
 - Phase 7（async draft、multi-slot batched draft、CUDA Graph 相当の command list 最適化）は未実装。Level Zero では CUDA Graph/PDL の直接移植ではなく、command list / event での代替が必要。
 - Phase 8 は tiny 1GPU/4GPU、real 1GPU/4GPU、plain/DSpark、fixed/adaptive、cache auto を確認。2GPU、snapshot、`ARC_TP_SH_SPLIT`、`ARC_DSD_GPU_HEAD=0` の追加回帰は今後実施する。
 
+### 2027-01-01: STQ prompt tiles と TP 合算二重バッファ
+
+- `.basalt` の prompt 処理で同じ expert blob を共有する複数トークンを 1 タイルにまとめ、trellis のデコードをトークンごとではなくタイルごとに 1 回にした。
+  - 新規カーネル: `stq_rot128_rows`（トークン行の回転・gather・scatter）、`stq_pair_gemm`（x タイルを `[input][token]` に転置して local memory に置き float4 で累積）、`stq_axpy_jobs`（job 記述子による重み付き加算）。
+  - 既定は `ARC_STQ_TB=16`（4 の倍数、4..32）、`ARC_STQ_BATCH=0` で旧 single-row 経路、`ARC_STQ_GRF=1` で `-cl-intel-256-GRF-per-thread`。
+  - 生成トークン（group が 1 行）は従来どおり `stq_pair_gemv`。
+  - 検証: 1100-token prompt + `--n 1 --dump-logits` の SHA-256 が旧ビルドと完全一致
+    `5226414DBF084E0E39B97F4553595C1588F78605FA04F863CF9993B21EEC3E0C`（size 1034240）。各段階（scalar 版、float4 版、TB=16）で確認。
+- TP 合算 `tp_moe_combine_exact` の小行（T ≤ 8）経路で、`TpComm::comb_host` の二重バッファを使い層ごとの末尾 `sync + barrier` を除去した。`ARC_TP_COMB_HALF=0` で旧経路。
+  - 検証: 同一ビルド ABBA（長 prompt + 128 生成、plain、High performance）で A（二重バッファ）14930.4 / 14903.6 ms（8.57 / 8.59 tok/s）、B（旧）15095.8 / 15091.7 ms（8.48 / 8.48 tok/s）。約 1.2% の生成改善、logits SHA 一致。
+- High performance 計測（Power saver へ復元確認済み、`ARC_BASALT_CACHE_GB=auto`、4GPU）:
+  - pp1100（n=0）: 旧 single-row 55342.4 ms (19.9 tok/s) → scalar batched TB=8 47719.5 ms (23.1) → float4 TB=8 17350.4 ms (63.4) → TB=16 16105.7 ms (68.3)、最終 16087.2 ms (68.4 tok/s)。
+  - TB 調整: TB=4 28209.5 ms、TB=12 17882.2 ms、TB=20 17747.2 ms、TB=24 17532.3 ms、TB=16+GRF 17068.7 ms、TB=8+GRF 18472.9 ms。既定 TB=16 が最良。
+  - `qwen-prose-3584.ids.txt`（3584 トークン）plain `--n 128`: pp3584 47467.1 ms (75.5 tok/s)、generation 128 tokens 14930.4 ms (8.57 tok/s)、median step 115.8 ms。
+  - 同 prompt DSpark（最終ビルド）: pp3584 47527.2 ms (75.4 tok/s)、generation 128 tokens 15558.3 ms (8.23 tok/s)、MTP 15 drafts / 7 accepted (46.7%)、1.06 tokens/pass（120 passes）、drafting+verification 15526.8 ms、verify_done 27.7 ms。top-10 と 128 greedy tokens は plain と一致。
+  - 参考（Power saver 計測のため比較不可）: 旧計測 pp3584 203.7 s (17.6 tok/s)、generation 21.19 s (6.04 tok/s)。
+- 試して撤回: 単一トークン `stq_pair_gemv` の入力を local memory に置く `stq_pair_gemv_x`（`ARC_STQ_GEMV_X`）。長 prompt + 128 生成 ABBA で local staging あり 16169.0 / 16161.9 ms (7.92 / 7.92 tok/s)、なし 14907.5 / 14910.3 ms (8.59 / 8.58 tok/s) と約 8% 遅く、カーネルと環境変数を削除した。
+- プロファイル（plain、`--prof-gen`、High performance）: 生成時 GPU 時間の約 48% が `stq_pair_gemv`（1362 launches、267.98 ms / 8 tokens）。次点は `ds_out_a` 6.9%、`ds_q_b` 6.8%、`ds_out_b` 6.2%、`ds_attn` 6.1%、`ds_mix` 5.7%。
+
 ## 5. 未検証・残課題・リスク
 
 - WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は未完了。
@@ -509,4 +528,8 @@ tiny 実行時は `ARC_DSD_TINY=1` を設定する。
 - `ARC_DSD_TINY=1`
 - `ARC_LOAD_PROF=1`
 - `ARC_TP_SH_SPLIT=1`
+- `ARC_TP_COMB_HALF=0`（TP 合算二重バッファを無効化）
+- `ARC_STQ_BATCH=0`（STQ prompt tile を無効化）
+- `ARC_STQ_TB=N`（既定 16、4 の倍数 4..32）
+- `ARC_STQ_GRF=1`（STQ カーネルに 256 GRF）
 - `ARC_DSP_SAMPLED=1`

@@ -39,6 +39,33 @@ __kernel void stq_rot128(__global const float* in, __global const uint* scale_bi
   out[base + t] = mode == 0 ? v : v * s;
 }
 
+// Batched form of the rotation for prompt tokens: row r (0..count-1) reads (gather: jobs[base + r]'s token row,
+// else contiguous row r) of `in` with in_stride floats and writes row r of `out` with out_stride floats.
+// Grid (n, count), local (128, 1).  Same arithmetic as stq_rot128.
+__kernel void stq_rot128_rows(__global const float* in, __global const uint* scale_bits, int scale_off, int n,
+                              int mode, __global float* out, int in_stride, int out_stride, int gather,
+                              __global const uint* jobs, int job_base, int count) {
+  const int r = (int)get_group_id(1);
+  if (r >= count) return;
+  __local float buf[STQ_HAD];
+  const int base = (int)get_group_id(0) * STQ_HAD;
+  const int t = (int)get_local_id(0);
+  __global const half* sc = (__global const half*)scale_bits;
+  const float s = (float)sc[scale_off + base + t];
+  const int row = gather ? (int)jobs[(job_base + r) * 4] : r;
+  const int off = row * in_stride + base + t;
+  float v = mode == 0 ? in[off] * s : in[off];
+  for (int d = 64; d >= 1; d >>= 1) {
+    buf[t] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float p = buf[t ^ d];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    v = (t & d) ? (p - v) : (v + p);
+  }
+  v *= 0.08838834764831845f;
+  out[r * out_stride + base + t] = mode == 0 ? v : v * s;
+}
+
 // z[o] = sum_k inner[o][k] * xr[k] for a matrix whose trellis is `w` (pair-major tiles of rate n halfwords, W16),
 // n_in inputs, n_out outputs (both multiples of 16; n_out a multiple of 32 for the band pairs).
 // `xr` is the pre-rotated activation (H_128(suh * x)).  Launch with local size 32, global size 32 * (n_out / 32).
@@ -81,6 +108,75 @@ __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, 
   z[band * 32 + tid] = acc;
 }
 
+// Batched GEMV for prompt tiles: the same matrix and decode as stq_pair_gemv, but each work-group decodes the
+// trellis once per kt and applies the decoded weights to `count` token rows of xr (row stride n_in), writing z
+// (row stride n_out).  count <= STQ_TB (a multiple of 4).  The x tile is staged transposed in local memory
+// ([input][token]) once per kt, so the four tokens of each float4 are contiguous and the accumulator update is a
+// float4 expression.  Same arithmetic order per token as stq_pair_gemv.  Launch with local size 32, global size
+// n_out (n_out / 32 groups).
+#ifndef STQ_TB
+#define STQ_TB 16
+#endif
+__kernel void stq_pair_gemm(__global const uint* w, int w_off, int n, int n_in, int n_out, uint mult, uint rot,
+                            uint mask0, uint mask1, uint cw_mask, __global const float* xr, __global float* z,
+                             int count) {
+  __local uint tw[64];
+  __local float xs[16 * STQ_TB];
+  w += w_off;
+  const int band = (int)get_group_id(0);
+  const int tid = (int)get_local_id(0);
+  const int ot = tid >> 4;
+  const int o = tid & 15;
+  const int nw = n >> 1;
+  const int it = n_in >> 4;
+  float4 acc[STQ_TB / 4];
+#pragma unroll
+  for (int q = 0; q < STQ_TB / 4; ++q) acc[q] = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int kt = 0; kt < it; ++kt) {
+    const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
+    for (int i = tid; i < n; i += 32) tw[i] = base[i];
+    const int xbase = kt << 4;
+    for (int idx = tid; idx < 16 * STQ_TB; idx += 32) {
+      const int t = idx % STQ_TB;
+      const int in = idx / STQ_TB;
+      xs[idx] = t < count ? xr[t * n_in + xbase + in] : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int tbase = ot * nw;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
+      const int e = ((2 * j + 2) * n) >> 4;
+      const int hi = (e - 1) >> 5;
+      const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
+      const uint a = tw[tbase + lo], b = tw[tbase + hi];
+      const ulong v = ((ulong)a << 32) | (ulong)b;
+      const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
+      const uint prod = cw * mult;
+      const uint pr = (prod << rot) | (prod >> (32 - rot));
+      const float w0 = (float)stq_half_sum_scaled(prod & mask0);
+      const float w1 = (float)stq_half_sum_scaled(pr & mask1);
+      const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
+#pragma unroll
+      for (int q = 0; q < STQ_TB / 4; ++q) {
+        const float4 xv = vload4(0, &xs[in * STQ_TB + 4 * q]);
+        const float4 yv = vload4(0, &xs[(in + 1) * STQ_TB + 4 * q]);
+        acc[q] += w0 * xv + w1 * yv;
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#pragma unroll
+  for (int q = 0; q < STQ_TB / 4; ++q) {
+    const float4 a = acc[q];
+    const int t0 = 4 * q;
+    if (t0 + 0 < count) z[(t0 + 0) * n_out + band * 32 + tid] = a.x;
+    if (t0 + 1 < count) z[(t0 + 1) * n_out + band * 32 + tid] = a.y;
+    if (t0 + 2 < count) z[(t0 + 2) * n_out + band * 32 + tid] = a.z;
+    if (t0 + 3 < count) z[(t0 + 3) * n_out + band * 32 + tid] = a.w;
+  }
+}
+
 // Clamped SwiGLU (DeepSeek-V4.1: gate capped above at limit, up clamped to [-limit, limit]) before silu(gate) * up.
 __kernel void stq_swiglu(__global const float* g, __global const float* u, int n, float limit, __global float* out) {
   const int i = (int)get_global_id(0);
@@ -99,4 +195,16 @@ __kernel void stq_axpy(__global float* out, __global const float* x, int out_off
   if (i >= n) return;
   const float v = w * x[i];
   out[out_off + i] = add ? out[out_off + i] + v : v;
+}
+
+// Batched form of stq_axpy for prompt tiles: descriptor word 1 of jobs[job_base + t] is the output slot in `out`
+// (my_), word 2 its routing weight (float bits); x holds count rows of n floats.  Grid (n, count), local (256, 1).
+__kernel void stq_axpy_jobs(__global float* out, __global const float* x, __global const uint* jobs, int job_base,
+                            int n) {
+  const int j = (int)get_global_id(0);
+  const int t = (int)get_global_id(1);
+  if (j >= n) return;
+  const int slot = (int)jobs[(job_base + t) * 4 + 1];
+  const float w = as_float(jobs[(job_base + t) * 4 + 2]);
+  out[slot * n + j] = w * x[t * n + j];
 }

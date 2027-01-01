@@ -80,6 +80,42 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, `.basalt` DeepSeek-V4.1 prompt tiles: STQ routed experts decoded once per expert and applied to a
+  float4 tile of tokens; generated tokens keep the ordered MoE combine in a double host buffer**
+  (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`, `zero/mgpu/engine_tp.h`, `zero/mgpu/engine_tp_shard.h`,
+  `zero/kernels/tp.cl`):
+  - Before: every prompt token ran the single-row STQ kernels (`stq_pair_gemv` per token, one trellis decode and one
+    launch per token and matrix). On a prompt chunk the same expert was uploaded once but its trellis was decoded
+    again for every token that selected it. Generated tokens' ordered MoE combine (`tp_moe_combine_exact`) synced
+    and barrier-ed twice per layer on a shared host buffer.
+  - After: prompt jobs are grouped by expert and up to `ARC_STQ_TB` tokens (default 16, multiple of 4, 4..32) run in
+    one tile: the x tile is staged transposed in local memory (`[input][token]`) and `stq_pair_gemm` accumulates
+    with a float4 expression, decoding each 16-value block once per tile. `stq_rot128_rows`, `stq_swiglu` over
+    `cnt * F`, `stq_axpy_jobs` handle the tile; descriptors `[token, my_ slot, weight bits, 0]` are uploaded once
+    per layer. A generated token's groups are single rows and stay on `stq_pair_gemv`. `ARC_STQ_BATCH=0` keeps the
+    old single-row path, `ARC_STQ_GRF=1` adds `-cl-intel-256-GRF-per-thread`. For T ≤ 8, `tp_moe_combine_exact`
+    alternates two halves of `TpComm::comb_host` and drops the trailing sync + barrier per layer;
+    `ARC_TP_COMB_HALF=0` keeps the old path.
+  - Check: Pro B60 x4, `.basalt` pack, `ARC_BASALT_CACHE_GB=auto`, High performance power plan (Power saver
+    restored after each run). 1100-token prompt, `--n 1 --dump-logits`: SHA-256
+    `5226414DBF084E0E39B97F4553595C1588F78605FA04F863CF9993B21EEC3E0C` (size 1034240) identical to the old build
+    after every step. `pp1100` (`--n 0`): old single-row 55342.4 ms (19.9 tok/s) → scalar batched TB=8 47719.5 ms
+    (23.1) → float4 tile TB=8 17350.4 ms (63.4) → TB=16 16105.7 ms (68.3), final 16087.2 ms (68.4, 3.4x).
+    TB=4 28209.5 ms, TB=12 17882.2 ms, TB=20 17747.2 ms, TB=24 17532.3 ms; TB=16 + 256 GRF 17068.7 ms,
+    TB=8 + 256 GRF 18472.9 ms. Long prompt `qwen-prose-3584.ids.txt` (3584 tokens), plain `--n 128`:
+    `pp3584 47467.1 ms (75.5 tok/s)`, generation 128 tokens 14930.4 ms (8.57 tok/s), median step 115.8 ms.
+    TP combine double buffer ABBA (`ARC_TP_COMB_HALF` off=B): A 14930.4 / 14903.6 ms (8.57 / 8.59 tok/s) vs
+    B 15095.8 / 15091.7 ms (8.48 / 8.48 tok/s), a consistent ~1.2 % generation gain; `pp3584` and the SHA are
+    unchanged. DSpark, same prompt, final build: `pp3584 47527.2 ms (75.4 tok/s)`, generation 128 tokens
+    15558.3 ms (8.23 tok/s), MTP 15 drafts / 7 accepted (46.7 %), 1.06 tokens per pass (120 passes), drafting and
+    verification 15526.8 ms, verify_done 27.7 ms; top-10 `273(0.0301) 8(0.0297) 340(0.0285) ...` and all 128
+    greedy tokens match plain. Earlier Power saver baseline on the same prompt: pp3584 203.7 s (17.6 tok/s),
+    128 tokens 21.19 s (6.04 tok/s) plain 185.1 s / 19.70 s; those Power saver numbers are not comparable to the
+    High performance rows above.
+  - Tried and reverted: staging the 16 activations of each `kt` in local memory for the single-token
+    `stq_pair_gemv` (`ARC_STQ_GEMV_X` kernel `stq_pair_gemv_x`). Long prompt + 128 tokens ABBA: with local staging
+    16169.0 / 16161.9 ms (7.92 / 7.92 tok/s) vs without 14907.5 / 14910.3 ms (8.59 / 8.58 tok/s), about 8 %
+    slower; the extra barriers and local loads outweigh the broadcast reads. The kernel and option were removed.
 - **2027-01-01, float/MXFP8 → Q8_0 requantization: runtime AVX-512 path and no zero-initialized output buffer**
   (`src/quants.h`, `src/cpu_features.h`, `tests/test_requant.cpp`, callers of `requant_rows_q8_0`):
   - Before: `requant_rows_q8_0` filled a `std::vector<uint8_t>` sized for the whole output, which zeroed every byte

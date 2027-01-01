@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Faster `.basalt` DeepSeek-V4.1 prompt processing: batched STQ expert tiles and a double-buffered ordered MoE
+  combine** (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`, `zero/mgpu/engine_tp.h`,
+  `zero/mgpu/engine_tp_shard.h`). Prompt jobs are grouped by expert and up to `ARC_STQ_TB` tokens (default 16,
+  multiple of 4, 4..32) run in one tile through new kernels `stq_rot128_rows`, `stq_pair_gemm` (transposed x tile
+  in local memory, float4 accumulators) and `stq_axpy_jobs`, decoding each expert's trellis once per tile instead
+  of once per token; descriptors are uploaded once per layer. Generated tokens keep the single-row
+  `stq_pair_gemv`. `ARC_STQ_BATCH=0` selects the old path and `ARC_STQ_GRF=1` adds 256 GRF per thread. For T ≤ 8
+  the ordered MoE combine alternates two halves of a shared pinned double buffer and needs one sync + barrier per
+  layer (`ARC_TP_COMB_HALF=0` keeps the old path). On Pro B60 x4, High performance, 1100-token prompt `--n 0`:
+  55342.4 ms (19.9 tok/s) → 16087.2 ms (68.4 tok/s); 3584-token prompt + 128 greedy tokens (plain): pp3584
+  47467.1 ms (75.5 tok/s), generation 14930.4 ms (8.57 tok/s), ABBA gain over the old combine 8.57/8.59 vs
+  8.48/8.48 tok/s. `--dump-logits` SHA-256 of the 1100-token prompt is unchanged
+  (`5226414DBF084E0E39B97F4553595C1588F78605FA04F863CF9993B21EEC3E0C`), and DSpark greedy output on the 3584-token
+  prompt matches plain (128 tokens, 15558.3 ms, 15 drafts / 7 accepted). A local-memory staging variant of the
+  single-token GEMV was measured ~8 % slower and removed.
 - **Faster model load: uninitialized requant output and runtime AVX-512 requantization** (`src/quants.h`,
   `src/cpu_features.h`, `tests/test_requant.cpp`). `requant_rows_q8_0` now writes into an uninitialized `Q8Rows`
   buffer instead of a zero-initialized `std::vector<uint8_t>` (a 340 MB vector cost ~204 ms to zero on the Xeon

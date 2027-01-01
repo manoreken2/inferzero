@@ -17,6 +17,19 @@
   size_t stq_blob_stride_ = 0;  // (aligned bytes per expert slot in the GPU batch buffer)
   cl_mem stq_blob_ = nullptr, stq_xg_ = nullptr, stq_xu_ = nullptr, stq_zg_ = nullptr, stq_zu_ = nullptr,
          stq_g_ = nullptr, stq_u_ = nullptr, stq_h_ = nullptr, stq_xd_ = nullptr, stq_zd_ = nullptr, stq_y_ = nullptr;
+  // (prompt tiles: one expert's trellis decoded once for up to stq_tb_ token rows, ARC_STQ_BATCH=0 turns it off,
+  //  ARC_STQ_TB=N sets the tile (multiple of 4, 4..32, default 16); descriptors hold [token, my_ slot, weight bits, 0])
+  int stq_tb_ = 16;
+  bool stq_batch_kernels_ = true, stq_grf_ = false;
+  std::string stq_defs_;
+  cl_mem stq_bxg_ = nullptr, stq_bxu_ = nullptr, stq_bzg_ = nullptr, stq_bzu_ = nullptr, stq_bg_ = nullptr,
+         stq_bu_ = nullptr, stq_bh_ = nullptr, stq_bxd_ = nullptr, stq_bzd_ = nullptr, stq_by_ = nullptr;
+  cl_mem stq_jobs_ = nullptr;
+  std::vector<uint32_t> stq_jobs_h_;
+  struct StqPair {
+    int expert, token, slot;
+    float weight;
+  };
   // (WP4 / 4-GPU VRAM: optional LRU cache of selected routed experts on this GPU, each in one stq_blob_stride_ slot)
   std::vector<cl_mem> basalt_cache_chunks_;  // (each under 2 GiB: the STQ kernel offsets are 32-bit)
   int basalt_cache_slots_ = 0, basalt_cache_next_ = 0, basalt_cache_chunk_slots_ = 0;
@@ -31,6 +44,13 @@
     if (const char* e = getenv("ARC_BASALT_BATCH")) stq_batch_ = std::clamp(atoi(e), 1, 32);
     else if (tp_on()) stq_batch_ = 1;
     if (const char* e = getenv("ARC_BASALT_SPLIT")) stq_split_ = std::clamp(atoi(e), 1, 16);
+    if (const char* e = getenv("ARC_STQ_BATCH")) stq_batch_kernels_ = atoi(e) != 0;
+    if (const char* e = getenv("ARC_STQ_TB")) {
+      stq_tb_ = std::clamp(atoi(e), 1, 32);
+      if (stq_tb_ % 4) stq_tb_ = std::min(32, (stq_tb_ + 3) / 4 * 4);
+    }
+    if (const char* e = getenv("ARC_STQ_GRF")) stq_grf_ = atoi(e) != 0;
+    stq_defs_ = "-DSTQ_TB=" + std::to_string(stq_tb_) + (stq_grf_ ? " -cl-intel-256-GRF-per-thread" : "");
     uint64_t max_blob = 0;
     for (const BasaltLayerLayout& l : basalt_.layers)
       if (l.slot_bytes > max_blob) max_blob = l.slot_bytes;
@@ -50,6 +70,21 @@
     stq_xd_ = buf((size_t)F * 4);
     stq_zd_ = buf((size_t)E * 4);
     stq_y_ = buf((size_t)E * 4);
+    if (stq_batch_kernels_) {
+      const size_t tb = (size_t)stq_tb_;
+      stq_bxg_ = buf(tb * E * 4);
+      stq_bxu_ = buf(tb * E * 4);
+      stq_bzg_ = buf(tb * F * 4);
+      stq_bzu_ = buf(tb * F * 4);
+      stq_bg_ = buf(tb * F * 4);
+      stq_bu_ = buf(tb * F * 4);
+      stq_bh_ = buf(tb * F * 4);
+      stq_bxd_ = buf(tb * F * 4);
+      stq_bzd_ = buf(tb * E * 4);
+      stq_by_ = buf(tb * E * 4);
+      stq_jobs_ = buf((size_t)max_chunk * hp.n_expert_used * 16);
+      stq_jobs_h_.reserve((size_t)max_chunk * hp.n_expert_used * 4);
+    }
   }
 
   // Allocate the .basalt routed-expert cache in the free VRAM left after the model, context and buffers. On a tensor
@@ -187,6 +222,55 @@
     }
   }
 
+  // The same expert forward for a group of pairs that share the blob already on the GPU (prompt tiles): up to
+  // stq_tb_ token rows at a time, the trellis decoded once per kt and applied to each row (stq_pair_gemm), with the
+  // same rotations / SwiGLU / weighted rows as basalt_stq_expert_run (bit for bit per row).
+  void basalt_stq_group_batch(const BasaltExpertLayout& be, const stq::ExpertRef& f, size_t ib, size_t ie,
+                              size_t blob_off, cl_mem blob) {
+    const int E = hp.n_embd, F = hp.n_ff_exp, TB = stq_tb_;
+    cl_kernel kr = kernel("stq", stq_defs_, "stq_rot128_rows");
+    cl_kernel kg = kernel("stq", stq_defs_, "stq_pair_gemm");
+    cl_kernel ks = kernel("stq", stq_defs_, "stq_swiglu");
+    cl_kernel ka = kernel("stq", stq_defs_, "stq_axpy_jobs");
+    const int blob_half = (int)(blob_off / 2);
+    const int vec_half = (int)(f.vec_off / 2);
+    auto rot = [&](cl_mem in, int stride, int gather, cl_mem out, int len, int mode, int soff, size_t jq0,
+                   int cnt) {
+      set_args(kr, 0, in, blob, soff + blob_half, len, mode, out, stride, stride, gather, stq_jobs_, (int)jq0, cnt);
+      size_t gws[2] = {(size_t)len, (size_t)cnt}, lws[2] = {128, 1};
+      run("stq_rot128_rows", kr, 2, gws, lws);
+    };
+    auto gemv = [&](size_t woff_bytes, int type, int nin, int nout, cl_mem xr, cl_mem z, int cnt) {
+      const int n = stq::pair_n(type);
+      const stq::PairRow& pr = stq::pair_row(n);
+      const cl_uint cw_mask = stq::pair_window(type) == 18 ? 0x3ffffu : 0xffffu;
+      set_args(kg, 0, blob, (int)((blob_off + woff_bytes) / 4), n, nin, nout, (cl_uint)pr.mult, (cl_uint)pr.rot,
+               (cl_uint)pr.mask0, (cl_uint)pr.mask1, cw_mask, xr, z, cnt);
+      size_t lws = 32, gws = (size_t)nout;
+      run("stq_pair_gemm", kg, 1, &gws, &lws);
+    };
+    for (size_t q0 = ib; q0 < ie; q0 += (size_t)TB) {
+      const int cnt = (int)std::min<size_t>((size_t)TB, ie - q0);
+      rot(hco_, E, 1, stq_bxg_, E, 0, vec_half + f.suh_g, q0, cnt);
+      gemv(f.gate_off, be.gu_type, E, F, stq_bxg_, stq_bzg_, cnt);
+      rot(stq_bzg_, F, 0, stq_bg_, F, 1, vec_half + f.svh_g, 0, cnt);
+      rot(hco_, E, 1, stq_bxu_, E, 0, vec_half + f.suh_u, q0, cnt);
+      gemv(f.up_off, be.up_type, E, F, stq_bxu_, stq_bzu_, cnt);
+      rot(stq_bzu_, F, 0, stq_bu_, F, 1, vec_half + f.svh_u, 0, cnt);
+      set_args(ks, 0, stq_bg_, stq_bu_, cnt * F, ds_.clamp, stq_bh_);
+      {
+        size_t lws = 256, gws = (size_t)((cnt * F + 255) / 256 * 256);
+        run("stq_swiglu", ks, 1, &gws, &lws);
+      }
+      rot(stq_bh_, F, 0, stq_bxd_, F, 0, vec_half + f.suh_d, 0, cnt);
+      gemv(f.down_off, be.d_type, F, E, stq_bxd_, stq_bzd_, cnt);
+      rot(stq_bzd_, E, 0, stq_by_, E, 1, vec_half + f.svh_d, 0, cnt);
+      set_args(ka, 0, my_, stq_by_, stq_jobs_, (int)q0, E);
+      size_t gws[2] = {(size_t)((E + 255) / 256 * 256), (size_t)cnt}, lws[2] = {256, 1};
+      run("stq_axpy_jobs", ka, 2, gws, lws);
+    }
+  }
+
   // The whole MoE layer of a .basalt DeepSeek-V4.1 pack: routing (the engine's moe_route1 or moe_route + moe_scan +
   // moe_scatter), the STQ routed experts, the shared expert (its gate / up are already in `gu`), and the combine into
   // hco_ (the FFN block output; the caller's ds_expand adds it to the streams).
@@ -195,11 +279,7 @@
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=16 -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale);
     const auto t_layer = std::chrono::steady_clock::now();
-    struct Job {
-      int expert, token, slot;
-      float weight;
-    };
-    std::vector<Job> jobs;
+    std::vector<StqPair> jobs;
     std::vector<int> inv_host;  // (multi-GPU ordered combine: choice index -> slot in my_, or -1)
     const auto t_route = std::chrono::steady_clock::now();
     if (T == 1) {
@@ -221,7 +301,7 @@
       const int nt = std::min(tl[0], NU);
       for (int kk = 0; kk < nt; ++kk) {
         const int slot = tl[2 + 3 * kk];
-        jobs.push_back(Job{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
+        jobs.push_back(StqPair{tl[1 + 3 * kk], 0, slot, wt[(size_t)slot]});
       }
     } else {
       const int n = T * NU;
@@ -253,11 +333,12 @@
       jobs.reserve((size_t)n);
       for (int i = 0; i < n; ++i)
         if (inv_host[(size_t)i] >= 0)
-          jobs.push_back(Job{ids[(size_t)i], i / NU, inv_host[(size_t)i], wts[(size_t)i]});
+          jobs.push_back(StqPair{ids[(size_t)i], i / NU, inv_host[(size_t)i], wts[(size_t)i]});
     }
     if (hprof_.active) hprof_.route_ms += HostProf::ms(t_route, std::chrono::steady_clock::now());
     // Group the jobs by expert: one blob read and upload per expert (a prompt chunk's repeated experts read once).
-    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.expert < b.expert; });
+    std::sort(jobs.begin(), jobs.end(),
+              [](const StqPair& a, const StqPair& b) { return a.expert < b.expert; });
     struct Group {
       int expert;
       size_t ib, ie;
@@ -290,6 +371,37 @@
       groups.push_back(Group{jobs[i].expert, i, j, &be, f, src});
       i = j;
     }
+    // Prompt tiles: descriptors [token, my_ slot, weight bits, 0] for the batched expert kernels (only when some
+    // expert serves more than one token; a generated token's groups are single rows and keep stq_pair_gemv).
+    bool any_multi = false;
+    if (stq_batch_kernels_)
+      for (const Group& gr : groups)
+        if (gr.ie - gr.ib > 1) {
+          any_multi = true;
+          break;
+        }
+    if (any_multi) {
+      stq_jobs_h_.resize(jobs.size() * 4);
+      for (size_t i = 0; i < jobs.size(); ++i) {
+        stq_jobs_h_[i * 4 + 0] = (uint32_t)jobs[i].token;
+        stq_jobs_h_[i * 4 + 1] = (uint32_t)jobs[i].slot;
+        const float w = jobs[i].weight;
+        uint32_t wb;
+        std::memcpy(&wb, &w, sizeof w);
+        stq_jobs_h_[i * 4 + 2] = wb;
+        stq_jobs_h_[i * 4 + 3] = 0;
+      }
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, stq_jobs_, CL_TRUE, 0, stq_jobs_h_.size() * 4, stq_jobs_h_.data(), 0,
+                                    nullptr, nullptr));
+    }
+    auto run_group = [&](const Group& gr, size_t blob_off, cl_mem blob) {
+      if (any_multi && gr.ie - gr.ib > 1) {
+        basalt_stq_group_batch(*gr.be, gr.f, gr.ib, gr.ie, blob_off, blob);
+      } else {
+        for (size_t q = gr.ib; q < gr.ie; ++q)
+          basalt_stq_expert_run(*gr.be, gr.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight, blob_off, blob);
+      }
+    };
     // Read the layer's expert blobs into pinned host slots in parallel (the OS overlaps the page faults of several
     // experts instead of faulting them one at a time), then upload a batch from its pinned slots to the GPU batch
     // buffer (no second bounce copy).  The order of the experts' kernels and their results are unchanged.
@@ -304,9 +416,7 @@
         const int hit = basalt_cache_find(L.il, groups[g].expert);
         if (hit >= 0) {
           const Group& gr = groups[g];
-          for (size_t q = gr.ib; q < gr.ie; ++q)
-            basalt_stq_expert_run(*gr.be, gr.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
-                                  basalt_cache_off(hit), basalt_cache_mem(hit));
+          run_group(gr, basalt_cache_off(hit), basalt_cache_mem(hit));
           ++g;
           continue;
         }
@@ -366,9 +476,7 @@
         }
         for (size_t k = 0; k < gn; ++k) {
           const Group& gr = groups[mg[k]];
-          for (size_t q = gr.ib; q < gr.ie; ++q)
-            basalt_stq_expert_run(*gr.be, gr.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
-                                  basalt_cache_off(ms[k]), basalt_cache_mem(ms[k]));
+          run_group(gr, basalt_cache_off(ms[k]), basalt_cache_mem(ms[k]));
         }
       }
     } else {
@@ -405,9 +513,7 @@
           }
           for (size_t k = 0; k < gn; ++k) {
             const Group& g = groups[g0 + k];
-            for (size_t q = g.ib; q < g.ie; ++q)
-              basalt_stq_expert_run(*g.be, g.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
-                                    k * stq_blob_stride_, stq_blob_);
+            run_group(g, k * stq_blob_stride_, stq_blob_);
           }
         } else {
           for (size_t k = 0; k < gn; ++k) {
@@ -422,9 +528,7 @@
               ++hprof_.experts;
               hprof_.bytes += nb;
             }
-            for (size_t q = g.ib; q < g.ie; ++q)
-              basalt_stq_expert_run(*g.be, g.f, jobs[q].token * E, jobs[q].slot, jobs[q].weight,
-                                    k * stq_blob_stride_, stq_blob_);
+            run_group(g, k * stq_blob_stride_, stq_blob_);
           }
         }
       }

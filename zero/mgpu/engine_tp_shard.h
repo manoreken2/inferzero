@@ -168,6 +168,9 @@
   cl_mem tp_flag_ = nullptr;  // (the shared out-of-f16-range flags as this GPU's kernel argument)
   cl_mem tp_ab_ = nullptr;  // (a split model's padded alpha / beta rows, see gdn_ab)
   cl_mem tp_host_ = nullptr;  // (the shared host memory as this GPU's kernel argument)
+  // (ordered MoE combine, small rows: the TpComm's dedicated double host buffer gives one barrier per layer)
+  cl_mem tp_comb_[2] = {};
+  int tp_comb_half_ = 0;
   cl_mem tp_in_ = nullptr;    // (this GPU's inbox for direct GPU-to-GPU sums, TpComm::p2p)
   // (ARC_TP_EVSUM: this shard's last sum met on the GPUs, no host barrier since: any other sum first waits for this
   //  GPU and meets the others at a barrier, so it starts as without the switch; tp_reduce_at)

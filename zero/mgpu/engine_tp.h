@@ -41,6 +41,9 @@ struct TpComm {
   int n = 1;
   size_t slot_floats = 0;  // rows x n_embd of one part
   float* host = nullptr;   // pinned host memory: [2 halves][n shards][slot_floats]
+  // pinned host memory for generated tokens' ordered MoE combine: [2 halves][comb_half] (all shards share it)
+  float* comb_host = nullptr;
+  size_t comb_half = 0;
   int* flags = nullptr;    // pinned host memory: per shard, its f16 part went out of range (tp_reduce_rs)
   // Direct GPU-to-GPU sums (TpEngine::choose_sums): per GPU an inbox in its own memory, [2 halves][half_b bytes].
   // In a half: the reduce-scatter's f16 parts at k * slot_floats halves and its sums after the N parts (as in host
@@ -447,6 +450,39 @@ inline void Engine::tp_moe_combine_exact(int T, const int* inv_host) {
   const int r = opt.tp_rank, E = hp.n_embd, nu = hp.n_expert_used;
   tp_build();
   tp_wrap_host();
+  // Generated tokens (and their verification windows): rows fit in a small dedicated double host buffer, so the
+  // copies of the next layer go to the other half while this layer's combine reads its half; the next layer's sync
+  // and barrier also retire this kernel, and the trailing sync + barrier per layer is not needed.
+  const int kSmallT = 8;
+  static const bool comb_half_on = !getenv("ARC_TP_COMB_HALF") || atoi(getenv("ARC_TP_COMB_HALF")) != 0;
+  if (comb_half_on && T <= kSmallT && c.comb_host && c.comb_half >= (size_t)T * (size_t)nu * (size_t)E) {
+    if (!tp_comb_[0]) {
+      for (int q = 0; q < 2; ++q) {
+        tp_comb_[q] = zrt::wrap(c.comb_host + (size_t)q * c.comb_half, c.comb_half * sizeof(float));
+        mems_.push_back(tp_comb_[q]);
+      }
+    }
+    const int h = tp_comb_half_;
+    tp_comb_half_ ^= 1;
+    float* host = c.comb_host + (size_t)h * c.comb_half;
+    for (int t = 0; t < T; ++t)
+      for (int k = 0; k < nu; ++k) {
+        const int s = inv_host[(size_t)t * nu + k];
+        if (s < 0) continue;
+        const size_t dst = ((size_t)t * nu + (size_t)k) * (size_t)E;
+        ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), host + dst, my_->ptr + (size_t)s * E * 4,
+                                               (size_t)E * 4, nullptr, 0, nullptr));
+      }
+    const auto tw = std::chrono::steady_clock::now();
+    zrt::sync();
+    c.barrier(r);
+    c.wait_ms[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+    ++c.reduces[r];
+    set_args(k_tp_moe_combine_exact_, 0, hco_, tp_comb_[h], msh_, sgate_, E, nu, 0, T);
+    size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+    run("tp_moe_combine_exact", k_tp_moe_combine_exact_, 2, gws, lws);
+    return;
+  }
   const size_t cap_rows = (size_t)2 * c.n * c.slot_floats / (size_t)E;
   const int max_tok = nu > 0 ? (int)(cap_rows / (size_t)nu) : 0;
   if (max_tok < 1) throw std::runtime_error("tensor parallel: no room in the host buffer for the ordered MoE combine");
@@ -1362,6 +1398,10 @@ class TpEngine {
     try {
       comm_.host = (float*)zrt::host_alloc((size_t)2 * n * comm_.slot_floats * 4);
       comm_.flags = (int*)zrt::host_alloc((size_t)n * sizeof(int));
+      if (e0.hp.n_expert_used > 0) {
+        comm_.comb_half = (size_t)8 * (size_t)e0.hp.n_expert_used * (size_t)e0.hp.n_embd;
+        comm_.comb_host = (float*)zrt::host_alloc(2 * comm_.comb_half * sizeof(float));
+      }
     } catch (...) {
       zrt::oom_throws = false;
       throw;
@@ -1490,6 +1530,9 @@ class TpEngine {
     shards_.clear();  // (after a failure: whatever is left, freed here)
     free_events();
     if (comm_.host) zrt::mem_free(zrt::ctx, comm_.host);
+    if (comm_.comb_host) zrt::mem_free(zrt::ctx, comm_.comb_host);
+    comm_.comb_host = nullptr;
+    comm_.comb_half = 0;
     if (comm_.flags) zrt::mem_free(zrt::ctx, comm_.flags);
     for (char* p : comm_.inbox)
       if (p) zrt::mem_free(zrt::ctx, p);
