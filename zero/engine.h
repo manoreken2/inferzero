@@ -223,7 +223,6 @@ class Engine {
 
  public:
   int mtp_global_argmax(float local_max, int local_id, bool reduced);
-  void dsd_broadcast(bool publish, std::vector<int>& drafts);  // (4GPU DSpark: owner's draft IDs to every shard)
   const std::vector<float>& spec_rows_host() const { return spec_logits_host_; }  // (verify()'s rows, n_logits() each)
   bool last_draft_copied() const { return copy_used_; }
   bool mtp_split_on_ = false;  // (a split: GPU 0 holds the MTP layer, set on every shard after the load)

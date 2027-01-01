@@ -59,10 +59,6 @@ struct TpComm {
   std::vector<int> half;   // per shard: the half its next part goes to
   std::vector<float> mtp_max;
   std::vector<int> mtp_id, vocab_start;
-  // The 4GPU DeepSeek-V4.1 DSpark draft IDs: the owner (GPU 0) publishes them once per draft call; no per-draft argmax.
-  static constexpr int kDsdMaxDrafts = 16;
-  int dsd_n = 0;
-  int dsd_ids[kDsdMaxDrafts] = {};
   // The split MTP draft step (Engine::mtp_draft_split): GPU 0 runs the MTP layer and publishes its last row here
   // (n_embd floats, host memory); every shard applies its slice of the head, then the per-shard max / id / sum of
   // exponentials meet in mtp_max / mtp_id / mtp_den and GPU 0 publishes stop / continue in mtp_ctl.
@@ -989,23 +985,6 @@ inline int Engine::mtp_global_argmax(float local_max, int local_id, bool reduced
   return token;
 }
 
-inline void Engine::dsd_broadcast(bool publish, std::vector<int>& drafts) {
-  if (!tp_on() || opt.tp_size <= 1 || !tp_) return;
-  TpComm& c = *tp_;
-  const int r = opt.tp_rank;
-  if (publish) {
-    const int n = std::min((int)drafts.size(), TpComm::kDsdMaxDrafts);
-    c.dsd_n = n;
-    for (int i = 0; i < n; ++i) c.dsd_ids[i] = drafts[(size_t)i];
-  }
-  c.barrier(r);
-  if (!publish) {
-    const int n = std::clamp(c.dsd_n, 0, TpComm::kDsdMaxDrafts);
-    drafts.assign(c.dsd_ids, c.dsd_ids + n);
-  }
-  c.barrier(r);  // (the owner writes the next draft call only after every shard copied this one)
-}
-
 inline void Engine::tpo_loop() {
   TpOverlap& o = *tpo_;
   TpComm& c = *tp_;
@@ -1248,15 +1227,24 @@ class TpEngine {
   // drafts rows of the full vocabulary's logits, each shard's slice in rank order (as TpMirror joins them).
   const std::vector<float>& draft_verify(int tok, int max_drafts, const std::vector<int>* hist, std::vector<int>& drafts,
                                          bool& copied) {
-    std::vector<std::vector<int>> d(n_);
-    run_all([&](int r) {
-      Engine& s = *shards_[r];
-      d[r] = s.mtp_draft(tok, max_drafts, hist);
-      s.verify(tok, d[r]);  // (no drafts: the one row of the token itself, as the one-GPU loop)
-    });
-    for (int r = 1; r < n_; ++r)
-      if (d[r] != d[0]) throw std::runtime_error("--gpus: the shards drafted different tokens");
-    drafts = d[0];
+    if (shards_[0]->dsd_on()) {
+      // DeepSeek-V4.1 DSpark: the owner drafts alone, and its IDs are the verification pass's input on every shard
+      // (no per-draft TpComm broadcast or barrier).
+      std::vector<int> d0;
+      run_on({0}, [&](int) { d0 = shards_[0]->mtp_draft(tok, max_drafts, hist); });
+      run_all([&](int r) { shards_[r]->verify(tok, d0); });  // (empty: the one row of the token itself)
+      drafts = std::move(d0);
+    } else {
+      std::vector<std::vector<int>> d(n_);
+      run_all([&](int r) {
+        Engine& s = *shards_[r];
+        d[r] = s.mtp_draft(tok, max_drafts, hist);
+        s.verify(tok, d[r]);  // (no drafts: the one row of the token itself, as the one-GPU loop)
+      });
+      for (int r = 1; r < n_; ++r)
+        if (d[r] != d[0]) throw std::runtime_error("--gpus: the shards drafted different tokens");
+      drafts = d[0];
+    }
     copied = shards_[0]->last_draft_copied();
     const size_t V = logits_.size(), T = 1 + drafts.size();
     if (batch_logits_.size() < V * T) batch_logits_.resize(V * T);
@@ -1273,6 +1261,17 @@ class TpEngine {
     run_all([&](int r) { shards_[r]->verify_done(accepted); });
   }
   int draft_step(int tok, int max_drafts) {
+    if (shards_[0]->dsd_on()) {
+      run_all([&](int r) { shards_[r]->forward(&tok, 1); });
+      std::vector<int> d0;
+      run_on({0}, [&](int) { d0 = shards_[0]->mtp_draft(tok, max_drafts); });
+      if (!d0.empty())
+        run_all([&](int r) {
+          shards_[r]->verify(tok, d0);
+          shards_[r]->verify_done(0);
+        });
+      return (int)d0.size();
+    }
     std::vector<int> n(n_, 0);
     run_all([&](int r) {
       Engine& s = *shards_[r];

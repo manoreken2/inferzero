@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 DSpark on tensor splits: drafts stay on the owner GPU and are distributed as the verification
+  input (Phase 7)** (`zero/engine.h`, `zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`). Removed
+  `Engine::dsd_broadcast`, `TpComm::dsd_n` / `dsd_ids` and their two barriers per draft call. `dsd_draft()` now runs
+  only on the owner GPU (rank 0); the other shards return an empty draft list. `TpEngine::draft_verify()` and
+  `draft_step()` let only shard 0 draft and pass its IDs to every shard's `verify()` call, and the served mirror
+  already hands shard 0's drafts to every shard as the `verify` argument. Checks (High performance, Power saver
+  restored): tiny Phase 8 greedy regressions unchanged (`219 311 46 264 441 103 288 370`), tiny `serverz --slots 2`
+  DSpark concurrent/sequential output equal, tiny and real `.basalt` 4 GPU `--snap-test` (fixed policy) drafts equal
+  and logits bit-identical, tiny sampled server test still repeats identically, real short-prompt greedy unchanged
+  (`11111 603 671 4787 13769 46012 54994 1060`). Long prompt `qwen-prose-3584` + 128 tokens, DSpark adaptive, cache
+  auto, Pro B60 x4: pp3584 47509.1 ms (75.4 tok/s), generation 11654.0 ms (10.98 tok/s), MTP 83/71 accepted (85.5 %),
+  2.25 tokens per pass (57 passes), drafting+verification 11620.6 ms, verify_done 27.5 ms; greedy 128 tokens equal,
+  about 13 ms (0.1 %) faster than before — the main change is structural (no per-draft broadcast/barrier), within
+  noise.
 - **DeepSeek-V4.1 DSpark: per-slot state for `--slots > 1` and asynchronous draft staging (Phase 7, partial)**
   (`zero/engine_sessions.h`, `zero/engine_slots.h`, `zero/engine_ds41.h`, `zero/engine_dspark_ds41.h`).
   DS41 keeps per-slot window rings, pending compressor rows, spec shadow state, the DSpark ring and host history /

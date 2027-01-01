@@ -956,7 +956,9 @@ the rows in choice order (`tp_moe_combine_exact`), so the block output is bit fo
 keeps the partial-sum path because its shared expert columns are divided over the GPUs.
 
 DeepSeek-V4.1 DSpark puts the drafter on one owner GPU (rank 0): only that GPU loads the drafter weights, ring, taps
-and full-vocabulary Markov head; the other shards receive the draft IDs once per draft call (`dsd_broadcast`). The
+and full-vocabulary Markov head. The owner drafts alone and its draft IDs are handed to every shard as the verification
+pass's input (the served mirror and `TpEngine::draft_verify` / `draft_step` forward the owner's drafts with `verify`),
+so there is no per-draft broadcast or barrier. The
 owner keeps the drafter's shared head out of the target head split, so the other GPUs' `.basalt` expert caches get the
 VRAM the replica used to take. Since 2027-01-01 conversation slots (`--slots > 1`) work with DeepSeek-V4.1 DSpark:
 each slot has its own DS41 rings / spec shadow, DSpark ring and host history / policy (`slot_bytes()` counts them),

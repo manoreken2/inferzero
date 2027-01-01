@@ -80,6 +80,23 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, DeepSeek-V4.1 DSpark on tensor splits: owner-only drafts distributed as the verification input
+  (Phase 7)** (`zero/engine.h`, `zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`):
+  - Before: each shard called `dsd_draft`; the owner published its draft IDs through `TpComm::dsd_n` / `dsd_ids`
+    with two host barriers per draft call (`dsd_broadcast`), and the other shards copied them there before verify.
+  - After: `dsd_broadcast`, the shared draft fields and both barriers are gone. Only the owner GPU (rank 0) runs
+    `dsd_draft_owner`; the other shards return an empty draft list. `TpEngine::draft_verify` / `draft_step` run the
+    owner draft alone and pass its IDs to every shard's `verify(tok, drafts)`; the served mirror already passes shard
+    0's drafts to every shard's mirrored `verify`, so the non-owner mirrored `mtp_draft` is a no-op. Drafting stays
+    entirely on the owner and the IDs are distributed as part of the verify input.
+  - Check: tiny Phase 8 greedy regressions unchanged (`219 311 46 264 441 103 288 370`); tiny 4 GPU `serverz --slots
+    2` DSpark concurrent/sequential equal; tiny 4 GPU `--snap-test` and real `.basalt` 4 GPU `--snap-test` (fixed
+    policy) drafts equal and logits bit-identical; tiny sampled server test repeats identically; real 4 GPU short
+    prompt greedy `11111 603 671 4787 13769 46012 54994 1060`. Long prompt `qwen-prose-3584` + 128 tokens, DSpark
+    adaptive, cache auto, Pro B60 x4, High performance: pp3584 47509.1 ms (75.4 tok/s), generation 11654.0 ms
+    (10.98 tok/s), MTP 83/71 accepted (85.5 %), 2.25 tokens per pass (57 passes), drafting+verification 11620.6 ms,
+    verify_done 27.5 ms; greedy 128 tokens equal, ~13 ms (0.1 %) faster than before (within noise). The gain is
+    structural: no per-draft broadcast or barrier.
 - **2027-01-01, DeepSeek-V4.1 DSpark: per-slot state for `--slots > 1` and asynchronous draft staging (Phase 7,
   partial)** (`zero/engine_sessions.h`, `zero/engine_slots.h`, `zero/engine_ds41.h`, `zero/engine_dspark_ds41.h`):
   - Before: `opt.slots > 1` was rejected for DeepSeek-V4.1; the DSpark ring, spec shadow and host history/policy were

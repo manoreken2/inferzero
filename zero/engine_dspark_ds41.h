@@ -10,12 +10,12 @@
 // each layer HC mix / collapse, q_a -> q_a_norm -> q_b, kv norm + RoPE, dsd_attn over the ring's last W positions,
 // the block's own rows and the sink, grouped output LoRA, expand, FFN mix / collapse, layer_moe, expand. The final
 // collapse (last FFN mix pre, unnormed) gives the hidden rows; output_norm + the target's lm_head give base logits;
-// the Markov chain (markov_w1 [R][vocab] host, markov_w2 [R][vocab] BF16, the output head's vocabulary slice on a
-// split) biases each slot's logits, the confidence head (conf_proj: hidden | markov) truncates the block from the
-// front when below opt.mtp_min_p, and the argmax drafts are returned (mtp_global_argmax on a tensor split).
+// the Markov chain (markov_w1 [R][vocab] host, markov_w2 [R][vocab] BF16, the owner's full-vocabulary output head)
+// biases each slot's logits, the confidence head (conf_proj: hidden | markov) truncates the block from the front
+// when below opt.mtp_min_p, and the argmax drafts are returned.
 // Verified drafts are the target's ordinary verify(): the taps of rows pos .. pos + accepted are committed to the
-// ring. All drafter weights are replicated whole on every GPU of a tensor split (the experts are not routed by the
-// split: tp_moe_off_ while the drafter runs); the base logits and markov_w2 are this shard's vocabulary slice.
+// ring. On a tensor split the drafter runs on the owner GPU only (rank 0); its weights/ring persist there and its
+// draft IDs are passed to every shard as the verify() input, with no per-draft TpComm broadcast.
 
  public:
   bool dsd_on() const { return hp.ds41 && dsd_; }
@@ -412,10 +412,10 @@
 
   std::vector<int> dsd_draft(int tok, int max_drafts, const MtpDrawSpec* draw = nullptr) {
     if (!dsd_on()) return {};
-    const bool own = dsd_owner();
-    std::vector<int> drafts = own ? dsd_draft_owner(tok, max_drafts, draw) : std::vector<int>();
-    if (tp_on() && tp_ && opt.tp_size > 1) dsd_broadcast(own, drafts);
-    return drafts;
+    // Drafting stays on the owner GPU. The caller distributes these IDs as the verify() input (the served mirror
+    // passes shard 0's drafts to every shard; TpEngine::draft_verify / draft_step do the same), so no per-draft
+    // TpComm broadcast or barrier is needed here.
+    return dsd_owner() ? dsd_draft_owner(tok, max_drafts, draw) : std::vector<int>();
   }
 
   std::vector<int> dsd_draft_owner(int tok, int max_drafts, const MtpDrawSpec* draw = nullptr) {
