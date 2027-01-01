@@ -80,6 +80,23 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, float/MXFP8 → Q8_0 requantization: runtime AVX-512 path and no zero-initialized output buffer**
+  (`src/quants.h`, `src/cpu_features.h`, `tests/test_requant.cpp`, callers of `requant_rows_q8_0`):
+  - Before: `requant_rows_q8_0` filled a `std::vector<uint8_t>` sized for the whole output, which zeroed every byte
+    on one thread before the parallel requantization overwrote it. A 340 MB vector took ~204 ms to zero-initialize on
+    the Xeon Gold 6330. The scalar E4M3 decode and `std::lrintf` loop also ran without SIMD.
+  - After: the output is an uninitialized `Q8Rows` buffer (`std::unique_ptr<uint8_t[]>`) written directly by the
+    parallel loops. `src/cpu_features.h` checks CPUID/XCR0 (AVX512F/DQ/BW/VL, F16C) at runtime; when available and not
+    disabled by `ARC_AVX512=0`, `requant_rows_q8_0_avx512` decodes E4M3 codes arithmetically in vector registers
+    (no table gather), converts BF16/F16/F32, and quantizes with `_mm512_cvtps_epi32` + `_mm512_cvtepi32_epi8`.
+    The AVX2/scalar path is unchanged and remains the fallback; AVX-512 instructions are only executed after the check.
+  - Check: `tests/test_requant.cpp` now covers the 5 types on small, large (260×512, OpenMP) and edge-value (signed
+    zero, subnormal, infinity, NaN) inputs: 12 cases, 0 differ, both with AVX-512 on and `ARC_AVX512=0`. In-process
+    microbench, 0.346 GB MXFP8_BASALT source: scalar 119-130 ms → AVX-512 50-59 ms; 0.671 GB BF16 source: scalar
+    229-234 ms → AVX-512 101-103 ms. Real `.basalt` model, Pro B60 x4, DSpark, cache auto, `The capital of France is
+    --n 8`: before 51.99 s load / 23.86 s requant (GPU 0); with `Q8Rows` and `ARC_AVX512=0` 45.09 s / 17.77 s; with
+    AVX-512 44.69 s / 17.00 s. Top-10 `11111(0.7474) ...` and greedy `11111 603 671 4787 13769 46012 54994 1060`
+    are unchanged. Generation: 4252.6 ms (1.88 t/s) → 4183.4 ms (1.91 t/s), unchanged within noise.
 - **2027-01-01, DeepSeek-V4.1 DSpark on 4 GPUs: single owner GPU, GPU Markov chain, last-stage live rows**
   (`zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/ops_ds41.cl`, `zero/runz.cpp`):
   - Before: every GPU loaded and ran the whole drafter; the Markov head read confidence and argmax back per draft

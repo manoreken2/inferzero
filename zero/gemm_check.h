@@ -446,7 +446,10 @@
         }
         memcpy(&fl[i * 2], &h, 2);
       }
-      raw = requant_rows_q8_0(type, fl.data(), (size_t)K * 2, N, K);
+      {
+        const Q8Rows q8 = requant_rows_q8_0(type, fl.data(), (size_t)K * 2, N, K);
+        raw.assign(q8.data(), q8.data() + q8.size());
+      }
       wt = GGML_Q8_0;
     } else {
       raw = gc_rows(type, N, K);

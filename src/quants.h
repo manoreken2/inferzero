@@ -10,10 +10,21 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 #include <vector>
 #include <stdexcept>
 #include "gguf.h"
 #include "iq_tables.h"
+#include "cpu_features.h"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#define INFERZERO_REQUANT_AVX512 1
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define INFERZERO_REQUANT_AVX512 1
+#else
+#define INFERZERO_REQUANT_AVX512 0
+#endif
 
 inline float fp16_to_f32(uint16_t h) {
   uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1F, mant = h & 0x3FF, f;
@@ -769,12 +780,147 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
   }
 }
 
+#if INFERZERO_REQUANT_AVX512
+#if defined(__GNUC__) && !defined(_MSC_VER)
+#define REQ512_HELPER static inline __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,f16c")))
+#define REQ512_FN static __attribute__((noinline, target("avx512f,avx512bw,avx512dq,avx512vl,f16c")))
+#else
+#define REQ512_HELPER static inline
+#define REQ512_FN static __declspec(noinline)
+#endif
+
+// AVX-512 form of the fused float/MXFP8 -> Q8_0 requantization. Called only when inferzero_cpu::has_avx512_requant()
+// says the CPU and OS have it (src/cpu_features.h), so the AVX2 build keeps running on CPUs without AVX-512. Every
+// block does the same arithmetic as the scalar path (amax, d = amax / 127, inv = 1 / d, f32_to_fp16, lrintf rounding)
+// and the results are byte-for-byte the same.
+// E4M3FN codes as floats, computed in the vector registers (no 256-entry table gather): sign, 4-bit exponent and
+// 3-bit mantissa; subnormals are m * 2^-9; 0x7F / 0xFF decode to 0 (their NaN never reaches amax and quantizes to 0,
+// as in the scalar path).
+REQ512_HELPER __m512 req512_e4m3_decode16(const uint8_t* q) {
+  const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)q));
+  const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(v, _mm512_set1_epi32(0x80)), 24);
+  const __m512i e = _mm512_and_si512(_mm512_srli_epi32(v, 3), _mm512_set1_epi32(0xF));
+  const __m512i m = _mm512_and_si512(v, _mm512_set1_epi32(7));
+  const __m512i norm_bits = _mm512_or_si512(
+      _mm512_slli_epi32(_mm512_add_epi32(e, _mm512_set1_epi32(120)), 23), _mm512_slli_epi32(m, 20));
+  const __m512i norm = _mm512_or_si512(norm_bits, sign);
+  __m512 sub = _mm512_mul_ps(_mm512_cvtepi32_ps(m), _mm512_set1_ps(1.0f / 512.0f));
+  sub = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(sub), sign));
+  const __mmask16 is_norm = _mm512_cmpneq_epi32_mask(e, _mm512_setzero_si512());
+  const __m512 val = _mm512_mask_blend_ps(is_norm, sub, _mm512_castsi512_ps(norm));
+  const __mmask16 is_nan = _mm512_cmpeq_epi32_mask(v, _mm512_set1_epi32(0x7F)) |
+                           _mm512_cmpeq_epi32_mask(v, _mm512_set1_epi32(0xFF));
+  return _mm512_maskz_mov_ps((__mmask16)~is_nan, val);
+}
+REQ512_HELPER __m512 req512_e4m3_scaled16(const uint8_t* q, float sc, bool tab_first) {
+  const __m512 v = req512_e4m3_decode16(q);
+  const __m512 s = _mm512_set1_ps(sc);
+  return tab_first ? _mm512_mul_ps(v, s) : _mm512_mul_ps(s, v);
+}
+REQ512_HELPER __m512 req512_bf16_to_ps16(const uint8_t* q) {
+  const __m256i h = _mm256_loadu_si256((const __m256i*)q);
+  const __m512i i = _mm512_cvtepu16_epi32(h);
+  return _mm512_castsi512_ps(_mm512_slli_epi32(i, 16));
+}
+REQ512_HELPER void req512_f16_to_ps32(const uint8_t* q, __m512& v0, __m512& v1) {
+  alignas(64) float t[32];
+  for (int j = 0; j < 4; ++j)
+    _mm256_storeu_ps(t + 8 * j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(q + 16 * j))));
+  v0 = _mm512_loadu_ps(t);
+  v1 = _mm512_loadu_ps(t + 16);
+}
+REQ512_HELPER void req512_quant32(__m512 v0, __m512 v1, uint8_t* blk) {
+  const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+  __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+  __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+  // (std::fmax ignores a NaN: drop NaN lanes before the max, as the scalar amax does)
+  a0 = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(a0, a0, _CMP_ORD_Q), a0);
+  a1 = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(a1, a1, _CMP_ORD_Q), a1);
+  const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+  const float d = amax / 127.0f;
+  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  const uint16_t dh = f32_to_fp16(d);
+  memcpy(blk, &dh, 2);
+  const __m512 vi = _mm512_set1_ps(inv);
+  const __m128i b0 = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vi)));
+  const __m128i b1 = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vi)));
+  _mm_storeu_si128((__m128i*)(blk + 2), b0);
+  _mm_storeu_si128((__m128i*)(blk + 18), b1);
+}
+REQ512_FN void requant_rows_q8_0_avx512(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K,
+                                        bool basalt, uint8_t* out) {
+  const int bpr = K / 32;
+  if (basalt) {
+    const int64_t ng = (int64_t)N * (K / 128);
+#pragma omp parallel for schedule(static) if (ng > 1024)
+    for (int64_t g = 0; g < ng; ++g) {
+      const uint8_t* p = data + (size_t)g * 132;
+      for (int s = 0; s < 4; ++s) {
+        const uint8_t e = p[s];
+        const float sc = e == 0xFF ? 0.0f : e8m0_to_f32(e);
+        const uint8_t* qs = p + 4 + 32 * s;
+        const __m512 v0 = req512_e4m3_scaled16(qs, sc, true);
+        const __m512 v1 = req512_e4m3_scaled16(qs + 16, sc, true);
+        req512_quant32(v0, v1, out + ((size_t)g * 4 + s) * 34);
+      }
+    }
+    return;
+  }
+  const int64_t nb = (int64_t)N * bpr;
+  if (type == GGML_MXFP8) {
+#pragma omp parallel for schedule(static) if (nb > 4096)
+    for (int64_t b = 0; b < nb; ++b) {
+      const size_t row = (size_t)(b / bpr);
+      const int bi = (int)(b % bpr);
+      const uint8_t* q = data + row * row_bytes + (size_t)bi * 33;
+      const float sc = e8m0_to_f32(q[0]);
+      const __m512 v0 = req512_e4m3_scaled16(q + 1, sc, false);
+      const __m512 v1 = req512_e4m3_scaled16(q + 17, sc, false);
+      req512_quant32(v0, v1, out + (size_t)b * 34);
+    }
+    return;
+  }
+#pragma omp parallel for schedule(static) if (nb > 4096)
+  for (int64_t b = 0; b < nb; ++b) {
+    const size_t row = (size_t)(b / bpr);
+    const int bi = (int)(b % bpr);
+    const uint8_t* p = data + row * row_bytes;
+    __m512 v0, v1;
+    if (type == GGML_BF16) {
+      const uint8_t* q = p + (size_t)bi * 64;
+      v0 = req512_bf16_to_ps16(q);
+      v1 = req512_bf16_to_ps16(q + 32);
+    } else if (type == GGML_F16) {
+      req512_f16_to_ps32(p + (size_t)bi * 64, v0, v1);
+    } else {  // GGML_F32
+      const uint8_t* q = p + (size_t)bi * 128;
+      v0 = _mm512_loadu_ps((const float*)q);
+      v1 = _mm512_loadu_ps((const float*)(q + 64));
+    }
+    req512_quant32(v0, v1, out + (size_t)b * 34);
+  }
+}
+#endif
+
+// Q8_0 output rows of requant_rows_q8_0. Raw new[] leaves the bytes uninitialized: a std::vector(size) zeroed the
+// whole matrix on one thread before the parallel requant (measured 204 ms of 246 ms for a 340 MB output on a Xeon
+// 6330), and the requant writes every byte anyway.
+struct Q8Rows {
+  std::unique_ptr<uint8_t[]> p;
+  size_t n = 0;
+  uint8_t* data() { return p.get(); }
+  const uint8_t* data() const { return p.get(); }
+  size_t size() const { return n; }
+};
+
 // Rows of any type dequant_row reads, as Q8_0, 1,024 rows at a time: the same bytes as decoding the whole matrix and
 // quantizing it (each Q8_0 row stands alone), at a peak of ~1,024 x K floats instead of N x K (a vocab-sized output head
 // of 248,320 x 5,120 was 5.1 GB at once; the Researcher's review, 2026-11-21). row_bytes: the source's bytes a row
-inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {
+inline Q8Rows requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {
   const int64_t nb = (int64_t)N * (K / 32);
-  std::vector<uint8_t> out((size_t)nb * 34);
+  Q8Rows out;
+  out.n = (size_t)nb * 34;
+  out.p.reset(new uint8_t[out.n]);
   // (The float types read here are decoded and quantized in one pass per 32-value output block: the old path wrote
   //  N x K floats and read them back, which was most of the model load's CPU time. The arithmetic is the same:
   //  decode as dequant_row, then the same amax / d / inv / lrintf as quantize_rows_q8_0.)
@@ -783,6 +929,12 @@ inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data
     const int bpr = K / 32;
     const bool basalt = type == GGML_MXFP8_BASALT;
     const float* tab = basalt ? e4m3fn_zero_nan_table() : e4m3fn_table();
+#if INFERZERO_REQUANT_AVX512
+    if (inferzero_cpu::has_avx512_requant()) {
+      requant_rows_q8_0_avx512(type, data, row_bytes, N, K, basalt, out.data());
+      return out;
+    }
+#endif
     auto quant_block = [&](const float* v, uint8_t* blk) {
       float amax = 0.0f;
       for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(v[i]));
@@ -840,16 +992,21 @@ inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data
     return out;
   }
   const int R = 1024;
-  out.clear();
-  out.reserve((size_t)nb * 34);
+  std::vector<uint8_t> outv;
+  outv.reserve((size_t)nb * 34);
   std::vector<float> f((size_t)std::min(N, R) * K);
   for (int n0 = 0; n0 < N; n0 += R) {
     const int n = std::min(R, N - n0);
 #pragma omp parallel for schedule(static) if (n >= 8)
     for (int r = 0; r < n; ++r) dequant_row(type, data + (size_t)(n0 + r) * row_bytes, K, f.data() + (size_t)r * K);
     const std::vector<uint8_t> q = quantize_rows_q8_0(f.data(), n, K);
-    out.insert(out.end(), q.begin(), q.end());
+    outv.insert(outv.end(), q.begin(), q.end());
   }
+  if (outv.size() != out.n) {
+    out.n = outv.size();
+    out.p.reset(new uint8_t[out.n]);
+  }
+  if (out.n) memcpy(out.p.get(), outv.data(), out.n);
   return out;
 }
 // CPU version of the activation quantizer (must match zero/kernels/ops.cl quant_store16): int8 with absmax scale

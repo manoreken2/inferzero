@@ -268,7 +268,7 @@
     const Part parts[5] = {{"attn_q.weight", H * D, &L.q}, {"attn_gate.weight", H * D, &L.gate},
                            {"attn_rel.weight", k.nrel * H, &L.rel}, {"attn_k.weight", KG, &L.k}, {"attn_v.weight", KG, &L.v}};
     std::vector<GgufTensor> q8(5);
-    std::vector<std::vector<uint8_t>> keep(5);
+    std::vector<Q8Rows> keep(5);
     const GgufTensor* t[5] = {};
     uint32_t type = 0;
     bool in[5] = {};

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Faster model load: uninitialized requant output and runtime AVX-512 requantization** (`src/quants.h`,
+  `src/cpu_features.h`, `tests/test_requant.cpp`). `requant_rows_q8_0` now writes into an uninitialized `Q8Rows`
+  buffer instead of a zero-initialized `std::vector<uint8_t>` (a 340 MB vector cost ~204 ms to zero on the Xeon
+  Gold 6330). When CPUID/XCR0 reports AVX512F/DQ/BW/VL and F16C, an AVX-512 path decodes E4M3 codes arithmetically,
+  converts BF16/F16/F32 and quantizes the 32-value blocks with vector instructions; `ARC_AVX512=0` keeps the
+  AVX2/scalar path. `tests/test_requant.cpp`: 12 cases byte-identical. Real `.basalt` model on Pro B60 x4 with
+  DSpark: load 51.99 s → 45.09 s with `Q8Rows` alone, 44.69 s with AVX-512; requant 23.86 s → 17.77 s → 17.00 s;
+  top-10 and greedy tokens unchanged.
 - **DeepSeek-V4.1 DSpark on 4 GPUs: one owner GPU, GPU Markov chain, live-row skip**
   (`zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`, `zero/kernels/ops_ds41.cl`, `zero/runz.cpp`).
   Only GPU 0 loads and runs the drafter (full vocabulary head and `markov_w2` live on the owner; the other shards

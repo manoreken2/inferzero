@@ -55,7 +55,7 @@ inline void mm_rows(const std::string& name, const std::vector<float>& X, int T,
     std::vector<float> w(K);
 #pragma omp for schedule(dynamic, 16)
     for (int n = 0; n < N; ++n) {
-      const std::vector<uint8_t> q = requant_rows_q8_0(t.type, t.data + (size_t)n * rb, rb, 1, K);
+      const Q8Rows q = requant_rows_q8_0(t.type, t.data + (size_t)n * rb, rb, 1, K);
       dequant_row(GGML_Q8_0, q.data(), K, w.data());
       for (int i = 0; i < T; ++i) {
         double acc = 0;
@@ -98,7 +98,7 @@ inline bool ink_w8() {
 }
 inline void row_w8(uint32_t type, const uint8_t* row, size_t rb, int K, float* w) {
   if (ink_w8() && (type == GGML_BF16 || type == GGML_F16 || type == GGML_F32) && K % 32 == 0) {
-    const std::vector<uint8_t> q = requant_rows_q8_0(type, row, rb, 1, K);
+    const Q8Rows q = requant_rows_q8_0(type, row, rb, 1, K);
     dequant_row(GGML_Q8_0, q.data(), K, w);
   } else {
     dequant_row(type, row, K, w);

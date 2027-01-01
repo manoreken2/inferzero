@@ -589,7 +589,7 @@
     return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16 || t == GGML_MXFP8 || t == GGML_MXFP8_BASALT;
   }
   // a float matrix as the Q8_0 rows load_w would make of it (kept in `keep`), so that it can be stacked with others
-  const GgufTensor& as_q8(const GgufTensor& t, GgufTensor& out, std::vector<uint8_t>& keep) {
+  const GgufTensor& as_q8(const GgufTensor& t, GgufTensor& out, Q8Rows& keep) {
     mat(t);
     note_requant(t.type);
     keep = requant_rows_q8_0(t.type, t.data, t.nbytes / (size_t)t.dims[1], (int)t.dims[1], (int)t.dims[0]);
@@ -611,7 +611,7 @@
       L.ab_f32 = buf(values.size() * sizeof(float), values.data());
     }
     GgufTensor q8q, q8z;
-    std::vector<uint8_t> kq, kz;
+    Q8Rows kq, kz;
     const GgufTensor *pq = &T(p + "attn_qkv.weight"), *pz = &T(p + "attn_gate.weight");
     // (float qkv / z (a BF16 GGUF: Xiaomi-OCR-0): the same Q8_0 rows load_w makes, stacked as quantized ones are)
     if (float_type(pq->type) && float_type(pz->type) && !getenv("ARC_NO_QZ_FLT")) {
@@ -693,7 +693,7 @@
         throw std::runtime_error("load_w_stack: matrices of different shapes or types: " + n);
       if (flt) {
         const auto q = requant_rows_q8_0(t.type, t.data, t.nbytes / (size_t)t.dims[1], (int)t.dims[1], K);
-        cat.insert(cat.end(), q.begin(), q.end());
+        cat.insert(cat.end(), q.data(), q.data() + q.size());
       } else {
         cat.insert(cat.end(), t.data, t.data + t.nbytes);
       }
