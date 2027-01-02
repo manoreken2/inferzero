@@ -1,3 +1,25 @@
+> **Fork branch notice — `dsv41f_mmproj`**
+>
+> This branch is a development fork of [rizagp/inferzero](https://github.com/rizagp/inferzero) focused on
+> DeepSeek-V4.1-Flash. Changes here do not affect the upstream repository or its default branch. Compared with
+> upstream `main`, this branch adds:
+>
+> - **DeepSeek-V4.1-Flash image input** through a `deepseek41v` `mmproj` (32-layer ViT and aligner on the GPU),
+>   supported on one GPU and on the tensor split; the layer split remains text-only.
+> - **`.basalt` DeepSeek-V4.1 support** with STQ-Trellis PAIR1 routed experts, parallel expert preload, overlapped
+>   expert upload, batched STQ prompt tiles, multiple STQ band pairs per work-group, exact multi-GPU MoE combine,
+>   and opt-in dynamic routed-expert assignment.
+> - **DSpark drafting for DeepSeek-V4.1** on one or four GPUs: owner-GPU drafting distributed as verification input,
+>   per-slot state for `--slots > 1`, stochastic draft sampling with lossless rejection sampling, snapshots and
+>   saved state, and separate draft/verify timing.
+> - **DeepSeek-V4.1 server fixes**: native chat format, tool-call schema constraint fixes, and completed UTF-8 token
+>   encoding.
+> - **Faster model load**: runtime AVX-512 requantization and uninitialized Q8 output.
+>
+> Details and measurements are in [CHANGELOG.md](CHANGELOG.md), [docs/deepseek41-spec.md](docs/deepseek41-spec.md),
+> [docs/dspark-work-list.md](docs/dspark-work-list.md), [docs/multi-gpu.md](docs/multi-gpu.md), and
+> [docs/before-after.md](docs/before-after.md). The upstream project's README follows below.
+
 # inferzero
 
 **Fast local LLMs on an Intel laptop iGPU.** A from-scratch inference engine for **Intel integrated GPUs
