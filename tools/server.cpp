@@ -1523,7 +1523,8 @@ static int server_main(int argc, char** argv) {
       }
       if (folder && !holds.empty() && !fs::exists(fs::path(p) / holds, ec))
         throw std::runtime_error(opt + ": '" + p + "' holds no " + holds + ": give the folder that has it");
-      if (!folder && holds == ".gguf" && fs::path(p).extension() != ".gguf")
+      if (!folder && holds == ".gguf" && fs::path(p).extension() != ".gguf" &&
+          !(opt == "-m" && fs::path(p).extension() == ".basalt"))
         throw std::runtime_error(opt + ": '" + p + "' is no .gguf file");
     };
     auto word = [](std::string v) {  // (auto / on / off and the like)
