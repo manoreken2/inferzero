@@ -74,9 +74,12 @@ __kernel void stq_rot128_rows(__global const float* in, __global const uint* sca
 #ifndef STQ_BANDS
 #define STQ_BANDS 1
 #endif
+#ifndef STQ_DB
+#define STQ_DB 0
+#endif
 __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, int n_out, uint mult, uint rot,
                             uint mask0, uint mask1, uint cw_mask, __global const float* xr, __global float* z) {
-  __local uint tw[STQ_BANDS * 64];  // each band's pair of tiles for one kt: n uint32 words (n <= 64)
+  __local uint tw[STQ_BANDS * 64 * (STQ_DB ? 2 : 1)];  // each band's tiles for one kt (two when double buffered)
   w += w_off;                       // the matrix's start inside the expert blob (uint32 words)
   const int tid = (int)get_local_id(0);
   const int sub = tid >> 5;  // which band pair in this work-group
@@ -87,8 +90,44 @@ __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, 
   const int o = lane & 15;
   const int nw = n >> 1;  // uint32 words in one tile
   const int it = n_in >> 4;
-  __local uint* mytw = tw + sub * 64;
+  __local uint* mytw = tw + sub * 64 * (STQ_DB ? 2 : 1);
   float acc = 0.0f;
+#if STQ_DB
+  if (active) {
+    const __global uint* base = w + ((size_t)band * (size_t)it) * (size_t)n;
+    for (int i = lane; i < n; i += 32) mytw[i] = base[i];
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int kt = 0; kt < it; ++kt) {
+    __local uint* cur = mytw + (kt & 1) * 64;
+    if (kt + 1 < it && active) {
+      const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)(kt + 1)) * (size_t)n;
+      __local uint* nxt = mytw + ((kt + 1) & 1) * 64;
+      for (int i = lane; i < n; i += 32) nxt[i] = base[i];
+    }
+    if (active) {
+      const int tbase = ot * nw;
+      const int xbase = kt << 4;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
+        const int e = ((2 * j + 2) * n) >> 4;
+        const int hi = (e - 1) >> 5;
+        const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
+        const uint a = cur[tbase + lo], b = cur[tbase + hi];
+        const ulong v = ((ulong)a << 32) | (ulong)b;
+        const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
+        const uint prod = cw * mult;
+        const uint pr = (prod << rot) | (prod >> (32 - rot));
+        const float w0 = (float)stq_half_sum_scaled(prod & mask0);
+        const float w1 = (float)stq_half_sum_scaled(pr & mask1);
+        const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
+        acc += w0 * xr[xbase + in] + w1 * xr[xbase + in + 1];
+      }
+    }
+    if (kt + 1 < it) barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#else
   for (int kt = 0; kt < it; ++kt) {
     if (active) {
       const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
@@ -118,6 +157,7 @@ __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, 
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
+#endif
   if (active) z[band * 32 + lane] = acc;
 }
 
@@ -134,8 +174,8 @@ __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, 
 __kernel void stq_pair_gemm(__global const uint* w, int w_off, int n, int n_in, int n_out, uint mult, uint rot,
                             uint mask0, uint mask1, uint cw_mask, __global const float* xr, __global float* z,
                              int count) {
-  __local uint tw[STQ_BANDS * 64];
-  __local float xs[16 * STQ_TB];
+  __local uint tw[STQ_BANDS * 64 * (STQ_DB ? 2 : 1)];
+  __local float xs[16 * STQ_TB * (STQ_DB ? 2 : 1)];
   w += w_off;
   const int wid = (int)get_local_id(0);
   const int sub = wid >> 5;
@@ -146,10 +186,65 @@ __kernel void stq_pair_gemm(__global const uint* w, int w_off, int n, int n_in, 
   const int o = tid & 15;
   const int nw = n >> 1;
   const int it = n_in >> 4;
-  __local uint* mytw = tw + sub * 64;
+  __local uint* mytw = tw + sub * 64 * (STQ_DB ? 2 : 1);
   float4 acc[STQ_TB / 4];
 #pragma unroll
   for (int q = 0; q < STQ_TB / 4; ++q) acc[q] = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+#if STQ_DB
+  if (active) {
+    const __global uint* base = w + ((size_t)band * (size_t)it) * (size_t)n;
+    for (int i = tid; i < n; i += 32) mytw[i] = base[i];
+  }
+  for (int idx = wid; idx < 16 * STQ_TB; idx += 32 * STQ_BANDS) {
+    const int t = idx % STQ_TB;
+    const int in = idx / STQ_TB;
+    xs[idx] = t < count ? xr[t * n_in + in] : 0.0f;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int kt = 0; kt < it; ++kt) {
+    __local uint* cur = mytw + (kt & 1) * 64;
+    __local float* xcur = xs + (kt & 1) * (16 * STQ_TB);
+    if (kt + 1 < it) {
+      if (active) {
+        const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)(kt + 1)) * (size_t)n;
+        __local uint* nxt = mytw + ((kt + 1) & 1) * 64;
+        for (int i = tid; i < n; i += 32) nxt[i] = base[i];
+      }
+      const int xbase = (kt + 1) << 4;
+      __local float* xnext = xs + ((kt + 1) & 1) * (16 * STQ_TB);
+      for (int idx = wid; idx < 16 * STQ_TB; idx += 32 * STQ_BANDS) {
+        const int t = idx % STQ_TB;
+        const int in = idx / STQ_TB;
+        xnext[idx] = t < count ? xr[t * n_in + xbase + in] : 0.0f;
+      }
+    }
+    if (active) {
+      const int tbase = ot * nw;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
+        const int e = ((2 * j + 2) * n) >> 4;
+        const int hi = (e - 1) >> 5;
+        const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
+        const uint a = cur[tbase + lo], b = cur[tbase + hi];
+        const ulong v = ((ulong)a << 32) | (ulong)b;
+        const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
+        const uint prod = cw * mult;
+        const uint pr = (prod << rot) | (prod >> (32 - rot));
+        const float w0 = (float)stq_half_sum_scaled(prod & mask0);
+        const float w1 = (float)stq_half_sum_scaled(pr & mask1);
+        const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
+#pragma unroll
+        for (int q = 0; q < STQ_TB / 4; ++q) {
+          const float4 xv = vload4(0, &xcur[in * STQ_TB + 4 * q]);
+          const float4 yv = vload4(0, &xcur[(in + 1) * STQ_TB + 4 * q]);
+          acc[q] += w0 * xv + w1 * yv;
+        }
+      }
+    }
+    if (kt + 1 < it) barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#else
   for (int kt = 0; kt < it; ++kt) {
     if (active) {
       const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
@@ -188,6 +283,7 @@ __kernel void stq_pair_gemm(__global const uint* w, int w_off, int n, int n_in, 
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
+#endif
   if (!active) return;
 #pragma unroll
   for (int q = 0; q < STQ_TB / 4; ++q) {

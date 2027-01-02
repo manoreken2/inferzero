@@ -38,6 +38,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_WEIGHTS=a,b,...` | even shares | the tensor split's shares by weight, one positive number per GPU in rank order (`1.1,1.1,0.8`): each GPU's DeltaNet heads, FFN columns, experts and vocabulary rows in that proportion, for cards with different memory or speed. A wrong count or value stops the load with an error. `runz --gpus N` prints each GPU's weight bytes per block (2026-12-10, #139 / #137 by catduckgnaf) |
 | `ARC_TP_RG_GU=0` | on | a split MoE model's expert gate / up on `moe_rg`; `0`: per tile |
 | `ARC_STQ_BANDS=N` | 4 (1..8) | `.basalt` STQ routed experts: band pairs per work-group in `stq_pair_gemv` / `stq_pair_gemm`; `1` is the old 32-work-item form. Bit-identical, 2027-01-02 |
+| `ARC_STQ_DB_GEMM=0` | on | `.basalt` STQ prompt GEMM double-buffers its trellis and x tiles (one barrier per kt); `0` restores the two-barrier form. `ARC_STQ_DB_GEMV=1` opts the generation GEMV in (off: slower), 2027-01-02 |
 | `ARC_BASALT_UPLOAD_OVERLAP=0` | on | `.basalt` expert cache misses upload on the copy queue beside queued compute; `0` waits for the upload before compute (2027-01-02) |
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |

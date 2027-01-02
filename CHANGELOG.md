@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`.basalt` DeepSeek-V4.1 STQ prompt GEMM: double-buffered trellis / x tiles (`ARC_STQ_DB_GEMM`, default on)**
+  (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`). `stq_pair_gemm` loads the next kt tile while computing the
+  current one and keeps one barrier per kt; `ARC_STQ_DB_GEMM=0` restores the old form. `ARC_STQ_DB_GEMV=1` opts the
+  generation GEMV into the same scheme (default off: it slowed generation). Bit-identical 4 GPU short-prompt logits
+  (SHA-256 `DBE4F75A...6FC7F4`), greedy equal, `test_stq_pair` passed. Pro B60 x4, High performance, cache auto,
+  fixed policy, `qwen-prose-1100` + 128 tokens ABBA: prompt 12724.6 → 12565.9 ms (-1.25 %), sums wait 2017.2 → 1976.8 ms,
+  generation 10760.9 → 10731.7 ms (-0.27 %, noise). `qwen-prose-3584` + 128 tokens: prompt 35664.7 → 35449.6 ms
+  (-0.60 %), generation 10686.8 → 10632.2 ms (-0.51 %), greedy equal. Tried and reverted: prompt-combine double
+  buffer, host-side small-T combine, copy_list/event combine D2H, STQ bands=2 and GRF=1 (all neutral or slower).
 - **`.basalt` DeepSeek-V4.1 STQ routed experts: several band pairs per work-group (`ARC_STQ_BANDS`, default 4)**
   (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`). `stq_pair_gemv` and `stq_pair_gemm` now run `STQ_BANDS` band
   pairs in one work-group (local size `32 * STQ_BANDS`), each band with its own `tw` tile in local memory and the

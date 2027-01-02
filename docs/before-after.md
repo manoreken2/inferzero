@@ -80,6 +80,28 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-02, `.basalt` DeepSeek-V4.1 STQ prompt GEMM: double-buffered trellis / x tiles (`ARC_STQ_DB_GEMM`,
+  default on)** (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`):
+  - Before: `stq_pair_gemm` loaded each kt tile then waited at two barriers per kt (load, compute, barrier, reload).
+  - After: the GEMM double-buffers the band's `tw` tile and the staged transposed `xs` tile, loading kt+1 while
+    computing kt and keeping one barrier per kt. `ARC_STQ_DB_GEMM=0` restores the old form. The same change on `gemv`
+    (`ARC_STQ_DB_GEMV=1`, opt-in, default off) made generation slower, so only the prompt GEMM is enabled.
+  - Check: bit-identical 4 GPU short-prompt DSpark logits (SHA-256 `DBE4F75A...6FC7F4`), greedy 128 tokens equal,
+    `test_stq_pair` passed.
+  - Speed (Pro B60 x4, High performance, cache auto, fixed policy, `qwen-prose-1100` + 128 tokens, ABBA): prompt
+    12724.6 → 12565.9 ms (-1.25 %, 86.5 → 87.5 tok/s), sums wait 2017.2 → 1976.8 ms (-2.0 %), generation
+    10760.9 → 10731.7 ms (-0.27 %, within noise), verification pass 273.0 → 272.3 ms. Long prompt `qwen-prose-3584` +
+    128 tokens: prompt 35664.7 → 35449.6 ms (-0.60 %, 100.45 → 101.1 tok/s), wait 8185.2 → 8125.8 ms, generation
+    10686.8 → 10632.2 ms (-0.51 %), greedy equal.
+- **2027-01-02, tried and reverted after the VTune profile** (`zero/mgpu/engine_tp.h`, `zero/clrt.h`,
+  `zero/kernels/stq_pair.cl`): (1) double-buffering the `.basalt` prompt combine with a `max_chunk`-sized `comb_host`
+  gave prompt 35670.5 → 35593.1 ms (-0.22 %, wait unchanged) and generation +0.05 %, within noise; reverted.
+  (2) Host-side small-T MoE combine (AVX2 choice-order sum + final H2D, `ARC_TP_COMB_HOSTSUM`) was bit-identical but
+  generation 10776.2 → 10835.3 ms (+0.55 %), verification +0.62 %; reverted. (3) Moving combine D2H to `copy_list`
+  with events (`ARC_TP_COMB_EVENT`) lost prompt +0.46 % and generation +0.33 %; reverted. (4) STQ `ARC_STQ_BANDS=2`
+  lost prompt +4.27 % / generation +3.41 % against 4, and `ARC_STQ_GRF=1` lost +4.23 % / +2.97 %. (5) Double-buffering
+  both STQ kernels (`ARC_STQ_DB=1`) gained prompt -0.84 % but lost generation +2.02 %, which led to the GEMM-only
+  default above.
 - **2027-01-02, `.basalt` DeepSeek-V4.1 STQ routed experts: several band pairs per work-group (`ARC_STQ_BANDS`, default 4)**
   (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`):
   - Before: `stq_pair_gemv` and `stq_pair_gemm` launched one work-group of 32 work-items per pair of 16-output tiles

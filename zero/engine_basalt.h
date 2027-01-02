@@ -20,7 +20,7 @@
   // (prompt tiles: one expert's trellis decoded once for up to stq_tb_ token rows, ARC_STQ_BATCH=0 turns it off,
   //  ARC_STQ_TB=N sets the tile (multiple of 4, 4..32, default 16); descriptors hold [token, my_ slot, weight bits, 0])
   int stq_tb_ = 16, stq_bands_ = 4;  // (ARC_STQ_BANDS: band pairs per work-group, 4 = default, 1 = original 32 work-items)
-  bool stq_batch_kernels_ = true, stq_grf_ = false;
+  bool stq_batch_kernels_ = true, stq_grf_ = false, stq_db_gemv_ = false, stq_db_gemm_ = true;
   std::string stq_defs_, stq_gemv_defs_;
   cl_mem stq_bxg_ = nullptr, stq_bxu_ = nullptr, stq_bzg_ = nullptr, stq_bzu_ = nullptr, stq_bg_ = nullptr,
          stq_bu_ = nullptr, stq_bh_ = nullptr, stq_bxd_ = nullptr, stq_bzd_ = nullptr, stq_by_ = nullptr;
@@ -53,11 +53,15 @@
       if (stq_tb_ % 4) stq_tb_ = std::min(32, (stq_tb_ + 3) / 4 * 4);
     }
     if (const char* e = getenv("ARC_STQ_GRF")) stq_grf_ = atoi(e) != 0;
+    if (const char* e = getenv("ARC_STQ_DB")) stq_db_gemv_ = stq_db_gemm_ = atoi(e) != 0;
+    if (const char* e = getenv("ARC_STQ_DB_GEMV")) stq_db_gemv_ = atoi(e) != 0;
+    if (const char* e = getenv("ARC_STQ_DB_GEMM")) stq_db_gemm_ = atoi(e) != 0;
     if (const char* e = getenv("ARC_STQ_BANDS")) stq_bands_ = std::clamp(atoi(e), 1, 8);
     if (const char* e = getenv("ARC_BASALT_UPLOAD_OVERLAP")) basalt_upload_overlap_ = atoi(e) != 0;
-    stq_gemv_defs_ = "-DSTQ_BANDS=" + std::to_string(stq_bands_);
-    stq_defs_ = "-DSTQ_TB=" + std::to_string(stq_tb_) + " " + stq_gemv_defs_ +
-                (stq_grf_ ? " -cl-intel-256-GRF-per-thread" : "");
+    const std::string bands_def = "-DSTQ_BANDS=" + std::to_string(stq_bands_);
+    stq_gemv_defs_ = bands_def + " -DSTQ_DB=" + std::to_string(stq_db_gemv_ ? 1 : 0);
+    stq_defs_ = "-DSTQ_TB=" + std::to_string(stq_tb_) + " " + bands_def + " -DSTQ_DB=" +
+                std::to_string(stq_db_gemm_ ? 1 : 0) + (stq_grf_ ? " -cl-intel-256-GRF-per-thread" : "");
     uint64_t max_blob = 0;
     for (const BasaltLayerLayout& l : basalt_.layers)
       if (l.slot_bytes > max_blob) max_blob = l.slot_bytes;

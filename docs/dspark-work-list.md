@@ -661,6 +661,19 @@ Phase 8: 最終回帰・ドキュメント
   - real `.basalt` 4GPU plain/DSpark fixed `--snap-test`（ids220、220 tokens）: device/host snapshot、verify 後 drafter、saved conversation すべて drafts equal・logits bit-identical。
   - real `.basalt` 1GPU short prompt DSpark `--dump-logits`: SHA-256 `DBE4F75A68BED4F6AC4ECD5F1D9115FD09ADC645AAAFB303A0D735E4886FC7F4`、greedy 一致。
 
+### 2027-01-02: プロファイルを受けた待ち削減の追加試行（手順1〜4の再試行）
+
+- VTune 結果（GPU idle 約 83〜85%、STQ gemv+gemm 約 54%、CPU 待機・spin 優勢）を受けて、推奨順に追加試行した。評価はすべて 4GPU DSpark、`ARC_BASALT_CACHE_GB=auto`、固定 policy（`ARC_DSD_POLICY=0`、`ARC_MTP_AUTO=0`）、High performance（終了後 Power saver 復元・ロック解放確認）。
+- プロンプト combine 二重バッファ（手順1再試行）: `.basalt` の `comb_host` を `max_chunk` 行分（2 halves）に拡張し、プロンプト combine も小 T と同じ二重バッファ経路（trailing sync/barrier なし）にした。3584 + 128 ABBA（旧→新）: prompt 35670.5→35593.1 ms（-0.22%、waiting 8198.5→8224.8 ms で改善なし）、生成 10668.2→10673.5 ms（+0.05%）。効果なしとして撤回。
+- STQ bands / GRF / double buffer（手順4再試行、`qwen-prose-1100` + 128 ABBA）:
+  - `ARC_STQ_BANDS=2` vs 4: prompt 13215.4 vs 12674.3 ms（+4.27%）、生成 11134.7 vs 10767.2 ms（+3.41%）、pass 282.9 vs 273.1 ms。bands=2 は悪化するため 4 を維持。
+  - `ARC_STQ_GRF=1` vs 0: prompt 13148.1 vs 12614.9 ms（+4.23%）、生成 11101.4 vs 10780.7 ms（+2.97%）。悪化するため不使用。
+  - tile ダブルバッファ（`ARC_STQ_DB=1` で gemv/gemm 両方）: prompt 12619.6 vs 12725.9 ms（-0.84%、waiting 1984.9 vs 2198.8 ms = -9.7%）だが生成 10962.0 vs 10744.7 ms（+2.02%）、pass 278.4 vs 272.6 ms。gemv への適用が生成悪化の原因と判断。
+  - gemm 専用ダブルバッファ（`ARC_STQ_DB_GEMM=1`、gemv は OFF）: prompt 12565.9 vs 12724.6 ms（-1.25%、87.5 vs 86.5 tok/s）、waiting 1976.8 vs 2017.2 ms（-2.0%）、生成 10731.7 vs 10760.9 ms（-0.27%、誤差範囲）、pass 272.3 vs 273.0 ms。両 B run が prompt で A run より速く、採用。既定は gemm DB ON / gemv OFF（`ARC_STQ_DB_GEMM=0` で gemm 無効、`ARC_STQ_DB_GEMV=1` で gemv 有効化）。greedy 128 tokens は一致。
+  - 長 prompt 最終 ABBA（3584 + 128、変更前 vs 採用版）: prompt 35664.7→35449.6 ms（-0.60%、100.45→101.1 tok/s）、waiting 8185.2→8125.8 ms（-0.73%）、生成 10686.8→10632.2 ms（-0.51%、11.98→12.04 tok/s）、verification 211.1→210.35 ms/pass、MTP 97 drafts / 81 accepted（83.5%）、2.72 tokens/pass、47 passes。greedy 128 tokens は完全一致。short prompt `--dump-logits` SHA-256 も `DBE4F75A...6FC7F4` で一致、`test_stq_pair` 全通過。
+- 小 T combine のホスト集約 + H2D（手順2再試行、`ARC_TP_COMB_HOSTSUM=1`）: 各 shard が routed rows と shared expert 出力・ゲートを pinned host に D2H し、AVX2 で choice 順に加算（mul/add 分離）して最終 `hco_` のみ H2D する実装。short prompt logits はビット一致したが、1100 + 128 ABBA で生成 10776.2→10835.3 ms（+0.55%）、verification 10115.1→10178.1 ms（+0.62%）と悪化し、prompt は対象外（T>8）で変化なし（12674.5 vs 12688.0 ms）。撤回。
+- combine D2H の copy_list + イベント待ち（手順3再試行、`ARC_TP_COMB_EVENT=1`）: imm list に barrier を追加して ready イベントを出し、copy_list で D2H 後に done イベントを host 待ちにする実装。1100 + 128 ABBA で prompt 12600.2→12658.2 ms（+0.46%、waiting 1969.5→2166.1 ms = +10.0%）、生成 10733.3→10769.2 ms（+0.33%）。悪化のため撤回。
+
 ## 5. 未検証・残課題・リスク
 
 - WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は完了（上記 WP5 参照）。`serverz -m` は拡張子 `.gguf` のみ受け付けるため、`.basalt` を直接指定できるようにするかは別途検討。
