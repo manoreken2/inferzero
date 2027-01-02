@@ -37,6 +37,8 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_SH_SPLIT=1` | off | a MoE model's shared expert divided by columns, in tiles of 256, where it is at least 512 wide and a multiple of 256 (the Qwen3.5 / 3.6 35B, Qwen4); other widths (Flash Next's 640) stay whole, with a line in the log. With more GPUs than tiles, the last ones hold none of it ("Mixture of experts"; #184 by catduckgnaf) |
 | `ARC_TP_WEIGHTS=a,b,...` | even shares | the tensor split's shares by weight, one positive number per GPU in rank order (`1.1,1.1,0.8`): each GPU's DeltaNet heads, FFN columns, experts and vocabulary rows in that proportion, for cards with different memory or speed. A wrong count or value stops the load with an error. `runz --gpus N` prints each GPU's weight bytes per block (2026-12-10, #139 / #137 by catduckgnaf) |
 | `ARC_TP_RG_GU=0` | on | a split MoE model's expert gate / up on `moe_rg`; `0`: per tile |
+| `ARC_STQ_BANDS=N` | 4 (1..8) | `.basalt` STQ routed experts: band pairs per work-group in `stq_pair_gemv` / `stq_pair_gemm`; `1` is the old 32-work-item form. Bit-identical, 2027-01-02 |
+| `ARC_BASALT_UPLOAD_OVERLAP=0` | on | `.basalt` expert cache misses upload on the copy queue beside queued compute; `0` waits for the upload before compute (2027-01-02) |
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
@@ -953,7 +955,10 @@ part of every token's MoE output, and the parts plus the shared expert (on GPU 0
 output (`hco_`) that the hyper-connection mixing then adds to the streams (`tp_moe_combine`, then `tp_reduce_hc`).
 For `.basalt` packs the default split instead gathers each selected expert's weighted row at its choice index and sums
 the rows in choice order (`tp_moe_combine_exact`), so the block output is bit for bit the one-GPU one; `ARC_TP_SH_SPLIT=1`
-keeps the partial-sum path because its shared expert columns are divided over the GPUs.
+keeps the partial-sum path because its shared expert columns are divided over the GPUs. Since 2027-01-02 the STQ
+kernels run four band pairs per work-group (`ARC_STQ_BANDS`, default 4, bit-identical; `stq_pair_gemm` shares the staged
+prompt tile) and cache-miss expert uploads overlap queued compute on the copy queue (`ARC_BASALT_UPLOAD_OVERLAP=0`
+turns it off).
 
 DeepSeek-V4.1 DSpark puts the drafter on one owner GPU (rank 0): only that GPU loads the drafter weights, ring, taps
 and full-vocabulary Markov head. The owner drafts alone and its draft IDs are handed to every shard as the verification

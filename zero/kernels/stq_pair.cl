@@ -68,104 +68,127 @@ __kernel void stq_rot128_rows(__global const float* in, __global const uint* sca
 
 // z[o] = sum_k inner[o][k] * xr[k] for a matrix whose trellis is `w` (pair-major tiles of rate n halfwords, W16),
 // n_in inputs, n_out outputs (both multiples of 16; n_out a multiple of 32 for the band pairs).
-// `xr` is the pre-rotated activation (H_128(suh * x)).  Launch with local size 32, global size 32 * (n_out / 32).
+// `xr` is the pre-rotated activation (H_128(suh * x)).  STQ_BANDS band pairs share one work-group (local size
+// 32 * STQ_BANDS; global size 32 * ceil((n_out / 32) / STQ_BANDS)); STQ_BANDS=1 is the original 32-work-item form.
+// Each band keeps its own tw tile and the same per-output arithmetic order, so every result is bit for bit the same.
+#ifndef STQ_BANDS
+#define STQ_BANDS 1
+#endif
 __kernel void stq_pair_gemv(__global const uint* w, int w_off, int n, int n_in, int n_out, uint mult, uint rot,
                             uint mask0, uint mask1, uint cw_mask, __global const float* xr, __global float* z) {
-  __local uint tw[64];  // the pair's two tiles for one kt: n uint32 words (n <= 64)
-  w += w_off;           // the matrix's start inside the expert blob (uint32 words)
-  const int band = (int)get_group_id(0);
+  __local uint tw[STQ_BANDS * 64];  // each band's pair of tiles for one kt: n uint32 words (n <= 64)
+  w += w_off;                       // the matrix's start inside the expert blob (uint32 words)
   const int tid = (int)get_local_id(0);
-  const int ot = tid >> 4;  // which tile of the pair (output rows 16 * (2*band + ot) + o)
-  const int o = tid & 15;
+  const int sub = tid >> 5;  // which band pair in this work-group
+  const int lane = tid & 31;
+  const int band = (int)get_group_id(0) * STQ_BANDS + sub;
+  const bool active = band < (n_out >> 5);
+  const int ot = lane >> 4;  // which tile of the pair (output rows 16 * (2*band + ot) + o)
+  const int o = lane & 15;
   const int nw = n >> 1;  // uint32 words in one tile
   const int it = n_in >> 4;
+  __local uint* mytw = tw + sub * 64;
   float acc = 0.0f;
   for (int kt = 0; kt < it; ++kt) {
-    const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
-    for (int i = tid; i < n; i += 32) tw[i] = base[i];
+    if (active) {
+      const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
+      for (int i = lane; i < n; i += 32) mytw[i] = base[i];
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const int tbase = ot * nw;
-    const int xbase = kt << 4;
+    if (active) {
+      const int tbase = ot * nw;
+      const int xbase = kt << 4;
 #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-      // The 8 codewords j whose odd weight lands on output o: bits 4-6 = o & 7, bit 1 = o >> 3, bits 0, 2, 3 free.
-      const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
-      const int e = ((2 * j + 2) * n) >> 4;  // the bit just past the window (tail-biting within n/2 words)
-      const int hi = (e - 1) >> 5;
-      const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
-      const uint a = tw[tbase + lo], b = tw[tbase + hi];
-      const ulong v = ((ulong)a << 32) | (ulong)b;
-      const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
-      const uint prod = cw * mult;
-      const uint pr = (prod << rot) | (prod >> (32 - rot));
-      const float w0 = (float)stq_half_sum_scaled(prod & mask0);
-      const float w1 = (float)stq_half_sum_scaled(pr & mask1);
-      const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
-      acc += w0 * xr[xbase + in] + w1 * xr[xbase + in + 1];
+      for (int p = 0; p < 8; ++p) {
+        // The 8 codewords j whose odd weight lands on output o: bits 4-6 = o & 7, bit 1 = o >> 3, bits 0, 2, 3 free.
+        const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
+        const int e = ((2 * j + 2) * n) >> 4;  // the bit just past the window (tail-biting within n/2 words)
+        const int hi = (e - 1) >> 5;
+        const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
+        const uint a = mytw[tbase + lo], b = mytw[tbase + hi];
+        const ulong v = ((ulong)a << 32) | (ulong)b;
+        const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
+        const uint prod = cw * mult;
+        const uint pr = (prod << rot) | (prod >> (32 - rot));
+        const float w0 = (float)stq_half_sum_scaled(prod & mask0);
+        const float w1 = (float)stq_half_sum_scaled(pr & mask1);
+        const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
+        acc += w0 * xr[xbase + in] + w1 * xr[xbase + in + 1];
+      }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  z[band * 32 + tid] = acc;
+  if (active) z[band * 32 + lane] = acc;
 }
 
 // Batched GEMV for prompt tiles: the same matrix and decode as stq_pair_gemv, but each work-group decodes the
 // trellis once per kt and applies the decoded weights to `count` token rows of xr (row stride n_in), writing z
 // (row stride n_out).  count <= STQ_TB (a multiple of 4).  The x tile is staged transposed in local memory
 // ([input][token]) once per kt, so the four tokens of each float4 are contiguous and the accumulator update is a
-// float4 expression.  Same arithmetic order per token as stq_pair_gemv.  Launch with local size 32, global size
-// n_out (n_out / 32 groups).
+// float4 expression.  STQ_BANDS band pairs share one work-group and the staged x tile (local size
+// 32 * STQ_BANDS; global size 32 * ceil((n_out / 32) / STQ_BANDS)); STQ_BANDS=1 is the original form.  Same
+// arithmetic order per token as stq_pair_gemv, so every result is bit for bit the same.
 #ifndef STQ_TB
 #define STQ_TB 16
 #endif
 __kernel void stq_pair_gemm(__global const uint* w, int w_off, int n, int n_in, int n_out, uint mult, uint rot,
                             uint mask0, uint mask1, uint cw_mask, __global const float* xr, __global float* z,
                              int count) {
-  __local uint tw[64];
+  __local uint tw[STQ_BANDS * 64];
   __local float xs[16 * STQ_TB];
   w += w_off;
-  const int band = (int)get_group_id(0);
-  const int tid = (int)get_local_id(0);
+  const int wid = (int)get_local_id(0);
+  const int sub = wid >> 5;
+  const int tid = wid & 31;
+  const int band = (int)get_group_id(0) * STQ_BANDS + sub;
+  const bool active = band < (n_out >> 5);
   const int ot = tid >> 4;
   const int o = tid & 15;
   const int nw = n >> 1;
   const int it = n_in >> 4;
+  __local uint* mytw = tw + sub * 64;
   float4 acc[STQ_TB / 4];
 #pragma unroll
   for (int q = 0; q < STQ_TB / 4; ++q) acc[q] = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
   for (int kt = 0; kt < it; ++kt) {
-    const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
-    for (int i = tid; i < n; i += 32) tw[i] = base[i];
+    if (active) {
+      const __global uint* base = w + ((size_t)band * (size_t)it + (size_t)kt) * (size_t)n;
+      for (int i = tid; i < n; i += 32) mytw[i] = base[i];
+    }
     const int xbase = kt << 4;
-    for (int idx = tid; idx < 16 * STQ_TB; idx += 32) {
+    for (int idx = wid; idx < 16 * STQ_TB; idx += 32 * STQ_BANDS) {
       const int t = idx % STQ_TB;
       const int in = idx / STQ_TB;
       xs[idx] = t < count ? xr[t * n_in + xbase + in] : 0.0f;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const int tbase = ot * nw;
+    if (active) {
+      const int tbase = ot * nw;
 #pragma unroll
-    for (int p = 0; p < 8; ++p) {
-      const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
-      const int e = ((2 * j + 2) * n) >> 4;
-      const int hi = (e - 1) >> 5;
-      const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
-      const uint a = tw[tbase + lo], b = tw[tbase + hi];
-      const ulong v = ((ulong)a << 32) | (ulong)b;
-      const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
-      const uint prod = cw * mult;
-      const uint pr = (prod << rot) | (prod >> (32 - rot));
-      const float w0 = (float)stq_half_sum_scaled(prod & mask0);
-      const float w1 = (float)stq_half_sum_scaled(pr & mask1);
-      const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
+      for (int p = 0; p < 8; ++p) {
+        const int j = ((o & 7) << 4) | ((o >> 3) << 1) | (p & 1) | ((p & 6) << 1);
+        const int e = ((2 * j + 2) * n) >> 4;
+        const int hi = (e - 1) >> 5;
+        const int lo = (hi == 0) ? (nw - 1) : (hi - 1);
+        const uint a = mytw[tbase + lo], b = mytw[tbase + hi];
+        const ulong v = ((ulong)a << 32) | (ulong)b;
+        const uint cw = (uint)(v >> ((hi + 1) * 32 - e)) & cw_mask;
+        const uint prod = cw * mult;
+        const uint pr = (prod << rot) | (prod >> (32 - rot));
+        const float w0 = (float)stq_half_sum_scaled(prod & mask0);
+        const float w1 = (float)stq_half_sum_scaled(pr & mask1);
+        const int in = (((j >> 2) & 3) << 1) + ((j & 1) << 3);
 #pragma unroll
-      for (int q = 0; q < STQ_TB / 4; ++q) {
-        const float4 xv = vload4(0, &xs[in * STQ_TB + 4 * q]);
-        const float4 yv = vload4(0, &xs[(in + 1) * STQ_TB + 4 * q]);
-        acc[q] += w0 * xv + w1 * yv;
+        for (int q = 0; q < STQ_TB / 4; ++q) {
+          const float4 xv = vload4(0, &xs[in * STQ_TB + 4 * q]);
+          const float4 yv = vload4(0, &xs[(in + 1) * STQ_TB + 4 * q]);
+          acc[q] += w0 * xv + w1 * yv;
+        }
       }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
   }
+  if (!active) return;
 #pragma unroll
   for (int q = 0; q < STQ_TB / 4; ++q) {
     const float4 a = acc[q];

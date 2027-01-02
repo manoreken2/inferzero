@@ -1776,13 +1776,17 @@ inline cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem b, cl_bool, size_t o
 // (a copy from a persistent pinned host buffer (zrt::host_alloc): the caller already copied into it, so no bounce
 //  staging copy.  The Async form leaves the copy on the queue (a batch is followed by one zrt::sync); the plain form
 //  awaits it as clEnqueueWriteBuffer does.  Used by zero/engine_basalt.h's expert preload)
-inline cl_int clEnqueueWriteBufferPinnedAsync(cl_mem b, size_t off, size_t n, const void* host) {
+inline cl_int clEnqueueWriteBufferPinnedAsyncOn(ze_command_list_handle_t l, cl_mem b, size_t off, size_t n,
+                                                const void* host) {
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);
   if (out_of_bounds("write", b, off, n)) return -30;
   const zrt::WhyDefault why("write");
   const std::lock_guard<std::mutex> lk(zrt::D().stage_mu);
-  ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), b->ptr + off, host, n, nullptr, 0, nullptr));
+  ZE_CHECK(zeCommandListAppendMemoryCopy(l, b->ptr + off, host, n, nullptr, 0, nullptr));
   return CL_SUCCESS;
+}
+inline cl_int clEnqueueWriteBufferPinnedAsync(cl_mem b, size_t off, size_t n, const void* host) {
+  return clEnqueueWriteBufferPinnedAsyncOn(zrt::imm(), b, off, n, host);
 }
 inline cl_int clEnqueueWriteBufferPinned(cl_mem b, size_t off, size_t n, const void* host) {
   const cl_int rc = clEnqueueWriteBufferPinnedAsync(b, off, n, host);

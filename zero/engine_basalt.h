@@ -19,9 +19,9 @@
          stq_g_ = nullptr, stq_u_ = nullptr, stq_h_ = nullptr, stq_xd_ = nullptr, stq_zd_ = nullptr, stq_y_ = nullptr;
   // (prompt tiles: one expert's trellis decoded once for up to stq_tb_ token rows, ARC_STQ_BATCH=0 turns it off,
   //  ARC_STQ_TB=N sets the tile (multiple of 4, 4..32, default 16); descriptors hold [token, my_ slot, weight bits, 0])
-  int stq_tb_ = 16;
+  int stq_tb_ = 16, stq_bands_ = 4;  // (ARC_STQ_BANDS: band pairs per work-group, 4 = default, 1 = original 32 work-items)
   bool stq_batch_kernels_ = true, stq_grf_ = false;
-  std::string stq_defs_;
+  std::string stq_defs_, stq_gemv_defs_;
   cl_mem stq_bxg_ = nullptr, stq_bxu_ = nullptr, stq_bzg_ = nullptr, stq_bzu_ = nullptr, stq_bg_ = nullptr,
          stq_bu_ = nullptr, stq_bh_ = nullptr, stq_bxd_ = nullptr, stq_bzd_ = nullptr, stq_by_ = nullptr;
   cl_mem stq_jobs_ = nullptr;
@@ -36,7 +36,10 @@
   size_t basalt_cache_stride_ = 0;
   std::vector<int> basalt_cache_slot_, basalt_cache_key_;  // ([layer*n_expert] -> slot, [slot] -> key)
   std::vector<uint64_t> basalt_cache_use_;
+  std::vector<int> basalt_cache_pending_;  // (slots read by compute commands queued since the last sync)
   uint64_t basalt_cache_clock_ = 0, basalt_cache_hits_ = 0, basalt_cache_misses_ = 0;
+  bool basalt_upload_overlap_ = true;  // (ARC_BASALT_UPLOAD_OVERLAP=0: copies after the queue drain, as before)
+  int basalt_upload_ev_ = 0;           // (next tp_event index for overlapped expert uploads)
   void basalt_stq_alloc() {
     if (!hp.basalt || opt.dry || stq_blob_) return;
     // (On a tensor split each shard has one to a few experts a layer: a batch of 1 lets the CPU preload the next
@@ -50,7 +53,11 @@
       if (stq_tb_ % 4) stq_tb_ = std::min(32, (stq_tb_ + 3) / 4 * 4);
     }
     if (const char* e = getenv("ARC_STQ_GRF")) stq_grf_ = atoi(e) != 0;
-    stq_defs_ = "-DSTQ_TB=" + std::to_string(stq_tb_) + (stq_grf_ ? " -cl-intel-256-GRF-per-thread" : "");
+    if (const char* e = getenv("ARC_STQ_BANDS")) stq_bands_ = std::clamp(atoi(e), 1, 8);
+    if (const char* e = getenv("ARC_BASALT_UPLOAD_OVERLAP")) basalt_upload_overlap_ = atoi(e) != 0;
+    stq_gemv_defs_ = "-DSTQ_BANDS=" + std::to_string(stq_bands_);
+    stq_defs_ = "-DSTQ_TB=" + std::to_string(stq_tb_) + " " + stq_gemv_defs_ +
+                (stq_grf_ ? " -cl-intel-256-GRF-per-thread" : "");
     uint64_t max_blob = 0;
     for (const BasaltLayerLayout& l : basalt_.layers)
       if (l.slot_bytes > max_blob) max_blob = l.slot_bytes;
@@ -182,7 +189,7 @@
                              float weight, size_t blob_off, cl_mem blob) {
     const int E = hp.n_embd, F = hp.n_ff_exp;
     cl_kernel kr = kernel("stq", "", "stq_rot128");
-    cl_kernel kg = kernel("stq", "", "stq_pair_gemv");
+    cl_kernel kg = kernel("stq", stq_gemv_defs_, "stq_pair_gemv");
     cl_kernel ks = kernel("stq", "", "stq_swiglu");
     cl_kernel ka = kernel("stq", "", "stq_axpy");
     const int blob_half = (int)(blob_off / 2);
@@ -197,7 +204,8 @@
       const cl_uint cw_mask = stq::pair_window(type) == 18 ? 0x3ffffu : 0xffffu;
       set_args(kg, 0, blob, (int)((blob_off + woff_bytes) / 4), n, nin, nout, (cl_uint)pr.mult, (cl_uint)pr.rot,
                (cl_uint)pr.mask0, (cl_uint)pr.mask1, cw_mask, xr, z);
-      size_t lws = 32, gws = (size_t)nout;
+      const int bands = stq_bands_, nb = nout / 32;
+      size_t lws = (size_t)32 * bands, gws = (size_t)((nb + bands - 1) / bands) * lws;
       run("stq_pair_gemv", kg, 1, &gws, &lws);
     };
     const int vec_half = (int)(f.vec_off / 2);
@@ -246,7 +254,8 @@
       const cl_uint cw_mask = stq::pair_window(type) == 18 ? 0x3ffffu : 0xffffu;
       set_args(kg, 0, blob, (int)((blob_off + woff_bytes) / 4), n, nin, nout, (cl_uint)pr.mult, (cl_uint)pr.rot,
                (cl_uint)pr.mask0, (cl_uint)pr.mask1, cw_mask, xr, z, cnt);
-      size_t lws = 32, gws = (size_t)nout;
+      const int bands = stq_bands_, nb = nout / 32;
+      size_t lws = (size_t)32 * bands, gws = (size_t)((nb + bands - 1) / bands) * lws;
       run("stq_pair_gemm", kg, 1, &gws, &lws);
     };
     for (size_t q0 = ib; q0 < ie; q0 += (size_t)TB) {
@@ -467,12 +476,19 @@
     if (basalt_cache_slots_ > 0) {
       // (cached experts: hits run from their LRU slot, misses read and upload into a slot; kernels stay in group order)
       const int batch = std::max(1, std::min(stq_batch_, basalt_cache_slots_));
+      basalt_cache_pending_.clear();  // (the routing reads drained the compute queue)
+      auto slot_pending = [&](int s) {
+        for (int p : basalt_cache_pending_)
+          if (p == s) return true;
+        return false;
+      };
       size_t g = 0;
       while (g < groups.size()) {
         const int hit = basalt_cache_find(L.il, groups[g].expert);
         if (hit >= 0) {
           const Group& gr = groups[g];
           run_group(gr, basalt_cache_off(hit), basalt_cache_mem(hit));
+          basalt_cache_pending_.push_back(hit);
           ++g;
           continue;
         }
@@ -504,12 +520,41 @@
           }
           if (hprof_.active) hprof_.preload_ms += HostProf::ms(t_ld, std::chrono::steady_clock::now());
           const auto t_wr = std::chrono::steady_clock::now();
-          for (size_t k = 0; k < gn; ++k) {
-            const Group& gr = groups[mg[k]];
-            CL_CHECK(clEnqueueWriteBufferPinnedAsync(basalt_cache_mem(ms[k]), basalt_cache_off(ms[k]),
-                                                     (size_t)gr.be->bytes, stq_pin_ + k * stq_blob_cap_));
+          bool overlap = basalt_upload_overlap_;
+          if (overlap)
+            for (int s : ms)
+              if (slot_pending(s)) {
+                overlap = false;
+                break;
+              }
+          if (overlap) {
+            // (the victim slots are not read by queued kernels: let the copy engine upload while the compute queue runs
+            //  the earlier hits; the compute list waits on the copy event before these experts' kernels)
+            if (basalt_upload_ev_ >= 32) {  // (all event waits of the previous ring drained; old waits are consumed)
+              zrt::sync();
+              basalt_cache_pending_.clear();
+              basalt_upload_ev_ = 0;
+            }
+            ze_command_list_handle_t cp = zrt::copy_list();
+            ze_event_handle_t ev = zrt::tp_event(basalt_upload_ev_++);
+            ZE_CHECK(zeEventHostReset(ev));
+            for (size_t k = 0; k < gn; ++k) {
+              const Group& gr = groups[mg[k]];
+              CL_CHECK(clEnqueueWriteBufferPinnedAsyncOn(cp, basalt_cache_mem(ms[k]), basalt_cache_off(ms[k]),
+                                                         (size_t)gr.be->bytes, stq_pin_ + k * stq_blob_cap_));
+            }
+            ZE_CHECK(zeCommandListAppendBarrier(cp, ev, 0, nullptr));
+            zrt::event_wait(ev);
+            ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &ev));
+          } else {
+            for (size_t k = 0; k < gn; ++k) {
+              const Group& gr = groups[mg[k]];
+              CL_CHECK(clEnqueueWriteBufferPinnedAsync(basalt_cache_mem(ms[k]), basalt_cache_off(ms[k]),
+                                                       (size_t)gr.be->bytes, stq_pin_ + k * stq_blob_cap_));
+            }
+            zrt::sync();
+            basalt_cache_pending_.clear();
           }
-          zrt::sync();
           if (hprof_.active) {
             hprof_.upload_ms += HostProf::ms(t_wr, std::chrono::steady_clock::now());
             hprof_.experts += gn;
@@ -529,10 +574,12 @@
               hprof_.bytes += nb;
             }
           }
+          basalt_cache_pending_.clear();
         }
         for (size_t k = 0; k < gn; ++k) {
           const Group& gr = groups[mg[k]];
           run_group(gr, basalt_cache_off(ms[k]), basalt_cache_mem(ms[k]));
+          basalt_cache_pending_.push_back(ms[k]);
         }
       }
     } else {

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **`.basalt` DeepSeek-V4.1 STQ routed experts: several band pairs per work-group (`ARC_STQ_BANDS`, default 4)**
+  (`zero/kernels/stq_pair.cl`, `zero/engine_basalt.h`). `stq_pair_gemv` and `stq_pair_gemm` now run `STQ_BANDS` band
+  pairs in one work-group (local size `32 * STQ_BANDS`), each band with its own `tw` tile in local memory and the
+  prompt tile sharing its staged transposed x across the bands. The arithmetic order is unchanged; `STQ_BANDS=1` is
+  the old form and `ARC_STQ_BANDS` clamps to 1..8. Bit-identical logits (4 GPU short-prompt DSpark `--dump-logits`
+  SHA-256 `DBE4F75A...6FC7F4`, 1 GPU same hash and greedy `11111 603 671 4787 13769 46012 54994 1060`, `test_stq_pair`
+  passed). Pro B60 x4, High performance, cache auto, fixed policy, `qwen-prose-1100` + 128 tokens, ABBA bands 1 vs 4:
+  prompt 14791.2 → 12642.2 ms (74.4 → 87.0 tok/s), generation 11976.1 → 10784.2 ms (10.69 → 11.86 tok/s), pass
+  305.8 → 273.4 ms. Bands 4 vs 8 was about equal on prompt and slightly slower on generation, so 4 is the default.
+  Long prompt `qwen-prose-3584` + 128 tokens: pp3584 35653.8 ms (100.5 tok/s), generation 10662.5 ms (12.00 tok/s),
+  MTP 97/81 accepted (83.5 %), 2.72 tokens per pass, greedy equal.
+- **`.basalt` expert cache misses: pin upload overlapped with queued compute (`ARC_BASALT_UPLOAD_OVERLAP`, default
+  on)** (`zero/clrt.h`, `zero/engine_basalt.h`). `clEnqueueWriteBufferPinnedAsyncOn` enqueues the copy on
+  `zrt::copy_list()`; when the victim slot is not referenced by queued compute, the host waits the copy event and the
+  compute list waits the same event through the `zrt::tp_event` ring, otherwise the old synchronous path is used.
+  `ARC_BASALT_UPLOAD_OVERLAP=0` restores it. Bit-identical 4 GPU short-prompt logits and 1 GPU greedy; greedy 128 tokens
+  equal on/off. Long prompt `qwen-prose-3584` + 128 tokens, fixed policy, ABBA: prompt 42673.1 vs 47544.3 ms (-10.25 %),
+  generation 10821.1 vs 10922.7 ms (-0.93 %).
+- **4 GPU DSpark: drafting and verification timed separately** (`zero/mgpu/engine_tp.h`, `zero/runz.cpp`). `TpEngine::draft_verify`
+  takes optional `draft_ms` / `verify_ms`; DS41 prints `MTP time: drafting X ms, verification Y ms (Z ms a pass),
+  verify_done W ms`. On 3584 + 128 (fixed policy): drafting 705.2 ms, verification 9907.6 ms (210.8 ms a pass),
+  verify_done 27.6 ms. No speed change.
+- **Measured, not made default: `ARC_TP_SH_SPLIT=1` accuracy.** 126-token text against the 1 GPU reference: 4 GPU off
+  decode KL -0.00000 (top-1 126/126), prompt KL 0.05718; on decode KL 0.03375 (max 1.06473, top-1 114/126), prompt KL
+  0.09385 (top-1 107/126). Above the 0.015 limit, so it stays opt-in. A copy-engine overlap of the routed expert D2H
+  copy with shared expert compute was tried and reverted (no significant ABBA gain).
 - **DeepSeek-V4.1 DSpark on tensor splits: drafts stay on the owner GPU and are distributed as the verification
   input (Phase 7)** (`zero/engine.h`, `zero/engine_dspark_ds41.h`, `zero/mgpu/engine_tp.h`). Removed
   `Engine::dsd_broadcast`, `TpComm::dsd_n` / `dsd_ids` and their two barriers per draft call. `dsd_draft()` now runs

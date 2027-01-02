@@ -598,14 +598,77 @@ Phase 8: 最終回帰・ドキュメント
   - plain / DSpark で差は誤差範囲（約 -0.06%）。
 - Greedy 128 tokens は 4 run すべて完全一致（比較文字列長 457）。
 
+### 2027-01-02: shared expert 列分割（ARC_TP_SH_SPLIT=1）の ABBA 計測
+
+- 目的: 4GPU の重複削減候補のうち最も実装が素直な shared expert 分割（既存の `ARC_TP_SH_SPLIT=1`、2304 列を 256 列タイル 9 個に分割）を実モデルで評価。
+- 条件: real `.basalt` 4GPU、`ARC_BASALT_CACHE_GB=auto`、`bench\prompts\qwen-prose-3584.ids.txt`（3584 tokens）+ `--n 128`、DSpark は既定 adaptive policy、High performance（終了後 Power saver 復元、ロック解放確認）。順序は plain / DSpark それぞれ A1 off → B1 on → B2 on → A2 off。
+- shared expert の配分ログ: GPU 0 が列 0-768、GPU 1-3 が 768-1280 / 1280-1792 / 1792-2304（3/2/2/2 タイル）。
+- 結果（平均）:
+  - plain prompt: off 47522.2 ms (75.4 tok/s) → on 44942.2 ms (79.7 tok/s)、時間 -5.4% / 速度 +5.7%。
+  - plain generation: off 14868.6 ms (8.61 tok/s) → on 14801.2 ms (8.65 tok/s)、時間 -0.5%（誤差範囲、greedy 出力は異なる）。
+  - DSpark prompt: off 47530.5 ms (75.4 tok/s) → on 45029.6 ms (79.6 tok/s)、時間 -5.3% / 速度 +5.6%。
+  - DSpark generation: off 11646.6 ms (10.99 tok/s、MTP 83/71 = 85.5%、2.25 tokens/pass、57 passes) → on 12985.5 ms (9.86 tok/s、MTP 69/56 = 81.2%、1.78 tokens/pass、72 passes) と end-to-end では +11.5% 遅い。ただし pass あたりでは 204.3 → 180.4 ms（-11.7%）と計算は速くなっており、greedy 出力の変化による draft 受理率低下・pass 数増加が上回ったもの。
+- cache 容量:
+  - plain off: 全 GPU 13.89 GiB / 1321 slots（合計 5284 slots）→ on: GPU 0 14.85 GiB / 1413 slots、GPU 1-3 15.02 GiB / 1429 slots（合計 5700 slots、+416 slots / +7.9%、VRAM 合計 +4.35 GiB）。
+  - DSpark off: owner 10.82 GiB / 1029 slots、非 owner 13.88 GiB / 1320 slots（合計 4989）→ on: owner 11.76 GiB / 1119 slots、非 owner 15.01 GiB / 1428 slots（合計 5403、+414 slots / +8.3%）。
+- 出力: off 同士（plain/DSpark、A1/A2）は一致、on 同士（plain/DSpark、B1/B2）も一致。off と on は生成 11 トークン目（0 始まり index 10）から分岐し、128 トークン列が異なる（off の既知 greedy と on は不一致）。on の精度（KL 等）は未評価。
+- 評価: shared expert 分割は prompt を +5.6〜5.7%、DSpark の pass 単価を約 12%、expert cache を約 8% 改善する。ただし on では既存の combine フォールバック経路になり数値順序が変わるため、greedy 出力が変わり DSpark の受理率次第で end-to-end 生成が悪化し得る。既定化には精度評価と combine 経路の整理（または出力差を許容する判断）が必要。参照: 35B / Qwen4 の Pro B50 x3 では生成 +4.7〜5.0%。
+
+### 2027-01-02: VTune による現状ボトルネック調査（4GPU DSpark）
+
+- 条件: build `0e9d2d23`、real `.basalt` 4GPU、`The capital of France is` + `--n 16 --ctx 512 --dspark`、固定 policy（`ARC_DSD_POLICY=0`、`ARC_MTP_AUTO=0`）、`ARC_BASALT_CACHE_GB=auto`、High performance（終了後 Power saver 復元・ロック解放確認）。VTune 2026.6 の `gpu-hotspots`（全体 + `-ring-buffer=10`）と CPU `hotspots`（全体 + `-ring-buffer=4`）。実行結果は MTP 6 drafts / 3 accepted、1.25 tokens/pass、12 passes。
+- 全体 GPU 採取（ロード含む、Elapsed 92.4s）: GPU Time は経過時間の 9.9% で「host activity を調査」の推奨。GPU タスク時間（VTune 集計）は memory copy 39.4%、`stq_pair_gemv` 24.8%、`stq_pair_gemm` 13.1%、`gemv_mt` 6.9%、`gemv` 6.5%、その他。ロード時のコピーが大きく混ざる。
+- 生成フェーズのみ（GPU ring-buffer 10s、Elapsed 10s、GPU Time 49.1%）:
+  - XVE Array: Active 3.2〜3.6%、Stalled 13.0〜14.1%、Idle 82.3〜83.8%、Occupancy 11.5%。
+  - GPU タスク内訳: `stq_pair_gemv` 36.4%（2.190s）、`stq_pair_gemm` 17.3%（1.042s）、memory copy 14.4%（0.867s）、`gemv` 10.2%、`gemv_mt` 10.1%、`gemv_bf16` 1.1%、`ds_mix_fin` 2.5%、`ds_mix_part` 1.0%、`swiglu_quant` 0.9%、`tp_moe_combine_exact` 0.8%。STQ 系（gemv/gemm/rot/swiglu/axpy）合計で約 54.5%。
+  - 低 occupancy: `stq_pair_gemv` 17.0% / 7.0%、`stq_pair_gemm` 8.9%。STQ カーネルは barrier/sync 命令が多く（153.7M / 106.8M）、stall 89〜100%、メモリ読み帯域は約 8 / 5 GB/s で、占有率・命令/同期のボトルネックが目立つ。
+  - dense 系 `gemv` / `gemv_mt` は合計約 20% で、L3 miss 49〜72%、読み帯域 35〜80 GB/s。
+- CPU 採取:
+  - 全体（ロード含む）: `NtDelayExecution` が CPU Time の 84.6%（待機/スピン）。ロード処理の `requant_rows_q8_0` 153.8s、`memcpy` 41.5s、`quantize_rows_q5_0` 35.2s、`dequant_row` 7.6s、`upload_padded` 6.5s。
+  - 生成 ring-buffer 4s（Elapsed 3.77s、CPU Time 26.4s、Effective 12.6s、Spin 13.9s）: `NtDelayExecution` 41.5%、`UnmapViewOfFile` 22.2%（終了時の解放の影響と見られる）、`memcpy` 14.9%、`SwitchToThread` 6.1%、ze ドライバ関数 5.4%。`TpComm::barrier` は 0.080s。
+- 所見:
+  - 生成時の GPU 計算は routed expert の STQ カーネル（`stq_pair_gemv` / `stq_pair_gemm`）が最大で、占有率和（17% / 7% / 8.9%）と barrier/stall が主要因。次いで dense GEMV 群と memory copy（TP 合算・expert cache miss upload）。
+  - GPU は生成時間の約 82〜84% が idle で、CPU も待機が支配的。ホスト側の TP 合算待ち・同期・起動ギャップが wall-clock を押し上げている（既存計測でも plain の 40 sums/token で 69.54 ms/115.9 ms 待ち）。
+  - shared expert 分割は dense `gemv` / `gemv_mt` と重み読みを減らす方向で、今回の VTune の dense 系 20% の一部に効く。STQ カーネル本体の占有率改善が次の大きな余地。
+  - 制約: runz.exe に PDB がなく CPU の runz 内関数はアドレス表示のものがある（一部は同じ obj の再リンク map で `requant_rows_q8_0`、`memcpy` 等と対応付け）。VTune の計測オーバーヘッドがあるため、速度値はネイティブ計測と比較しない。
+
+### 2027-01-02: GPU idle 削減の実施順（手順1〜5）と結果
+
+- 手順1（TP combine 二重バッファ拡張）: 検証パスの最大行数は `1 + kMaxDrafts = 8` で、既存の `T <= 8` 二重バッファ経路がすでに全 verify 行をカバーしていることを確認。追加で「routed expert 出力の D2H コピーを shared expert 計算と copy engine でオーバーラップ」を実装・ビット一致確認したが、長 prompt + DSpark ABBA（3584 + 128、固定 policy）では prompt 47531.7 / 47521.1 ms（off 47583.2 / 47535.4）、生成 10937.4 / 10860.2 ms（off 10887.9 / 10887.7）で、prompt -0.07%・生成 +0.10% と有意差なし。撤回済み。
+- 手順2（`.basalt` expert cache miss upload のオーバーラップ）: `zero/clrt.h` に `clEnqueueWriteBufferPinnedAsyncOn` を追加し、`zero/engine_basalt.h` の cache miss 経路で victim slot が queued compute に未使用なら `zrt::copy_list()` に enqueue、`zrt::tp_event` ring（32 events）で host wait と compute list の device wait を行う。競合時は従来の `zrt::sync()` 経路へフォールバック。既定 ON、`ARC_BASALT_UPLOAD_OVERLAP=0` で旧経路。
+  - ビット一致: 4GPU short prompt DSpark `--dump-logits` SHA-256 `DBE4F75A68BED4F6AC4ECD5F1D9115FD09ADC645AAAFB303A0D735E4886FC7F4` が baseline と一致。1GPU でも同 hash、greedy `11111 603 671 4787 13769 46012 54994 1060` 一致。greedy 128 tokens は ON/OFF 完全一致。
+  - 長 prompt ABBA（3584 + 128、DSpark fixed policy、cache auto、High performance、Power saver 復元、97 drafts / 81 accepted、2.72 tokens/pass、47 passes）: prompt ON 42701.7 / 42644.5 ms vs OFF 47538.5 / 47550.0 ms、平均 42673.1 vs 47544.3 ms（約 -10.25%、83.9 vs 75.4 tok/s）。生成 ON 10822.9 / 10819.3 ms vs OFF 10920.5 / 10924.8 ms、平均 10821.1 vs 10922.7 ms（約 -0.93%、11.83 vs 11.72 tok/s）。
+- 手順3（`ARC_TP_SH_SPLIT=1` の精度評価）: 126-token テキスト、参照は 1GPU decode log-probs。
+  - 4GPU off: decode KL -0.00000、top-1 126/126。prompt KL 0.05718、top-1 114/126。
+  - 4GPU on: decode KL 0.03375（最大 1.06473、top-1 114/126）。decode tail 0.01035、top-1 58/63。prompt KL 0.09385、top-1 107/126。
+  - DS41 の精度要件（KL <= 0.015）を満たさないため既定化しない。opt-in のまま維持し、既知の greedy 分岐と DSpark 生成悪化も未解決。
+- 手順4（drafting / verification 分離計測）: `TpEngine::draft_verify` に optional の `draft_ms` / `verify_ms` を追加し、owner draft と all-shard verify を分離計時。`runz` の TP MTP 出力を DS41 では `MTP time: drafting X ms, verification Y ms (Z ms a pass), verify_done W ms` 形式に変更（非 DS41 は従来表示）。
+  - 結果（3584 + 128、DSpark fixed policy）: bands 導入前は drafting 773.8 ms（生成全体の約 7.1%）、verification 10139.9 ms（約 92.4%、215.7 ms/pass）、verify_done 31.9 ms。bands 導入後は drafting 705.2 ms、verification 9907.6 ms（210.8 ms/pass）、verify_done 27.6 ms。
+  - 非 owner GPU の idle はこの drafting 区間が中心だが、draft 確定前は verify 入力が決まらず確実に先読みできる対象が限られるため、追加の先読みは実施せず計測記録のみで完了。
+- 手順5（STQ カーネルの occupancy 改善、複数バンド化）: `zero/kernels/stq_pair.cl` の `stq_pair_gemv` / `stq_pair_gemm` を `STQ_BANDS` 個の band pair を 1 work-group で処理する形に変更（local size `32 * STQ_BANDS`、各 band は自前の `tw` を持ち、`stq_pair_gemm` は transposed x tile をバンド間で共有）。出力ごとの演算順序は同じで、`STQ_BANDS=1` は従来形。`ARC_STQ_BANDS` で 1〜8、既定は 4。
+  - ビット一致: 4GPU short prompt DSpark `--dump-logits` SHA-256 `DBE4F75A...6FC7F4` 一致、1GPU でも同 hash・同 greedy。`test_stq_pair` 全通過。
+  - ABBA（`qwen-prose-1100` + 128、DSpark fixed policy、bands 1 vs 4）: prompt 14791.2 → 12642.2 ms（74.4 → 87.0 tok/s、-14.5%）、生成 11976.1 → 10784.2 ms（10.69 → 11.86 tok/s、-10.0%）、verification 305.8 → 273.4 ms/pass、greedy 128 tokens 一致。
+  - bands 4 vs 8 ABBA（同条件）: prompt 12625.8 / 12698.1 vs 12540.2 / 12639.3 ms、生成 10759.5 / 10754.1 vs 10826.8 / 10814.1 ms、verification 273.0 / 272.9 vs 274.5 / 274.4 ms/pass。8 は prompt がわずかに速いが DSpark 生成・pass 単価は 4 が安定して速いため既定 4。
+  - 長 prompt 最終計測（3584 + 128、既定構成）: pp3584 35653.8 ms（100.5 tok/s）、生成 10662.5 ms（12.00 tok/s）、MTP 97 drafts / 81 accepted（83.5%）、2.72 tokens/pass（47 passes）、drafting 705.2 ms、verification 9907.6 ms（210.8 ms/pass）、verify_done 27.6 ms、greedy 128 tokens は従来と一致。bands 導入前の既定（手順2 ON、bands 1）の prompt 42673.1 ms（83.9 tok/s）/ 生成 10821.1 ms（11.83 tok/s）から、prompt -16.4%・生成 -1.5%。
+- 最終回帰（すべて High performance、終了後 Power saver 復元・GPU ロック解放確認）:
+  - tiny 1GPU/4GPU plain、DSpark fixed 1GPU/4GPU、DSpark host head 4GPU、DSpark adaptive 4GPU: すべて rc=0、greedy `219 311 46 264 441 103 288 370`。DSpark 4GPU fixed は MTP 5 drafts / 0 accepted、1.00 tokens/pass。
+  - tiny 4GPU DSpark fixed `--snap-test`: device/host snapshot、verify 後 drafter、saved conversation すべて drafts equal・logits bit-identical。
+  - tiny 1GPU `--slots-check`（ids_tiny220）: plain、DSpark fixed、DSpark adaptive すべて passed。
+  - tiny 1GPU DSpark `--dspark-sample-check`（tokens 5,10,20,30,40）: V 512、1 drafts、q row 0 29 tokens、acceptance 0.0684（theory 0.0687、0.6 sd）、chi2 22.9 <= 72.9（df 28）、KL -1.14e-04、passed。
+  - tiny 4GPU `serverz --slots 2 --dspark` fixed: baseline / 同時 2 リクエスト / その後逐次がすべて一致（draft_n=8）。
+  - tiny 4GPU `serverz --dspark` sampled server test: temp0 と temp0.7 top_k=1 の greedy 一致、seed 固定 sampled の再実行一致、sampled 前後の greedy 一致。
+  - real `.basalt` 4GPU/2GPU plain/DSpark fixed（short prompt `The capital of France is --n 8`）: すべて rc=0、greedy `11111 603 671 4787 13769 46012 54994 1060`。
+  - real `.basalt` 4GPU plain/DSpark fixed `--snap-test`（ids220、220 tokens）: device/host snapshot、verify 後 drafter、saved conversation すべて drafts equal・logits bit-identical。
+  - real `.basalt` 1GPU short prompt DSpark `--dump-logits`: SHA-256 `DBE4F75A68BED4F6AC4ECD5F1D9115FD09ADC645AAAFB303A0D735E4886FC7F4`、greedy 一致。
+
 ## 5. 未検証・残課題・リスク
 
 - WP5 の `serverz` 実機検証（temperature 0 と >0 の greedy 一致、sampled 時の MTP/draft 統計消失）は完了（上記 WP5 参照）。`serverz -m` は拡張子 `.gguf` のみ受け付けるため、`.basalt` を直接指定できるようにするかは別途検討。
 - WP3 の同一ビルドでの code/structured/chat/prose n=32 A/B 取り直しは未完了。
 - WP6 単独 A/B 速度検証は未完了。
-- `ARC_TP_SH_SPLIT=1` 時の挙動確認（旧 `tp_moe_combine` フォールバック）は必要に応じて追加検証。
+- `ARC_TP_SH_SPLIT=1` は長 prompt ABBA で prompt +5.6〜5.7%・cache +8% を確認（上記 2027-01-02 参照）。ただし旧 `tp_moe_combine` フォールバックにより greedy 出力が 11 トークン目から分岐するため、既定化には精度（KL 等）評価と combine 経路の整理が必要。
 - Phase 7 の真の batched multi-slot forward/verify は未実装。現状の `--slots > 1` は slot 状態を独立保持する time-sliced 動作で、複数 session のスループット向上は未確認。multi-slot 関連（batched multi-slot、複数 session スループット計測、slots > 1 の追加最適化）は優先度を下げ、当面 time-sliced を維持する。
-- VTune の `Cannot stop collection of GPU events` は DSpark 作業とは別件で未解消。
+- VTune の `Cannot stop collection of GPU events` は過去に発生したが、2027-01-02 の 4GPU DSpark 計測では `gpu-hotspots` / `hotspots`（ring-buffer 含む）とも rc=0 で採取できた。runz.exe に PDB がないため CPU ホットスポットの一部はアドレス表示になる。
 - tiny GPU head の初回実行で 1 回だけ 120 秒タイムアウトが発生したが、以降の同一条件実行は成功しており再現せず、原因未確定。
 - sampled request の stochastic drafting は Phase 6 で実装済み。ただし 4GPU 実モデルでの sampled 速度改善は短い生成（96 tokens）で約 2.8%（固定 policy）の計測のみで、長 prompt での十分な A/B と adaptive policy 調整は未実施。GPU head 無効（`ARC_DSD_GPU_HEAD=0`）では sampled request は休止のまま。
 - 実モデル 4GPU の DSpark は greedy 出力一致を確認済み。Phase 7 で drafter は owner GPU 0 に単一配置済みで、draft ごとの broadcast も廃止したが、verify 内の TP 合算同期は残る。command list 化は上流の撤回経緯（`ARC_BATCH`/`ARC_REPLAY` が効果なし〜悪化）から見込みが小さく、優先度は低い。

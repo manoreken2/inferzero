@@ -1226,13 +1226,18 @@ class TpEngine {
   // agreed tokens, or copy drafting from `hist`) and runs the verification pass of [tok, drafts]. Returns the T = 1 +
   // drafts rows of the full vocabulary's logits, each shard's slice in rank order (as TpMirror joins them).
   const std::vector<float>& draft_verify(int tok, int max_drafts, const std::vector<int>* hist, std::vector<int>& drafts,
-                                         bool& copied) {
+                                         bool& copied, double* draft_ms = nullptr, double* verify_ms = nullptr) {
     if (shards_[0]->dsd_on()) {
       // DeepSeek-V4.1 DSpark: the owner drafts alone, and its IDs are the verification pass's input on every shard
       // (no per-draft TpComm broadcast or barrier).
       std::vector<int> d0;
+      const auto t0 = std::chrono::steady_clock::now();
       run_on({0}, [&](int) { d0 = shards_[0]->mtp_draft(tok, max_drafts, hist); });
+      const auto t1 = std::chrono::steady_clock::now();
       run_all([&](int r) { shards_[r]->verify(tok, d0); });  // (empty: the one row of the token itself)
+      const auto t2 = std::chrono::steady_clock::now();
+      if (draft_ms) *draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      if (verify_ms) *verify_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
       drafts = std::move(d0);
     } else {
       std::vector<std::vector<int>> d(n_);

@@ -1109,9 +1109,8 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
           hist.resize(prompt.size());
           hist.insert(hist.end(), generated.begin(), generated.end() - 1);
           MtpPass pass;
-          const auto start = std::chrono::steady_clock::now();
-          const std::vector<float>& logits = tp.draft_verify(token, nd, &hist, pass.drafts, pass.copied);
-          pass.draft_ms = ms_since(start);
+          const std::vector<float>& logits =
+              tp.draft_verify(token, nd, &hist, pass.drafts, pass.copied, &pass.draft_ms, &pass.verify_ms);
           pass.logits = &logits;
           return pass;
         },
@@ -1119,8 +1118,14 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     if (stats.steps) printf("MTP: %d drafts, %d accepted (%.1f %%), %.2f tokens per main-model pass (%d passes)\n",
                             stats.drafted, stats.accepted, stats.drafted ? 100.0 * stats.accepted / stats.drafted : 0.0,
                             (double)(stats.steps + stats.accepted) / stats.steps, stats.steps);
-    if (stats.steps) printf("MTP time: drafting and verification %.1f ms, verify_done %.1f ms\n",
-                            stats.draft_ms + stats.verify_ms, stats.done_ms);
+    if (stats.steps) {
+      if (stats.verify_ms > 0)
+        printf("MTP time: drafting %.1f ms, verification %.1f ms (%.1f ms a pass), verify_done %.1f ms\n",
+               stats.draft_ms, stats.verify_ms, stats.verify_ms / stats.steps, stats.done_ms);
+      else
+        printf("MTP time: drafting and verification %.1f ms, verify_done %.1f ms\n", stats.draft_ms + stats.verify_ms,
+               stats.done_ms);
+    }
   } else
   for (int i = 0; i < n_gen; ++i) {
     gen.push_back(tok);
